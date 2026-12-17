@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-17.9
+# Mailbetrieb · 2026-12-17.10
 
 ## Persönliche Einstellungen
 
@@ -24,7 +24,7 @@ python3.12 -B icloud_mail.py --vorab
 python3.12 -B -m unittest -q
 ```
 
-Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Insgesamt sind 276 Tests zu erwarten: 204 in `test_icloud_mail.py` und 72 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
+Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Bei direkter Zustellung darf SPF seit 2026-12-17.10 auch für eine Bounce-Subdomain oder einen Weiterleiter (SRS) bestehen, aber nur, wenn DKIM exakt für die From-Domain besteht. Insgesamt sind 282 Tests zu erwarten: 204 in `test_icloud_mail.py` und 78 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
 
 ## Bereits angelegte Testmail prüfen
 

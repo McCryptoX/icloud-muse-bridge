@@ -1679,5 +1679,113 @@ class TestRestpunkteR1R2R3(_TestMixIn):
                 self.assertEqual(ve["quellalarm"]["fehlende_uids"], [u_f])
 
 
+def _direktkopf(von="Bank <news@email.bank.test>", dmarc_from="email.bank.test",
+                dkim_d="email.bank.test", sig_d=None, mailfrom="bounces@bounces.email.bank.test",
+                spf="pass", dkim="pass", extra_sig=False, fremder_hop=False):
+    """Aufbau wie eine echte iCloud-Direktzustellung (synthetische Werte, Dezember 2026)."""
+    sig_d = sig_d or dkim_d
+    z = [
+        "Return-path: <" + mailfrom + ">",
+        "Original-recipient: rfc822;konto@example.invalid",
+        "Received: from p00-icloudmta-smtpin-sample by p179-mailgateway-smtp-sample (mailgateway 1) with SMTP id 1 for <konto@example.invalid>; Thu, 17 Dec 2026 15:14:29 GMT",
+        "X-Apple-MoveToFolder: INBOX",
+        "X-Apple-Action: MOVE_TO_FOLDER/INBOX",
+        "X-Apple-UUID: 1",
+        "Received: from mta-1.versand.test (mta-1.versand.test [192.0.2.10]) by p00-icloudmta-smtpin-sample (Postfix) with ESMTPS id 1 for <konto@example.invalid>; Thu, 17 Dec 2026 15:14:22 +0000 (UTC)",
+        "X-ICL-RepId: 1", "X-ICL-Info: AAAA", "X-ICL-Score: 2.3",
+        "Authentication-Results: bimi.icloud.com; bimi=none",
+        "X-ARC-Info: policy=fail; arc=none; r1=-20; r2=0",
+        "Authentication-Results: arc.icloud.com; arc=none",
+        "Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=" + dmarc_from,
+        "X-DMARC-Policy: v=DMARC1; p=reject;",
+        "X-DMARC-Info: pass=pass; dmarc-policy=reject; s=r1; d=r1; pdomain=bank.test",
+    ]
+    if fremder_hop:
+        z.append("Received: from sender.test by fremd.test")
+    z += [
+        f"Authentication-Results: dkim-verifier.icloud.com; dkim={dkim} header.d={dkim_d} header.i=@{dkim_d} header.b=Qk9vX1Rl",
+        f"Received-SPF: {spf} (spf.icloud.com: domain of {mailfrom} designates 192.0.2.10 as permitted sender)",
+        f"Authentication-Results: spf.icloud.com; spf={spf} (spf.icloud.com: local) smtp.mailfrom={mailfrom}",
+        "X-MSFBL: AAAA",
+    ]
+    if extra_sig:
+        z.append(f"DKIM-Signature: v=1; a=rsa-sha256; d={sig_d}; s=boese; h=From:To; bh=x; b=Qk9vX1RlZZZZ")
+    z += [
+        f"DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d={sig_d}; s=sel2026; i=@{sig_d}; bh=AAAA;",
+        "\th=Content-Type:To:Message-ID:Date:Subject:From:List-Unsubscribe; b=Qk9vX1RlVl5CMrJbWR/Fn+i+LPxm2wlo",
+        "Received: from [10.0.0.1] ([10.0.0.1]) by mta3.versand.test (ecelerity) with REST id B0; Thu, 17 Dec 2026 15:14:13 +0000",
+        "Content-Type: text/html; charset=\"UTF-8\"",
+        "To: konto@example.invalid",
+        "Message-ID: <B0@mta3.versand.test>",
+        "Date: Thu, 17 Dec 2026 15:14:13 +0000",
+        "MIME-Version: 1.0",
+        "Subject: Tagesgeld",
+        "From: " + von,
+        "", "x",
+    ]
+    return email.message_from_bytes("\r\n".join(z).encode(), policy=email.policy.default)
+
+
+class TestEchtheitDirektAusrichtung(unittest.TestCase):
+    """Fehlalarm 17.12.2026: Bounce-Subdomain und Weiterleitung (SRS) bei direkter Zustellung."""
+
+    def urteil(self, **k):
+        return m.header_pruefung(_direktkopf(**k))
+
+    def test_E1_bounce_subdomain_ok(self):
+        h = self.urteil()
+        self.assertEqual((h["urteil"], h["warnungen"]), ("ok", []))
+        self.assertEqual((h["dmarc"], h["dkim"], h["spf"], h["originaldomain"]), ("pass", "pass", "pass", "email.bank.test"))
+
+    def test_E2_weiterleitung_srs_ok(self):
+        h = self.urteil(von="iCloud <noreply@email.apple.com>", dmarc_from="email.apple.com", dkim_d="email.apple.com",
+                        mailfrom="SRS0=AbCd=XY=email.apple.com=noreply@srs2.weiterleiter.test")
+        self.assertEqual((h["urteil"], h["warnungen"]), ("ok", []))
+
+    def test_E3_spf_exakt_wie_bisher_ok(self):
+        self.assertEqual(self.urteil(mailfrom="bounces@email.bank.test")["urteil"], "ok")
+
+    def test_E4_gegenproben_sperren(self):
+        faelle = {
+            "DKIM nur für Versanddienst": dict(dkim_d="versand.test"),
+            "DKIM nur Elterndomain bei fremdem SPF": dict(dkim_d="bank.test"),
+            "DMARC header.from fremd": dict(dmarc_from="andere.test"),
+            "From fremde Domain": dict(von="Bank <news@boese.test>"),
+            "From Nachbardomain": dict(von="Bank <news@mail.bank.test>"),
+            "SPF fail": dict(spf="fail"),
+            "DKIM fail": dict(dkim="fail"),
+            "fremder Hop im Block": dict(fremder_hop=True),
+            "zweite Signatur gleiches b-Präfix": dict(extra_sig=True),
+            "Signatur einer anderen Domain": dict(sig_d="versand.test"),
+            "SPF ohne Domain": dict(mailfrom="bounces"),
+        }
+        for name, k in faelle.items():
+            with self.subTest(name):
+                self.assertEqual(self.urteil(**k)["urteil"], "auffaellig")
+
+    def test_E5_bestehende_fixtures_unveraendert(self):
+        faelle = json.loads((Path(m.__file__).parent / "header_fixtures.json").read_text())
+        for name, zeilen in faelle.items():
+            with self.subTest(name):
+                mail = email.message_from_bytes("\r\n".join(zeilen).encode("ascii"), policy=email.policy.default)
+                soll = "ok" if name in ("relay-a", "relay-b", "direkt") else "auffaellig"
+                self.assertEqual(m.header_pruefung(mail)["urteil"], soll)
+
+
+class TestBestandMitEinstellungen(unittest.TestCase):
+    def test_bestand_nutzt_dropbox_ausschluss(self):
+        with tempfile.TemporaryDirectory() as t:
+            z = Path(t) / "zustand"; z.mkdir(mode=0o700)
+            (z / "einstellungen.json").write_text(json.dumps({"dropbox_ausschluss": [["archiv", "sicherungen"]]}))
+            gesehen = []
+            alt = m._DROPBOX
+            try:
+                with mock.patch.object(m.inventar, "run", lambda a, spec, d, zz: gesehen.append(spec.exclude) or 0):
+                    m.main(["--zustand", str(z), "bestand", "--seiten", str(Path(t) / "s"), "--ausgabe", str(Path(t) / "l.json")])
+            finally:
+                m.einstellungen_anwenden({"dropbox_ausschluss": [list(x) for x in alt.exclude]})
+            self.assertEqual(gesehen, [(("archiv", "sicherungen"),)])
+
+
 if __name__ == "__main__":
     unittest.main()

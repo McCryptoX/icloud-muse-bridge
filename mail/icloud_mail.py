@@ -41,8 +41,12 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-17.9"
-AENDERUNGEN = """2026-12-17.9
+VERSION = "2026-12-17.10"
+AENDERUNGEN = """2026-12-17.10
+  Echtheit bei direkter Zustellung: SPF darf für eine Bounce-Subdomain oder einen Weiterleiter (SRS)
+  bestehen, wenn DKIM exakt für die From-Domain besteht. Vorher Fehlalarm, z. B. Bank-Newsletter, Apple über Weiterleitung.
+  bestand/bestand-hash übernehmen dropbox_ausschluss aus einstellungen.json (in .9 fehlte das; anhaenge lehnte die Liste dann ab).
+2026-12-17.9
   Persönliche Werte nicht mehr im Code: Konto, Name, immer_behalten und dropbox_ausschluss
   kommen aus zustand/einstellungen.json (Vorlage einstellungen.example.json) oder ICLOUD_KONTO.
   Ohne eingerichtetes Konto keine Anmeldung. Verhalten sonst unverändert.
@@ -1254,7 +1258,16 @@ def _direkter_apple_block(mail, block, von, ref):
     spf = re.fullmatch(r"spf\s*=\s*pass\s+smtp\.mailfrom\s*=\s*(?:[^@\s;<>]+@)?"
                        + re.escape(ref), block[-1][1], re.I)
     if not spf:
-        return False
+        # Bounce-Subdomain (bounces.<From-Domain>) oder Weiterleitung mit SRS:
+        # SPF besteht dann für eine andere Domain. Zulässig nur, wenn ein
+        # DKIM-pass exakt für die From-Domain vorliegt (strikte Ausrichtung).
+        # Die Zuordnung zur Signatur prüft der Aufrufer weiter einzeln.
+        if not re.fullmatch(r"spf\s*=\s*pass\s+smtp\.mailfrom\s*=\s*(?:[^@\s;<>]+@)?"
+                            r"(?:[a-z0-9-]+\.)+[a-z0-9-]+", block[-1][1], re.I):
+            return False
+        if not any(re.search(r"(?:^|\s)header\.d\s*=\s*" + re.escape(ref) + r"(?=\s|$)", wert, re.I)
+                   for _, wert in block[3:-1]):
+            return False
     # Nur eine positive DKIM-Klausel je Prüffeld. Keine unbekannten oder
     # widersprüchlichen Methoden über diese Ausnahme akzeptieren.
     for _, wert in block[3:-1]:
@@ -3389,6 +3402,11 @@ def main(argv=None):
     z = Path(a.zustand)
     try:
         if a.befehl in ("bestand", "bestand-hash"):
+            # Dieselben Dropbox-Ausschlüsse wie bei anhaenge, sonst passt die Liste nicht.
+            if z.is_symlink():
+                raise Stopp("Zustand darf kein Symlink sein.")
+            if z.is_dir():
+                einstellungen_laden(z)
             return inventar.run(a, _DROPBOX, _download_pruefen, z)
         if a.befehl != "dropbox-hash":
             if z.is_symlink():
