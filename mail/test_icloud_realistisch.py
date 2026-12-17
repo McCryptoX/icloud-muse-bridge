@@ -1,0 +1,1683 @@
+#!/usr/bin/env python3
+"""Ergänzende Offline-Tests für icloud_mail.py mit einem RFC- und iCloud-näheren IMAP-Fake auf 127.0.0.1.
+
+Abweichend vom Fake in test_icloud_mail.py: Flags bleiben bei UID MOVE erhalten, echte Sequenznummern,
+\\Recent-Semantik (EXAMINE beansprucht nicht, SELECT schon), COPYUID untagged, tagged oder doppelt,
+SEARCH HEADER als Teilstring-Suche, keine SEARCH-Zeile bei null Treffern und APPEND mit zusätzlichem CRLF wie bei iCloud, andere Clients per Hook.
+Kein Zugriff auf iCloud, keine echten Mails, nur synthetische Daten. Aufruf: python3 test_icloud_realistisch.py"""
+import contextlib, datetime as dt, email, email.policy, hashlib, io, json, os, re, socket, socketserver, ssl, sys, tempfile, threading, unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import icloud_mail as m  # noqa: E402
+import test_icloud_mail as basis  # noqa: E402
+
+PW = "abcd-efgh-ijkl-mnop"
+K = "abcd1234" * 6
+VORLAGE = (f"From: Mail check <check@example.invalid>\r\n"
+           f"Date: Thu, 17 Dec 2026 06:42:00 +0000\r\n"
+           f"Message-ID: <{K}@example.invalid>\r\n"
+           f"Subject: Muse MOVE test {K}\r\n"
+           "Auto-Submitted: auto-generated\r\n\r\nIMAP MOVE test.\r\n").encode("ascii")
+assert len(VORLAGE) == 286
+
+
+class Box:
+    def __init__(self, val, attrs=()):
+        self.val, self.next, self.attrs, self.mails = val, 1, list(attrs), {}  # uid -> dict
+
+    def seq(self, uid):
+        return sorted(self.mails).index(uid) + 1
+
+
+class RealServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+
+    def __init__(self, copyuid="untagged", search="rfc", condstore=True, recent=False, caps_move=False,
+                 leere_suche="ohne_zeile", move_loescht_deleted=False):
+        super().__init__(("127.0.0.1", 0), RealSitzung)
+        self.boxes = {"INBOX": Box(1), "Junk": Box(2, ["\\Junk"]), "Deleted Messages": Box(3, ["\\Trash"]),
+                      "Gefiltert": Box(99)}
+        self.boxes["Gefiltert"].next = 30
+        self.copyuid, self.search, self.condstore, self.recent, self.caps_move = copyuid, search, condstore, recent, caps_move
+        # iCloud sendet bei null Treffern keine SEARCH-Zeile (imaplib liefert dann [None]).
+        # "zeile": RFC-3501-Verhalten "* SEARCH". "esearch": unerwartete ESEARCH-Antwort.
+        self.leere_suche, self.uid_suche_blind = leere_suche, False
+        self.move_loescht_deleted = move_loescht_deleted
+        self.deleted_suche_fehler = None
+        self.modseq = 100
+        self.befehle, self.nach = [], []   # nach: Liste von callables(server, befehl, ordnername) nach jedem Befehl
+        self.lock = threading.Lock()
+        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
+
+    def neu(self, box, roh, flags=(), recent=True):
+        b = self.boxes[box]
+        u = b.next
+        b.next += 1
+        self.modseq += 1
+        b.mails[u] = {"roh": roh, "flags": set(flags), "modseq": self.modseq, "recent": recent,
+                      "idate": dt.datetime(2026, 12, 17, 6, 42, tzinfo=dt.timezone.utc)}
+        return u
+
+    def aendere(self, box, uid, add=(), remove=()):
+        x = self.boxes[box].mails[uid]
+        x["flags"] |= set(add)
+        x["flags"] -= set(remove)
+        self.modseq += 1
+        x["modseq"] = self.modseq
+
+
+class RealSitzung(socketserver.StreamRequestHandler):
+    disable_nagle_algorithm = True
+
+    def handle(self):
+        s = self.server
+        box, name, ro, recent_mine = None, None, True, set()
+
+        def aus(t):
+            self.wfile.write((t if isinstance(t, bytes) else t.encode()) + b"\r\n")
+
+        aus("* OK [CAPABILITY IMAP4rev1] bereit")
+        for zeile in self.rfile:
+            t, _, rest = zeile.decode().rstrip("\r\n").partition(" ")
+            cmd = rest.split(" ")[0].upper()
+            s.befehle.append((name, rest if cmd != "LOGIN" else "LOGIN"))
+            if cmd == "CAPABILITY":
+                caps = ["IMAP4rev1", "UIDPLUS", "ESEARCH"] + (["CONDSTORE"] if s.condstore else []) + (["MOVE"] if s.caps_move else [])
+                aus("* CAPABILITY " + " ".join(caps)); aus(t + " OK done")
+            elif cmd == "LOGIN":
+                aus(t + (" OK done" if PW in rest else " NO [AUTHENTICATIONFAILED] x"))
+            elif cmd == "LIST":
+                for n, b in s.boxes.items():
+                    aus(f'* LIST ({" ".join(b.attrs)}) "/" "{n}"')
+                aus(t + " OK done")
+            elif cmd in ("SELECT", "EXAMINE"):
+                name = re.search(r'"(.+)"', rest)[1]
+                box, ro = s.boxes[name], cmd == "EXAMINE"
+                recent_mine = set()
+                with s.lock:
+                    for u, x in box.mails.items():
+                        if x["recent"]:
+                            recent_mine.add(u)
+                            if not ro:
+                                x["recent"] = False   # read-write Sitzung beansprucht \Recent
+                aus(f"* {len(box.mails)} EXISTS")
+                aus(f"* {len(recent_mine) if s.recent else 0} RECENT")
+                aus(f"* OK [UIDVALIDITY {box.val}] x")
+                if s.condstore:
+                    aus(f"* OK [HIGHESTMODSEQ {s.modseq}] x")
+                aus(t + " OK [READ-" + ("ONLY" if ro else "WRITE") + "] x")
+            elif cmd == "APPEND":
+                a = re.fullmatch(r'APPEND "([^"]+)" \(\\Seen\) \{(\d+)\}', rest)
+                aus("+ go")
+                roh = self.rfile.read(int(a[2])); self.rfile.readline()
+                u = s.neu(a[1], roh + b"\r\n", [r"\Seen"])   # iCloud-Verhalten: +CRLF
+                aus(f"{t} OK [APPENDUID {s.boxes[a[1]].val} {u}] x")
+            elif cmd == "UID":
+                bef = rest.split(" ")[1].upper()
+                if bef == "SEARCH":
+                    krit = rest.split(" ", 2)[2]
+                    tr = sorted(box.mails)
+                    mh = re.fullmatch(r'HEADER Message-ID "((?:[^"\\]|\\.)*)"', krit)
+                    if mh:
+                        g = re.sub(r"\\(.)", r"\1", mh[1]).lower().encode()
+                        def werte(roh):
+                            kopf = roh.split(b"\r\n\r\n", 1)[0]
+                            return [z.split(b":", 1)[1].strip().lower() for z in kopf.split(b"\r\n")
+                                    if z.lower().startswith(b"message-id:")]
+                        if s.search == "rfc":
+                            tr = [u for u in tr if any(g in w for w in werte(box.mails[u]["roh"]))]
+                        elif s.search == "exakt":
+                            tr = [u for u in tr if any(g == w for w in werte(box.mails[u]["roh"]))]
+                        elif s.search == "rfc_alt":
+                            tr = [u for u in tr if any(g in w for w in werte(box.mails[u]["roh"]))]
+                    elif krit.startswith("UID "):
+                        tr = [u for u in tr if u == int(krit.split()[1])]
+                    elif re.fullmatch(r'(FROM|SUBJECT) "(?:[^"\\]|\\.)*"', krit):
+                        feld, _, wert = krit.partition(" ")
+                        if getattr(s, "suche_fehler", None) == "NO":
+                            aus(t + " NO [UNAVAILABLE] x"); continue
+                        if getattr(s, "suche_fehler", None) == "BAD":
+                            aus(t + " BAD x"); continue
+                        if feld in getattr(s, "suche_leer", ()):
+                            if s.leere_suche == "zeile":
+                                aus("* SEARCH")
+                            aus(t + " OK done"); continue
+                        if getattr(s, "suche_fehler", None) == "muell":
+                            aus("* SEARCH 1 x"); aus(t + " OK done"); continue
+                        g = re.sub(r"\\(.)", r"\1", wert[1:-1]).lower().encode()
+                        def kopfwerte(roh, f=feld.lower().encode()):
+                            kopf = roh.split(b"\r\n\r\n", 1)[0]
+                            return [z.split(b":", 1)[1].strip().lower() for z in kopf.split(b"\r\n")
+                                    if z.lower().startswith(f + b":")]
+                        tr = [u for u in tr if any(g in w for w in kopfwerte(box.mails[u]["roh"]))]
+                    elif krit == "ALL":
+                        pass
+                    elif krit == "DELETED":
+                        df = getattr(s, "deleted_suche_fehler", None)
+                        if df == "NO":
+                            aus(t + " NO [UNAVAILABLE] x"); continue
+                        if df == "BAD":
+                            aus(t + " BAD x"); continue
+                        if df == "muell":
+                            aus("* SEARCH 1 x"); aus(t + " OK done"); continue
+                        if df == "esearch":
+                            aus('* ESEARCH (TAG "' + t + '") UID'); aus(t + " OK done"); continue
+                        tr = [u for u in tr if any(fl.lower() == "\\deleted" for fl in box.mails[u]["flags"])]
+                    else:
+                        aus(t + " BAD SEARCH"); continue
+                    if krit.startswith("UID ") and s.uid_suche_blind:
+                        tr = []
+                    if s.leere_suche == "esearch":
+                        aus('* ESEARCH (TAG "' + t + '") UID' + (" ALL " + ",".join(map(str, tr)) if tr else ""))
+                    elif tr or s.leere_suche == "zeile":
+                        aus("* SEARCH" + "".join(f" {u}" for u in tr))
+                    aus(t + " OK done")
+                elif bef == "FETCH":
+                    u = int(rest.split(" ")[2])
+                    x = box.mails.get(u)
+                    if x:
+                        fl = set(x["flags"]) | ({r"\Recent"} if (s.recent and u in recent_mine) else set())
+                        ms = f" MODSEQ ({x['modseq']})" if s.condstore else ""
+                        idate = x["idate"].strftime("%d-%b-%Y %H:%M:%S +0000")
+                        aus(f'* {box.seq(u)} FETCH (UID {u} FLAGS ({" ".join(sorted(fl))}){ms} INTERNALDATE "{idate}" '
+                            f'RFC822.SIZE {len(x["roh"])} BODY[] {{{len(x["roh"])}}}'.encode() + b"\r\n" + x["roh"] + b")")
+                    aus(t + " OK done")
+                elif bef == "MOVE":
+                    if ro:
+                        aus(t + " NO [READ-ONLY]"); continue
+                    u = int(rest.split(" ")[2]); zname = re.search(r'"(.+)"', rest)[1]
+                    seq = box.seq(u)
+                    with s.lock:
+                        x = box.mails.pop(u)
+                        k = s.neu(zname, x["roh"], x["flags"])      # Flags bleiben erhalten
+                        if s.move_loescht_deleted:
+                            for du in [uid_k for uid_k, xm in box.mails.items()
+                                       if any(fl.lower() == "\\deleted" for fl in xm["flags"])]:
+                                box.mails.pop(du, None)
+                    cu = f"[COPYUID {s.boxes[zname].val} {u} {k}]"
+                    if s.copyuid in ("untagged", "beide", "widerspruch"):
+                        aus(f"* OK {cu} x")
+                    aus(f"* {seq} EXPUNGE")
+                    if s.copyuid == "widerspruch":
+                        cu = f"[COPYUID {s.boxes[zname].val} {u} {k + 1}]"
+                    aus(f"{t} OK {cu if s.copyuid in ('tagged', 'beide', 'widerspruch') else ''} x".replace("  ", " "))
+                else:
+                    aus(t + " BAD")
+            elif cmd == "NOOP":
+                aus(t + " OK done")
+            elif cmd == "LOGOUT":
+                aus("* BYE"); aus(t + " OK done"); return
+            else:
+                aus(t + " BAD")
+            for f in list(s.nach):
+                f(s, rest, name)
+
+
+class Basis(unittest.TestCase):
+    def starten(self, **kw):
+        self.s = RealServer(**kw)
+        for p in (mock.patch.object(m, "_TEST_TRANSPORT", m.imaplib.IMAP4),
+                  mock.patch.dict(os.environ, {"ICLOUD_APP_PASSWORT": PW, "ICLOUD_MAIL_TESTMODUS": "1",
+                                               "ICLOUD_MAIL_TESTSERVER": f"127.0.0.1:{self.s.server_address[1]}"})):
+            p.start(); self.addCleanup(p.stop)
+        self.addCleanup(self.s.server_close); self.addCleanup(self.s.shutdown)
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.z = Path(t.name)
+        self.protokoll = self.z / "MoveNachweis.json"
+
+    def lauf(self, *a):
+        o = io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(o):
+            rc = m.main(["--zustand", str(self.z), *map(str, a)])
+        self.aus = o.getvalue()
+        self.assertNotIn(PW, self.aus)
+        return rc
+
+    def altstand(self):
+        """Exakter Produktionszustand: v.1-Journal vor_hinweg, Testmail mit +CRLF in Gefiltert."""
+        uid = self.s.neu("Gefiltert", VORLAGE + b"\r\n", [r"\Seen"], recent=False)
+        with m.sitzung(self.z) as c:
+            bindung = c.move_bindung
+        d = {"format": 1, "bindung": bindung, "zeit_utc": "2026-12-17T06:42:00+00:00",
+             "sha256": hashlib.sha256(VORLAGE).hexdigest(), "ziel_val": 99, "inbox_val": 1,
+             "phase": "vor_hinweg", "append_uid": uid}
+        m.schreibe(self.protokoll, d)
+        self.s.befehle.clear()
+        return d
+
+    def moves(self):
+        return [b for _, b in self.s.befehle if b.startswith(("UID MOVE", "APPEND"))]
+
+    def phase(self):
+        return m.lade(self.protokoll, {})["phase"]
+
+
+class TestWiederaufnahmeRealistisch(Basis):
+    def test_R1_positiv_flags_erhalten_copyuid_untagged_rfc_suche(self):
+        self.starten()
+        self.altstand()
+        vorher = self.protokoll.read_bytes()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+        self.assertEqual(len(self.moves()), 2)
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.assertIn("MOVE=ja", self.aus)
+
+    def test_R2_copyuid_nur_im_tagged_ok(self):
+        self.starten(copyuid="tagged")
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+
+
+
+    def test_R5_asynchrones_keyword_nach_ankunft_in_inbox(self):
+        """Ein anderer Client oder Serverdienst setzt ein Keyword (MODSEQ steigt) kurz nach der Ankunft."""
+        self.starten()
+        self.altstand()
+        gesetzt = []
+        def keyword(s, rest, ordner):
+            if rest.startswith("UID FETCH") and ordner == "INBOX" and not gesetzt and s.boxes["INBOX"].mails:
+                u = max(s.boxes["INBOX"].mails)
+                s.aendere("INBOX", u, add={"$NotJunk"}); gesetzt.append(u)
+        self.s.nach.append(keyword)
+        rc = self.lauf("move-test", "--fortsetzen", "--ausfuehren")
+        self.assertEqual(rc, 1, self.aus)
+        self.assertEqual(self.phase(), "vor_rueckweg")
+        self.assertEqual(len(self.s.boxes["INBOX"].mails), 1)
+
+    def test_R6_anderer_client_verschiebt_testmail_aus_inbox(self):
+        """z.B. Junk-Filter oder Regel eines Mail-Clients."""
+        self.starten()
+        self.altstand()
+        def regel(s, rest, ordner):
+            if rest.startswith("UID MOVE") and s.boxes["INBOX"].mails:
+                u = max(s.boxes["INBOX"].mails)
+                x = s.boxes["INBOX"].mails.pop(u)
+                s.neu("Junk", x["roh"], x["flags"])
+        self.s.nach.append(regel)
+        rc = self.lauf("move-test", "--fortsetzen", "--ausfuehren")
+        self.assertEqual(rc, 1, self.aus)
+        self.assertEqual(self.phase(), "hinweg_gestartet")
+        self.assertEqual(len(self.s.boxes["Junk"].mails), 1)
+        # Danach ist jeder Folgeversuch dauerhaft gesperrt
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 1)
+        self.assertEqual(self.lauf("verbindung"), 1)
+
+    def test_R7_leere_suche_mit_und_ohne_search_zeile(self):
+        """iCloud: keine SEARCH-Zeile bei null Treffern ([None]). RFC 3501: "* SEARCH" ([b""])."""
+        for art in ("ohne_zeile", "zeile"):
+            with self.subTest(art=art):
+                self.starten(leere_suche=art)
+                self.altstand()
+                vorher = self.protokoll.read_bytes()
+                self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+                self.assertIn("Wiederaufnahme geprüft", self.aus)
+                self.assertEqual(self.protokoll.read_bytes(), vorher)
+                self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+                self.assertEqual(self.phase(), "bestaetigt")
+                self.assertEqual(len(self.moves()), 2)
+
+    def test_R7b_esearch_statt_search_sperrt_vor_jedem_move(self):
+        self.starten(leere_suche="esearch")
+        self.altstand()
+        vorher = self.protokoll.read_bytes()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 1)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+        self.assertIn("unerwartetem Format", self.aus)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertFalse(self.moves())
+
+    def test_R7c_unerwartete_zusaetzliche_uid_sperrt(self):
+        doppelt = f"From: a@x.test\r\nMessage-ID: <{K}@example.invalid>\r\n\r\nx\r\n".encode()
+        for ordner in ("Gefiltert", "INBOX"):
+            with self.subTest(ordner=ordner):
+                self.starten()
+                self.altstand()
+                self.s.neu(ordner, doppelt, recent=False)
+                vorher = self.protokoll.read_bytes()
+                self.assertEqual(self.lauf("move-test", "--fortsetzen"), 1)
+                self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+                self.assertIn("nicht eindeutig", self.aus)
+                self.assertEqual(self.protokoll.read_bytes(), vorher)
+                self.assertFalse(self.moves())
+
+    def test_R7d_quelle_nach_move_per_fetch_noch_sichtbar(self):
+        """Server meldet bei UID SEARCH nichts, die Mail liegt aber noch an der alten UID."""
+        self.starten()
+        self.altstand()
+        def bleibt(s, rest, ordner):
+            if rest.startswith("UID MOVE 30 "):
+                s.boxes["Gefiltert"].mails[30] = dict(s.boxes["INBOX"].mails[max(s.boxes["INBOX"].mails)])
+                s.uid_suche_blind = True
+        self.s.nach.append(bleibt)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+        self.assertIn("Quelle nach Test-MOVE unklar", self.aus)
+        self.assertEqual(self.phase(), "hinweg_gestartet")
+        self.assertEqual(len(self.moves()), 1)
+
+    def test_R8_flagged_durch_nutzer_kurz_vor_move(self):
+        """Der Nutzer markiert die Testmail zwischen letzter Pruefung und MOVE: kein zweiter MOVE, Phase bleibt hinweg_gestartet."""
+        self.starten()
+        self.altstand()
+        orig = m.schreibe
+        def schreibe(p, d):
+            orig(p, d)
+            if isinstance(d, dict) and d.get("phase") == "hinweg_gestartet":
+                self.s.aendere("Gefiltert", 30, add={r"\Flagged"})
+        with mock.patch.object(m, "schreibe", schreibe):
+            rc = self.lauf("move-test", "--fortsetzen", "--ausfuehren")
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(self.phase(), "hinweg_gestartet")
+        self.assertEqual(len(self.s.boxes["INBOX"].mails), 1)   # markierte Testmail bleibt in INBOX
+
+    def test_R9_rfc_teilstring_suche_mit_fremder_laengerer_message_id(self):
+        """Der Original-Fake vergleicht exakt. Nach RFC 3501 ist HEADER eine Teilstring-Suche."""
+        self.starten(search="rfc")
+        self.altstand()
+        self.s.neu("INBOX", f"From: a@x.test\r\nMessage-ID: <{K}@example.invalid> extra\r\n\r\nx\r\n".encode(), recent=False)
+        rc = self.lauf("move-test", "--fortsetzen")
+        self.assertEqual(rc, 1)   # unter RFC-Semantik blockiert dieser Fall; der Original-Test erwartet 0
+
+    def test_R10_abbruch_zwischen_jedem_schritt_der_ausfuehrung(self):
+        """Prozessabbruch (z.B. SIGKILL) nach jedem Journal-Schreibvorgang: nie ein zweiter MOVE derselben Phase."""
+        for n in (1, 2, 3):
+            with self.subTest(nach_schreibvorgang=n):
+                self.starten()
+                self.altstand()
+                orig, zaehler = m.schreibe, [0]
+                def schreibe(p, d):
+                    orig(p, d)
+                    zaehler[0] += 1
+                    if zaehler[0] == n:
+                        raise KeyboardInterrupt
+                with mock.patch.object(m, "schreibe", schreibe):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.lauf("move-test", "--fortsetzen", "--ausfuehren")
+                vorher = len(self.moves())
+                self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0 if n == 3 else 1, self.aus)
+                self.assertEqual(len(self.moves()), vorher)
+
+
+class TestRegulaerRealistisch(basis.MailTestBasis):
+    """Original-Fake mit kopiere_flags=True (realistisch)."""
+
+    def _vorbereiten(self, hook=None):
+        self.start(kopiere_flags=True, hook=hook)
+        self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt 2"))
+        self.lauf("pruefen")
+        self.assertEqual(self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()]), 0, self.aus)
+
+
+
+
+
+    def test_V5_kein_expunge_close_store_copy_im_gesamtablauf(self):
+        self._vorbereiten()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertFalse([b for b in self.s.befehle if re.search(r"\b(EXPUNGE|CLOSE|STORE|COPY|DELETE)\b", b)])
+
+
+class TestAbmeldeziel(unittest.TestCase):
+    def pruefe(self, ips):
+        infos = [(None, None, None, None, (ip, 443)) for ip in ips]
+        with mock.patch.object(m.socket, "getaddrinfo", return_value=infos):
+            return m.abmelde_ziel_pruefen("https://news.example.test/u?x=1")
+
+    def test_A1_interne_adressen_gesperrt(self):
+        for ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "fe80::1", "fc00::1",
+                   "::ffff:10.0.0.1", "0.0.0.0", "224.0.0.1", "192.0.0.1", "::", "2001:db8::1"):
+            with self.subTest(ip=ip):
+                with self.assertRaises(m.Stopp):
+                    self.pruefe([ip])
+
+    def test_A2_gemischte_aufloesung_gesperrt(self):
+        with self.assertRaises(m.Stopp):
+            self.pruefe(["93.184.216.34", "10.0.0.1"])
+
+
+    def test_A3_nat64_praefix_gesperrt(self):
+        with self.assertRaises(m.Stopp):
+            self.pruefe(["64:ff9b::a00:1"])
+
+    def test_A4_keine_ip_literale_ports_userinfo(self):
+        for url in ("https://10.0.0.1/x", "https://[::1]/x", "http://a.test/x", "https://a.test:8443/x",
+                    "https://u:p@a.test/x", "https://localhost/x"):
+            with self.subTest(url=url):
+                with self.assertRaises(m.Stopp):
+                    m.abmelde_ziel_pruefen(url)
+
+class FakeC:
+    def __init__(self, werte):
+        self.werte = werte
+
+    def response(self, code):
+        return code, self.werte
+
+
+class TestUidAntwort(unittest.TestCase):
+    def test_identische_werte_zusammengefasst(self):
+        self.assertEqual(m._uid_antwort(FakeC([b"99 31 2", b"99 31 2"]), "COPYUID", 3), (99, 31, 2))
+        self.assertEqual(m._uid_antwort(FakeC([b"99 31 2", b"99  31 2"]), "COPYUID", 3), (99, 31, 2))
+        self.assertEqual(m._uid_antwort(FakeC([b"7", b"7", b"7"]), "UIDVALIDITY", 1), (7,))
+
+    def test_abweichende_oder_ungueltige_werte_gesperrt(self):
+        for werte in ([b"99 31 2", b"99 31 3"], [b"99 31 2", None], [None], [], None,
+                      [b"7", b"8"], [b"99 31"], [b"99 31 2 5"], [b"0 31 2"], [b"99 31:32 2"],
+                      [b"99 31 2", b"99 31 2 "[:-1] + b"x"], [b"4294967296 1 2"]):
+            with self.subTest(werte=werte):
+                anzahl = 1 if werte and werte[0] in (b"7",) else 3
+                self.assertIsNone(m._uid_antwort(FakeC(werte), "COPYUID", anzahl))
+
+
+class TestHoleDetailRecent(unittest.TestCase):
+    def antwort(self, *teile):
+        c = mock.Mock(capabilities=("CONDSTORE",))
+        c.uid.return_value = ("OK", list(teile))
+        return m.hole_detail(c, 31)
+
+    def test_recent_wird_ignoriert_andere_flags_bleiben(self):
+        roh = b"a\r\n\r\nb"
+        hd = self.antwort((b'1 (UID 31 FLAGS (\\Seen \\Recent \\Flagged) MODSEQ (5) RFC822.SIZE 6 BODY[] {6}', roh), b")")
+        self.assertEqual(hd["flags"], {b"\\seen", b"\\flagged"})
+        self.assertTrue(hd["flags_ok"])
+
+    def test_widerspruechliche_flags_ausser_recent_bleiben_gesperrt(self):
+        roh = b"a\r\n\r\nb"
+        hd = self.antwort((b'1 (UID 31 FLAGS (\\Seen \\Recent) MODSEQ (5) RFC822.SIZE 6 BODY[] {6}', roh), b")",
+                          b"1 (UID 31 FLAGS (\\Seen))")
+        self.assertTrue(hd["flags_ok"])
+        hd = self.antwort((b'1 (UID 31 FLAGS (\\Seen) MODSEQ (5) RFC822.SIZE 6 BODY[] {6}', roh), b")",
+                          b"1 (UID 31 FLAGS (\\Seen \\Flagged))")
+        self.assertFalse(hd["flags_ok"])
+
+
+class TestPatchLive(Basis):
+    def test_P1_copyuid_doppelt_identisch_jetzt_bestaetigt(self):
+        self.starten(copyuid="beide")
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+        self.assertEqual(len(self.moves()), 2)
+        self.assertEqual(sorted(self.s.boxes["Gefiltert"].mails), [31])
+        self.assertFalse(self.s.boxes["INBOX"].mails)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertIn("bereits bestätigt", self.aus)
+        self.assertEqual(len(self.moves()), 2)
+
+    def test_P2_copyuid_widerspruechlich_bleibt_gesperrt(self):
+        self.starten(copyuid="widerspruch")
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+        self.assertIn("COPYUID", self.aus)
+        self.assertEqual(self.phase(), "hinweg_gestartet")
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+        self.assertEqual(len(self.moves()), 1)
+
+    def test_P3_recent_von_anderem_client_beansprucht_jetzt_bestaetigt(self):
+        self.starten(recent=True)
+        self.altstand()
+        def anderer_client(s, rest, ordner):
+            if rest.startswith("UID FETCH") and ordner == "INBOX":
+                for x in s.boxes["INBOX"].mails.values():
+                    x["recent"] = False
+        self.s.nach.append(anderer_client)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+
+    def test_P4_recent_auf_testmail_in_gefiltert_beim_hinweg(self):
+        self.starten(recent=True)
+        self.altstand()
+        self.s.boxes["Gefiltert"].mails[30]["recent"] = True     # noch von keiner Sitzung beansprucht
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+
+    def test_P5_keyword_oder_modseq_aenderung_sperrt_weiterhin(self):
+        self.starten()
+        self.altstand()
+        gesetzt = []
+        def keyword(s, rest, ordner):
+            if rest.startswith("UID FETCH") and ordner == "INBOX" and not gesetzt and s.boxes["INBOX"].mails:
+                u = max(s.boxes["INBOX"].mails)
+                s.aendere("INBOX", u, add={"$NotJunk"}); gesetzt.append(u)
+        self.s.nach.append(keyword)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+        self.assertEqual(self.phase(), "vor_rueckweg")
+
+    def test_P6_flagged_kurz_vor_move_sperrt_weiterhin(self):
+        self.starten(recent=True)
+        self.altstand()
+        orig = m.schreibe
+        def schreibe(p, d):
+            orig(p, d)
+            if isinstance(d, dict) and d.get("phase") == "hinweg_gestartet":
+                self.s.aendere("Gefiltert", 30, add={r"\Flagged"})
+        with mock.patch.object(m, "schreibe", schreibe):
+            self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(self.phase(), "hinweg_gestartet")
+
+    def test_P7_deleted_und_flagged_vor_dem_lauf_sperren_weiterhin(self):
+        for flag in (r"\Deleted", r"\Flagged"):
+            with self.subTest(flag=flag):
+                self.starten(recent=True)
+                self.altstand()
+                self.s.aendere("Gefiltert", 30, add={flag})
+                vorher = self.protokoll.read_bytes()
+                self.assertEqual(self.lauf("move-test", "--fortsetzen"), 1)
+                self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+                self.assertEqual(self.protokoll.read_bytes(), vorher)
+                self.assertFalse(self.moves())
+
+
+class TestPatchRegulaer(basis.MailTestBasis):
+    def _vorbereiten(self):
+        self.start(kopiere_flags=True)
+        self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        self.lauf("pruefen")
+        self.assertEqual(self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()]), 0, self.aus)
+
+    def _mit_copyuid(self, zusatz):
+        orig = m._uid_antwort
+        def mehrfach(c, code, anzahl):
+            if code == "COPYUID":
+                w = c.untagged_responses.get("COPYUID")
+                if w:
+                    w.append(zusatz(w[0]))
+            return orig(c, code, anzahl)
+        return mock.patch.object(m, "_uid_antwort", mehrfach)
+
+    def test_P8_regulaer_identisches_copyuid_doppelt_verschoben(self):
+        self._vorbereiten()
+        with self._mit_copyuid(lambda w: w):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual([v["status"] for v in verlauf.values()], ["verschoben"])
+        self.assertFalse(any("transfer" in v for v in verlauf.values()))
+
+    def test_P9_regulaer_abweichendes_copyuid_bleibt_unklar(self):
+        self._vorbereiten()
+        with self._mit_copyuid(lambda w: w[:-1] + b"9"):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual([v["status"] for v in verlauf.values()], ["in_arbeit"])
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), 1)
+
+
+class TestM3KeineZweiteTestmail(Basis):
+    def neuer_lauf(self):
+        return self.lauf("move-test", "--ausfuehren")
+
+    def appends(self):
+        return [b for _, b in self.s.befehle if b.startswith("APPEND")]
+
+    def gesperrt(self):
+        self.assertEqual(self.neuer_lauf(), 1, self.aus)
+        self.assertFalse(self.appends())
+        self.assertFalse(self.protokoll.exists())
+
+    def test_M3_1_fruehere_testmail_in_jedem_ordner_sperrt(self):
+        for ordner in ("Gefiltert", "INBOX", "Junk", "Deleted Messages"):
+            with self.subTest(ordner=ordner):
+                self.starten()
+                self.s.neu(ordner, VORLAGE + b"\r\n", [r"\Seen"], recent=False)
+                self.gesperrt()
+                self.assertIn("Frühere Testmail", self.aus)
+                self.assertIn(ordner, self.aus)
+
+    def test_M3_2_ein_merkmal_genuegt(self):
+        for roh in (b"From: Mail check <check@example.invalid>\r\nSubject: anders\r\n\r\nx\r\n",
+                    b"From: a@x.test\r\nSubject: Muse MOVE test 123\r\n\r\nx\r\n",
+                    b"From: CHECK@EXAMPLE.INVALID\r\nSubject: x\r\n\r\nx\r\n"):
+            with self.subTest(roh=roh):
+                self.starten()
+                self.s.neu("Gefiltert", roh, recent=False)
+                self.gesperrt()
+
+    def test_M3_3_ohne_fruehere_testmail_genau_eine_probe(self):
+        self.starten()
+        self.s.neu("INBOX", b"From: a@x.test\r\nSubject: Hallo\r\n\r\nMuse MOVE test check@example.invalid\r\n", recent=False)
+        self.s.neu("Gefiltert", b"From: check@other.test\r\nSubject: Muse test\r\n\r\nx\r\n", recent=False)
+        self.assertEqual(self.neuer_lauf(), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+        self.assertEqual(len(self.appends()), 1)
+        vor_append = [b for _, b in self.s.befehle[:[b for _, b in self.s.befehle].index(self.appends()[0])]]
+        self.assertFalse([b for b in vor_append if b.startswith(("SELECT", "UID MOVE", "CREATE"))])
+        self.assertEqual(sum(b.startswith("UID SEARCH FROM") for b in vor_append), len(self.s.boxes))
+        self.assertEqual(sum(b.startswith("UID SEARCH SUBJECT") for b in vor_append), len(self.s.boxes))
+        self.assertEqual(self.neuer_lauf(), 0, self.aus)
+        self.assertIn("bereits bestätigt", self.aus)
+        self.assertEqual(len(self.appends()), 1)
+
+    def test_M3_4_nachweis_fehlt_anderes_zustandsverzeichnis(self):
+        self.starten()
+        self.assertEqual(self.neuer_lauf(), 0, self.aus)
+        self.protokoll.unlink()                     # z.B. neuer Arbeitsordner ohne alten Zustand
+        self.assertEqual(self.neuer_lauf(), 1, self.aus)
+        self.assertIn("Frühere Testmail in „Gefiltert“", self.aus)
+        self.assertEqual(len(self.appends()), 1)
+        self.assertFalse(self.protokoll.exists())
+
+    def test_M3_5_unklare_suche_sperrt(self):
+        for art in ("NO", "muell", "esearch"):
+            with self.subTest(art=art):
+                self.starten(leere_suche="esearch" if art == "esearch" else "ohne_zeile")
+                if art != "esearch":
+                    self.s.suche_fehler = art
+                self.gesperrt()
+
+    def test_M3_6_fortsetzen_unveraendert_ohne_suche(self):
+        self.starten()
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertFalse([b for _, b in self.s.befehle if b.startswith("APPEND")])
+        # Nur die lesende Selbstpruefung im Filterordner, keine Sperrsuche ueber alle Ordner
+        self.assertEqual({o for o, b in self.s.befehle if b.startswith(("UID SEARCH FROM", "UID SEARCH SUBJECT"))},
+                         {"Gefiltert"})
+        self.assertEqual(self.phase(), "bestaetigt")
+
+    def test_M3_7_offener_nachweis_sperrt_vor_jeder_suche(self):
+        self.starten()
+        self.altstand()
+        self.assertEqual(self.neuer_lauf(), 1)
+        self.assertIn("Offener MOVE-Test", self.aus)
+        self.assertFalse([b for _, b in self.s.befehle if "SEARCH" in b or b.startswith("APPEND")])
+
+
+class TestSuchsperreSelbstpruefung(Basis):
+    def lesend(self):
+        vorher = self.protokoll.read_bytes()
+        rc = self.lauf("move-test", "--fortsetzen")
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertFalse([b for _, b in self.s.befehle if b.startswith(("SELECT", "APPEND", "UID MOVE"))])
+        return rc
+
+    def test_S1_wirksam_gemeldet_und_lesend(self):
+        self.starten()
+        self.altstand()
+        self.assertEqual(self.lesend(), 0, self.aus)
+        self.assertIn("Suchsperre gegen zweite Testmail: wirksam", self.aus)
+        self.assertIn("UID 30", self.aus)
+        self.assertIn("Wiederaufnahme geprüft", self.aus)
+        suchen = [(o, b) for o, b in self.s.befehle if b.startswith(("UID SEARCH FROM", "UID SEARCH SUBJECT"))]
+        self.assertEqual(suchen, [("Gefiltert", 'UID SEARCH FROM "check@example.invalid"'),
+                                  ("Gefiltert", 'UID SEARCH SUBJECT "Muse MOVE test"')])
+
+    def test_S2_icloud_findet_nichts_meldet_nicht_belegt_ohne_sperre(self):
+        for leer in ({"FROM"}, {"SUBJECT"}, {"FROM", "SUBJECT"}):
+            with self.subTest(leer=leer):
+                self.starten()
+                self.altstand()
+                self.s.suche_leer = leer
+                self.assertEqual(self.lesend(), 0, self.aus)
+                self.assertIn("NICHT belegt", self.aus)
+                for feld in leer:
+                    self.assertIn(f"{feld}: Testmail nicht gefunden", self.aus)
+                self.assertNotIn(": wirksam", self.aus)
+                self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+                self.assertEqual(self.phase(), "bestaetigt")
+
+    def test_S3_abgelehnte_oder_unklare_suche(self):
+        for art, text in (("NO", "Suche abgelehnt"), ("BAD", "Suche abgelehnt"), ("muell", "Antwort unklar")):
+            with self.subTest(art=art):
+                self.starten()
+                self.altstand()
+                self.s.suche_fehler = art
+                self.assertEqual(self.lesend(), 0, self.aus)
+                self.assertIn("NICHT belegt", self.aus)
+                self.assertIn(text, self.aus)
+
+    def test_S4_weitere_treffer_werden_genannt(self):
+        self.starten()
+        self.altstand()
+        self.s.neu("Gefiltert", b"From: Mail check <check@example.invalid>\r\nSubject: alt\r\n\r\nx\r\n", recent=False)
+        self.assertEqual(self.lesend(), 0, self.aus)
+        self.assertIn("wirksam", self.aus)
+        self.assertIn("Weitere passende Mails in „Gefiltert“: UID 31", self.aus)
+
+    def test_S5_uidvalidity_wechsel_vor_selbstpruefung_sperrt(self):
+        self.starten()
+        self.altstand()
+        def wechsel(s, rest, ordner):
+            if rest.startswith("UID SEARCH HEADER") and ordner == "INBOX":
+                s.boxes["Gefiltert"].val = 100
+        self.s.nach.append(wechsel)
+        vorher = self.protokoll.read_bytes()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+        self.assertIn("UIDVALIDITY", self.aus)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertFalse(self.moves())
+
+    def test_S6_verbindungsabbruch_waehrend_selbstpruefung_sperrt(self):
+        self.starten()
+        self.altstand()
+        orig = m.imaplib.IMAP4.uid
+        def uid(c, cmd, *args):
+            if cmd == "SEARCH" and args and args[0] == "SUBJECT":
+                raise m.imaplib.IMAP4.abort("Abbruch")
+            return orig(c, cmd, *args)
+        vorher = self.protokoll.read_bytes()
+        with mock.patch.object(m.imaplib.IMAP4, "uid", uid):
+            self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 1)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertFalse(self.moves())
+
+    def test_S7_ausfuehren_meldet_selbstpruefung_vor_dem_move(self):
+        self.starten()
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertLess(self.aus.index("Suchsperre gegen zweite Testmail: wirksam"), self.aus.index("MOVE bestätigt"))
+        befehle = [b for _, b in self.s.befehle]
+        self.assertLess(max(i for i, b in enumerate(befehle) if b.startswith("UID SEARCH SUBJECT")),
+                        min(i for i, b in enumerate(befehle) if b.startswith("UID MOVE")))
+
+
+
+class FakeSuche:
+    def __init__(self, daten, esearch=None, typ="OK"):
+        self.daten, self.esearch, self.typ = daten, esearch, typ
+
+        self.offen = None
+
+    def uid(self, *args):
+        self.offen = self.esearch      # der Server antwortet waehrend des Befehls
+        return self.typ, self.daten
+
+    def response(self, code):
+        wert, self.offen = self.offen, None
+        return code, [wert]
+
+
+class TestUidSuche(unittest.TestCase):
+    def test_leer_in_allen_formen(self):
+        for daten in ([None], [], [b""]):
+            with self.subTest(daten=daten):
+                self.assertEqual(m._uid_suche(FakeSuche(daten), "Test", "ALL"), [])
+
+    def test_treffer_streng(self):
+        self.assertEqual(m._uid_suche(FakeSuche([b"31"]), "Test", "ALL"), [31])
+        self.assertEqual(m._uid_suche(FakeSuche([b"31 45"]), "Test", "ALL"), [31, 45])
+        for daten in ([b"31", b""], [b"31", b"45"], [b"31 31"], [b"abc"], [b"0"], [b"31:45"], [None, None], [(b"x", b"y")]):
+            with self.subTest(daten=daten):
+                with self.assertRaises(m.Stopp):
+                    m._uid_suche(FakeSuche(daten), "Test", "ALL")
+
+    def test_esearch_oder_fehler_sperrt(self):
+        with self.assertRaises(m.Stopp):
+            m._uid_suche(FakeSuche([None], esearch=b'(TAG "A1") UID'), "Test", "ALL")
+        with self.assertRaises(m.Stopp):
+            m._uid_suche(FakeSuche([b"no"], typ="NO"), "Test", "ALL")
+
+
+class TestAbmeldungenZweiStufen(basis.MailTestBasis):
+    """abmeldungen lädt erst Kopfzeilen und die ganze Mail nur bei einem Kandidaten (ab 2026-12-17.6)."""
+
+    def einrichten(self):
+        self.start()
+        datum = (dt.date.today() - dt.timedelta(days=10)).isoformat()
+        (self.z / "a.json").write_text(json.dumps([
+            {"name": "Shop", "domains": ["shop.test"], "datum": datum, "status": "abgemeldet", "weg": "t", "beleg": "t"},
+            {"name": "Verein", "domains": ["verein.test"], "list_ids": ["liste.verein.test"], "datum": datum,
+             "status": "angenommen", "weg": "t", "beleg": "t"},
+        ]))
+        self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "a.json"), 0, self.aus)
+        mail, groß = basis.mail, "x" * 50000
+        doppelt = mail("Shop <news@shop.test>", "Doppelt", tage=1)
+        zeit = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)
+        kandidaten = [
+            ("INBOX", mail("Shop <news@shop.test>", "Angebot 1", tage=2), None),
+            ("Junk", mail("Shop <angebote@shop.test>", "Angebot 2", tage=3), None),
+            ("INBOX", mail("Liste <post@versand.test>", "Rundbrief", extra="List-ID: Rundbrief <liste.verein.test>\r\n"), None),
+            ("INBOX", doppelt, zeit),
+            ("Deleted Messages", doppelt, zeit),
+            ("INBOX", mail("Shop <news@shop.test", "Kaputter Absender", tage=1), None),
+        ]
+        fremd = [
+            ("INBOX", mail("Bank <info@bank.test>", "Kontoauszug", text=groß)),
+            ("INBOX", mail("Shop DE <news@shop.de>", "Andere Domain", tage=4)),
+            ("INBOX", mail("Freund <a@freunde.test>", "Hallo", text=groß, anhang="bild.pdf")),
+            ("Junk", mail("Spam <x@spam.test>", "Gewinn", text=groß)),
+            ("Deleted Messages", mail("Alt <b@alt.test>", "Alt", text=groß)),
+            ("INBOX", mail("Liste <post@versand.test>", "Andere Liste", extra="List-ID: <liste.andere.test>\r\n")),
+        ]
+        for ordner, roh, idate in kandidaten:
+            self.s.neu(ordner, roh, internaldate=idate)
+        for ordner, roh in fremd:
+            self.s.neu(ordner, roh)
+        return len(kandidaten), len(kandidaten) + len(fremd)
+
+    def bericht(self):
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        fetch = [b for b in self.s.befehle if b.startswith("UID FETCH")]
+        voll = sum("BODY.PEEK[]" in b for b in fetch)
+        kopf = sum("BODY.PEEK[HEADER]" in b for b in fetch)
+        return json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"], self.aus, voll, kopf
+
+    def test_A1_gleiches_ergebnis_nur_kandidaten_ganz_geladen(self):
+        n_kand, n_alle = self.einrichten()
+        neu, aus_neu, voll, kopf = self.bericht()
+        self.assertEqual((voll, kopf), (n_kand, n_alle))
+        # Gegenprobe: Kopfabruf liefert die ganze Mail, also das Verhalten bis 2026-12-17.5.
+        echt = m.hole
+        def ganz(c, uid, teil="BODY.PEEK[]"):
+            return echt(c, uid, "BODY.PEEK[]")
+        with mock.patch.object(m, "hole", ganz):
+            alt, aus_alt, voll_alt, _ = self.bericht()
+        self.assertEqual(voll_alt, n_alle + n_kand)
+        self.assertEqual(neu, alt)
+        self.assertEqual(aus_neu, aus_alt)
+        funde = {e["id"]: e for e in neu}
+        self.assertTrue(funde["shop.test"]["stand"])
+        self.assertIn("Rundbrief", json.dumps(funde["verein.test"], ensure_ascii=False))
+
+    def test_A2_kopfabruf_fehlerhaft_sperrt_wie_bisher(self):
+        self.einrichten()
+        echt = m.hole_detail
+        def kaputt(c, uid, teil="BODY.PEEK[]"):
+            if teil == "BODY.PEEK[HEADER]":
+                raise m.Stopp("Die Mail wurde nicht eindeutig geliefert.")
+            return echt(c, uid, teil)
+        with mock.patch.object(m, "hole_detail", kaputt):
+            self.assertNotEqual(self.lauf("abmeldungen"), 0)
+        self.assertIn("nicht eindeutig", self.aus)
+
+    def test_A3_zuordnung_aus_kopfzeilen_gleich_ganzer_mail(self):
+        fixtures = json.loads((Path(m.__file__).parent / "header_fixtures.json").read_text())
+        proben = ["\r\n".join(z).encode() + b"\r\n\r\nText\r\n" for z in fixtures.values()]
+        proben += [basis.mail(v, "B", extra=x, text="y" * 3000, anhang=a) for v, x, a in (
+            ("Shop <news@shop.test>", "", None), ("S <n@mail.shop.de>", "", "a.pdf"),
+            ("L <p@versand.test>", "List-ID: R <liste.verein.test>\r\n", None), ("Kaputt <n@shop.test", "", None))]
+        eintraege = [{"domains": ["shop.test"]}, {"domains": ["verein.test"], "list_ids": ["liste.verein.test"]},
+                     {"domains": ["x.test"], "alias_domains": ["shop.de"]}]
+        for roh in proben:
+            ganz = email.message_from_bytes(roh, policy=email.policy.default)
+            kopf = email.message_from_bytes(roh.split(b"\r\n\r\n")[0] + b"\r\n\r\n", policy=email.policy.default)
+            von = m.email.utils.parseaddr(m.kopf(ganz, "From"))[1]
+            for e in eintraege + [{"domains": [von.rpartition("@")[2] or "leer.test"]}]:
+                with self.subTest(von=von, e=e):
+                    self.assertEqual(m.zuordnung(e, kopf), m.zuordnung(e, ganz))
+
+
+class TestN1SchutzGeloeschterMails(Basis):
+    def _mit_move_nachweis(self, **kw):
+        self.starten(**kw)
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+        self.s.boxes["Gefiltert"].mails.clear()
+        self.s.befehle.clear()
+
+    def _liste(self):
+        return json.loads((self.z / "Pruefliste.json").read_text())["eintraege"]
+
+    def _entscheide(self, *paare):
+        (self.z / "e.json").write_text(json.dumps([
+            {"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": w, "art": a, "grund": "Test"}
+            for e, w, a in paare
+        ]))
+        return self.lauf("entscheiden", "--datei", self.z / "e.json")
+
+    def _freigabe_id(self):
+        match = re.search(r"Freigabe-ID:\s*([0-9a-f]+)", self.aus)
+        self.assertIsNotNone(match, self.aus)
+        return match.group(1)
+
+    def test_N1_1_fremde_deleted_in_inbox_stoppt_verschieben(self):
+        self._mit_move_nachweis()
+        u_werbung = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        u_del1 = self.s.neu("INBOX", basis.mail("Freund <a@freunde.test>", "Alt 1"), [r"\Deleted"])
+        u_del2 = self.s.neu("INBOX", basis.mail("Freund <b@freunde.test>", "Alt 2"), [r"\Deleted"])
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e = next(x for x in self._liste() if x["uid"] == u_werbung)
+        self.assertEqual(self._entscheide((e, "aussortieren", "werbung")), 0, self.aus)
+        self.s.befehle.clear()
+        rc = self.lauf("verschieben", "--ausfuehren")
+        self.assertEqual(rc, 0, self.aus)
+        self.assertFalse(self.moves())
+        self.assertIn("INBOX", self.aus)
+        self.assertIn("2", self.aus)
+        self.assertIn("INBOX: 1", self.aus)
+        self.assertEqual(set(self.s.boxes["INBOX"].mails), {u_werbung, u_del1, u_del2})
+        self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 0)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e["instanz_id"]]["status"], "offen")
+        self.assertIn("(\\Deleted)", verlauf[e["instanz_id"]]["status_grund"])
+        self.assertTrue(verlauf[e["instanz_id"]].get("status_utc"))
+        self.assertNotIn("transfer", verlauf[e["instanz_id"]])
+
+    def test_N1_2_fremde_deleted_in_junk_und_gefiltert_stoppt_retten_und_zurueckholen(self):
+        # Retten aus Junk
+        self._mit_move_nachweis()
+        u_ziel = self.s.neu("Junk", basis.mail("Amt <post@behoerde.test>", "Bescheid"))
+        u_del = self.s.neu("Junk", basis.mail("Spam <x@spam.test>", "Geloescht"), [r"\Deleted"])
+        self.assertEqual(self.lauf("retten", "--uid", u_ziel), 0, self.aus)
+        fid = self._freigabe_id()
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("retten", "--uid", u_ziel, "--ausfuehren", "--freigabe", fid), 1, self.aus)
+        self.assertFalse(self.moves())
+        self.assertIn("Junk", self.aus)
+        self.assertIn("1", self.aus)
+        self.assertEqual(set(self.s.boxes["Junk"].mails), {u_ziel, u_del})
+        self.assertEqual(len(self.s.boxes["INBOX"].mails), 0)
+
+        # Zurückholen aus Gefiltert
+        self._mit_move_nachweis()
+        u_ziel = self.s.neu("Gefiltert", basis.mail("Shop <news@shop.test>", "Bestellung"))
+        u_del1 = self.s.neu("Gefiltert", basis.mail("Shop <a@shop.test>", "Del 1"), [r"\Deleted"])
+        u_del2 = self.s.neu("Gefiltert", basis.mail("Shop <b@shop.test>", "Del 2"), [r"\Deleted"])
+        self.assertEqual(self.lauf("zurueckholen", "--uid", u_ziel), 0, self.aus)
+        fid = self._freigabe_id()
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zurueckholen", "--uid", u_ziel, "--ausfuehren", "--freigabe", fid), 1, self.aus)
+        self.assertFalse(self.moves())
+        self.assertIn("Gefiltert", self.aus)
+        self.assertIn("2", self.aus)
+        self.assertEqual(set(self.s.boxes["Gefiltert"].mails), {u_ziel, u_del1, u_del2})
+        self.assertEqual(len(self.s.boxes["INBOX"].mails), 0)
+
+    def test_N1_3_ohne_deleted_normaler_ablauf_mit_leerer_suche_ohne_zeile(self):
+        self._mit_move_nachweis(leere_suche="ohne_zeile")
+        u_werbung = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        u_normal = self.s.neu("INBOX", basis.mail("Freund <a@freunde.test>", "Hallo"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e = next(x for x in self._liste() if x["uid"] == u_werbung)
+        self.assertEqual(self._entscheide((e, "aussortieren", "werbung")), 0, self.aus)
+        neu_eingetroffen = []
+        def eingang_waehrend_move(s, rest, ordner):
+            if rest.startswith("UID MOVE") and not neu_eingetroffen:
+                neu_eingetroffen.append(s.neu("INBOX", basis.mail("Neu <n@x.test>", "Frisch")))
+        self.s.nach.append(eingang_waehrend_move)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertIn("UID SEARCH DELETED", [b for _, b in self.s.befehle])
+        self.assertIn("UID SEARCH ALL", [b for _, b in self.s.befehle])
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(set(self.s.boxes["INBOX"].mails), {u_normal, neu_eingetroffen[0]})
+        self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 1)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e["instanz_id"]]["status"], "verschoben")
+        self.assertNotIn("transfer", verlauf[e["instanz_id"]])
+
+    def test_N1_4_deleted_suche_fehlerhaft_oder_abgelehnt_kein_move(self):
+        for fehler in ("NO", "BAD", "muell", "esearch"):
+            with self.subTest(fehler=fehler):
+                self._mit_move_nachweis()
+                u_werbung = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+                self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                e = next(x for x in self._liste() if x["uid"] == u_werbung)
+                self.assertEqual(self._entscheide((e, "aussortieren", "werbung")), 0, self.aus)
+                self.s.deleted_suche_fehler = fehler
+                self.s.befehle.clear()
+                self.lauf("verschieben", "--ausfuehren")
+                self.assertFalse(self.moves(), self.aus)
+                self.assertIn(u_werbung, self.s.boxes["INBOX"].mails)
+                self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 0)
+                verlauf = json.loads((self.z / "Verlauf.json").read_text())
+                self.assertNotIn("transfer", verlauf[e["instanz_id"]])
+
+    def test_N1_5_gefahrmodell_nachkontrolle_meldet_fehlende_uid_und_stoppt_lauf(self):
+        self._mit_move_nachweis(move_loescht_deleted=True, leere_suche="ohne_zeile")
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt A"))
+        u_b = self.s.neu("INBOX", basis.mail("Freund <b@freunde.test>", "Wichtige Mail B"))
+        u_c = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt C"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        e_c = next(x for x in self._liste() if x["uid"] == u_c)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung"), (e_c, "aussortieren", "werbung")), 0, self.aus)
+        markiert = []
+        def markiere_zwischen_pruefung_und_move(s, rest, ordner):
+            if rest == "UID SEARCH DELETED" and ordner == "INBOX" and not markiert:
+                s.aendere("INBOX", u_b, add={r"\Deleted"})
+                markiert.append(u_b)
+        self.s.nach.append(markiere_zwischen_pruefung_und_move)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertIn(str(u_b), self.aus)
+        self.assertIn("Quellkontrolle nach MOVE:", self.aus)
+        self.assertNotIn(u_b, self.s.boxes["INBOX"].mails)
+        self.assertIn(u_c, self.s.boxes["INBOX"].mails)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "verschoben")
+        self.assertEqual(verlauf[e_a["instanz_id"]]["ziel_ordner"], "Gefiltert")
+        self.assertEqual(verlauf[e_a["instanz_id"]]["quellalarm"]["fehlende_uids"], [u_b])
+        self.assertNotIn("transfer", verlauf[e_a["instanz_id"]])
+        self.assertEqual(verlauf[e_c["instanz_id"]]["status"], "offen")
+        # Keine dauerhafte Sperre: nächster Lauf verschiebt C ohne weitere \Deleted-Mails
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertNotIn(u_c, self.s.boxes["INBOX"].mails)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_c["instanz_id"]]["status"], "verschoben")
+
+    def test_N1_6_bestaetige_move_zuruecklegen_sperrt_bei_deleted_in_gefiltert(self):
+        self._mit_move_nachweis()
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        u_del = self.s.neu("Gefiltert", basis.mail("Alt <alt@shop.test>", "Fremd geloescht"), [r"\Deleted"])
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung")), 0, self.aus)
+        geflaggt = []
+        def flagge_vor_move(s, rest, ordner):
+            if rest == "UID SEARCH ALL" and ordner == "INBOX" and not geflaggt:
+                s.aendere("INBOX", u_a, add={r"\Flagged"})
+                geflaggt.append(u_a)
+        self.s.nach.append(flagge_vor_move)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertIn("Gefiltert", self.aus)
+        self.assertIn("1", self.aus)
+        self.assertIn(u_del, self.s.boxes["Gefiltert"].mails)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "in_arbeit")
+        self.assertIn("transfer", verlauf[e_a["instanz_id"]])
+        # Direkter Prüfaufruf von _bestaetige_move
+        ziel_uid = verlauf[e_a["instanz_id"]]["transfer"]["ziel_uid"]
+        with m.sitzung(self.z) as c:
+            o = m.ordnerliste(c)
+            status, grund, zinfo = m._bestaetige_move(c, o, "INBOX", "Gefiltert", e_a["sha256"], 99, ziel_uid)
+        self.assertEqual(status, "fehler")
+        self.assertIn("Gefiltert", grund)
+        self.assertIsNone(zinfo)
+
+    def test_N1_7_verbindung_zeigt_deleted_je_ordner_nur_lesend(self):
+        self._mit_move_nachweis()
+        self.s.neu("INBOX", basis.mail("A <a@x.test>", "1"))
+        self.s.neu("INBOX", basis.mail("B <b@x.test>", "2"), [r"\Deleted"])
+        self.s.neu("INBOX", basis.mail("C <c@x.test>", "3"), [r"\Deleted"])
+        self.s.neu("Gefiltert", basis.mail("D <d@x.test>", "4"), [r"\Deleted"])
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.assertIn("INBOX: 2 \\Deleted", self.aus)
+        self.assertIn("Junk: 0 \\Deleted", self.aus)
+        self.assertIn("Gefiltert: 1 \\Deleted", self.aus)
+        bef = [b for _, b in self.s.befehle]
+        self.assertIn("UID SEARCH DELETED", bef)
+        self.assertFalse(any(re.match(r"(SELECT|UID STORE|UID MOVE|UID COPY|EXPUNGE|CLOSE|APPEND)\b", b) for b in bef))
+
+
+class _TestMixIn(Basis):
+    def _mit_move_nachweis(self, **kw):
+        self.starten(**kw)
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+        self.s.boxes["Gefiltert"].mails.clear()
+        self.s.befehle.clear()
+
+    def _liste(self):
+        return json.loads((self.z / "Pruefliste.json").read_text())["eintraege"]
+
+    def _entscheide(self, *paare):
+        (self.z / "e.json").write_text(json.dumps([
+            {"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": w, "art": a, "grund": "Test"}
+            for e, w, a in paare
+        ]))
+        return self.lauf("entscheiden", "--datei", self.z / "e.json")
+
+    def _freigabe_id(self):
+        match = re.search(r"Freigabe-ID:\s*([0-9a-f]+)", self.aus)
+        self.assertIsNotNone(match, self.aus)
+        return match.group(1)
+
+
+class TestM1RuecklegenJournal(_TestMixIn):
+    def test_M1_1_markierung_waehrend_move_status_zurueckgelegt_kein_verwaister_transfer(self):
+        self._mit_move_nachweis()
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt A"))
+        u_b = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt B"))
+        u_c = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt C"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        e_b = next(x for x in self._liste() if x["uid"] == u_b)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung"), (e_b, "aussortieren", "werbung")), 0, self.aus)
+        geflaggt = []
+        def flagge_a(s, rest, ordner):
+            if rest == "UID SEARCH ALL" and ordner == "INBOX" and not geflaggt:
+                s.aendere("INBOX", u_a, add={r"\Flagged"})
+                geflaggt.append(u_a)
+        self.s.nach.append(flagge_a)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        ea = verlauf[e_a["instanz_id"]]
+        self.assertEqual(ea["status"], "zurueckgelegt")
+        self.assertNotIn("transfer", ea)
+        self.assertEqual(ea["uidvalidity"], 1)
+        self.assertGreater(ea["uid"], u_c)
+        self.assertIn(ea["uid"], self.s.boxes["INBOX"].mails)
+        self.assertEqual(verlauf[e_b["instanz_id"]]["status"], "verschoben")
+        # Weder move-test --fortsetzen noch Einzelverschiebung von C sind gesperrt
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+        e_c = next(x for x in self._liste() if x["uid"] == u_c)
+        self.assertEqual(self._entscheide((e_c, "aussortieren", "werbung")), 0, self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--nur-instanz", e_c["instanz_id"], "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        # Erneuter Lauf fasst die zurückgelegte Mail nicht wieder an
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertFalse(self.moves())
+
+    def test_M1_2_abbruch_vor_rueck_move_wiederanlauf_nur_lesend(self):
+        self._mit_move_nachweis()
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung")), 0, self.aus)
+        def flagge_a(s, rest, ordner):
+            if rest == "UID SEARCH ALL" and ordner == "INBOX" and u_a in s.boxes["INBOX"].mails:
+                s.aendere("INBOX", u_a, add={r"\Flagged"})
+        self.s.nach.append(flagge_a)
+        orig_schreibe = m.schreibe
+        def abbruch_vor_rueck(pfad, inhalt):
+            orig_schreibe(pfad, inhalt)
+            if isinstance(inhalt, dict) and any(
+                isinstance(v, dict) and (v.get("transfer") or {}).get("phase") == "vor_ruecklegen"
+                for v in inhalt.values()
+            ):
+                raise OSError("Abbruch vor Rück-MOVE")
+        with mock.patch.object(m, "schreibe", abbruch_vor_rueck):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["transfer"]["phase"], "vor_ruecklegen")
+        # Wiederanlauf: Mail noch markiert im Ziel -> kein zweiter Rück-MOVE, status in_arbeit
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertFalse(self.moves())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "in_arbeit")
+        self.assertIn("transfer", verlauf[e_a["instanz_id"]])
+        # Nach Entfernen von \Flagged im Ziel löst der lesende Wiederanlauf als verschoben auf
+        zu = verlauf[e_a["instanz_id"]]["transfer"]["ziel_uid"]
+        self.s.aendere("Gefiltert", zu, remove={r"\Flagged"})
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertFalse(self.moves())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "verschoben")
+        self.assertNotIn("transfer", verlauf[e_a["instanz_id"]])
+
+    def test_M1_3_abbruch_nach_rueck_move_vor_copyuid_wiederanlauf_sperrt(self):
+        self._mit_move_nachweis()
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung")), 0, self.aus)
+        def flagge_a(s, rest, ordner):
+            if rest == "UID SEARCH ALL" and ordner == "INBOX" and u_a in s.boxes["INBOX"].mails:
+                s.aendere("INBOX", u_a, add={r"\Flagged"})
+        self.s.nach.append(flagge_a)
+        orig_cu = m._parse_copyuid
+        calls = [0]
+        def cu_verlust(c):
+            calls[0] += 1
+            if calls[0] == 2:
+                return None
+            return orig_cu(c)
+        with mock.patch.object(m, "_parse_copyuid", cu_verlust):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertEqual(len(self.moves()), 2)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "in_arbeit")
+        self.assertEqual(verlauf[e_a["instanz_id"]]["transfer"]["phase"], "vor_ruecklegen")
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertFalse(self.moves())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "in_arbeit")
+        self.assertIn("transfer", verlauf[e_a["instanz_id"]])
+
+    def test_M1_4_abbruch_nach_ruecklegen_bestaetigt_wiederanlauf_schliesst_ab(self):
+        self._mit_move_nachweis()
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung")), 0, self.aus)
+        def flagge_a(s, rest, ordner):
+            if rest == "UID SEARCH ALL" and ordner == "INBOX" and u_a in s.boxes["INBOX"].mails:
+                s.aendere("INBOX", u_a, add={r"\Flagged"})
+        self.s.nach.append(flagge_a)
+        orig_schreibe = m.schreibe
+        def abbruch_nach_rb(pfad, inhalt):
+            orig_schreibe(pfad, inhalt)
+            if isinstance(inhalt, dict) and any(
+                isinstance(v, dict) and (v.get("transfer") or {}).get("phase") == "ruecklegen_bestaetigt"
+                for v in inhalt.values()
+            ):
+                raise OSError("Abbruch nach ruecklegen_bestaetigt")
+        with mock.patch.object(m, "schreibe", abbruch_nach_rb):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        tr = verlauf[e_a["instanz_id"]]["transfer"]
+        self.assertEqual(tr["phase"], "ruecklegen_bestaetigt")
+        ru = tr["rueck_uid"]
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertFalse(self.moves())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        ea = verlauf[e_a["instanz_id"]]
+        self.assertEqual(ea["status"], "zurueckgelegt")
+        self.assertEqual(ea["uid"], ru)
+        self.assertNotIn("transfer", ea)
+
+        # Negativfall: Mail fehlt an rueck_uid -> Fehler, Transfer bleibt
+        self._mit_move_nachweis()
+        u_2 = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt 2"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_2 = next(x for x in self._liste() if x["uid"] == u_2)
+        self.assertEqual(self._entscheide((e_2, "aussortieren", "werbung")), 0, self.aus)
+        def flagge_2(s, rest, ordner):
+            if rest == "UID SEARCH ALL" and ordner == "INBOX" and u_2 in s.boxes["INBOX"].mails:
+                s.aendere("INBOX", u_2, add={r"\Flagged"})
+        self.s.nach.append(flagge_2)
+        with mock.patch.object(m, "schreibe", abbruch_nach_rb):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        tr2 = json.loads((self.z / "Verlauf.json").read_text())[e_2["instanz_id"]]["transfer"]
+        self.s.boxes["INBOX"].mails.pop(tr2["rueck_uid"])
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertFalse(self.moves())
+        verlauf2 = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf2[e_2["instanz_id"]]["status"], "in_arbeit")
+        self.assertIn("transfer", verlauf2[e_2["instanz_id"]])
+
+
+class TestM2RettenZurueckholenFlagged(_TestMixIn):
+    def test_M2_1_bereits_markierte_mail_retten_und_zurueckholen(self):
+        # Retten aus Junk mit \Flagged
+        self._mit_move_nachweis()
+        u_j = self.s.neu("Junk", basis.mail("Amt <post@behoerde.test>", "Bescheid"), [r"\Flagged"])
+        self.assertEqual(self.lauf("retten", "--uid", u_j), 0, self.aus)
+        fid = self._freigabe_id()
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("retten", "--uid", u_j, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(len(self.s.boxes["Junk"].mails), 0)
+        self.assertEqual(len(self.s.boxes["INBOX"].mails), 1)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        v = next(iter(verlauf.values()))
+        self.assertEqual((v["ordner"], v["entscheidung"], v["status"]), ("INBOX", "behalten", "gerettet"))
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+
+        # Zurückholen aus Gefiltert mit \Flagged
+        self._mit_move_nachweis()
+        u_g = self.s.neu("Gefiltert", basis.mail("Shop <news@shop.test>", "Bestellung"), [r"\Flagged"])
+        self.assertEqual(self.lauf("zurueckholen", "--uid", u_g), 0, self.aus)
+        fid2 = self._freigabe_id()
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zurueckholen", "--uid", u_g, "--ausfuehren", "--freigabe", fid2), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 0)
+        self.assertEqual(len(self.s.boxes["INBOX"].mails), 1)
+        verlauf2 = json.loads((self.z / "Verlauf.json").read_text())
+        v2 = next(iter(verlauf2.values()))
+        self.assertEqual((v2["ordner"], v2["entscheidung"], v2["status"]), ("INBOX", "behalten", "zurueckgeholt"))
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+
+    def test_M2_2_markierung_waehrend_rettung_kein_rueck_move(self):
+        self._mit_move_nachweis()
+        u_j = self.s.neu("Junk", basis.mail("Amt <post@behoerde.test>", "Wichtig"))
+        self.assertEqual(self.lauf("retten", "--uid", u_j), 0, self.aus)
+        fid = self._freigabe_id()
+        geflaggt = []
+        def flagge_waehrend_rettung(s, rest, ordner):
+            if rest == "UID SEARCH ALL" and ordner == "Junk" and not geflaggt:
+                s.aendere("Junk", u_j, add={r"\Flagged"})
+                geflaggt.append(u_j)
+        self.s.nach.append(flagge_waehrend_rettung)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("retten", "--uid", u_j, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(len(self.s.boxes["Junk"].mails), 0)
+        inbox_mails = list(self.s.boxes["INBOX"].mails.values())
+        self.assertEqual(len(inbox_mails), 1)
+        self.assertIn(r"\Flagged", inbox_mails[0]["flags"])
+        v = next(iter(json.loads((self.z / "Verlauf.json").read_text()).values()))
+        self.assertEqual((v["ordner"], v["entscheidung"], v["status"]), ("INBOX", "behalten", "gerettet"))
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+
+    def test_M2_3_gerettete_mail_bleibt_im_folgelauf_unberuehrt_und_gleiche_nicht_gerettete_wird_verschoben(self):
+        self._mit_move_nachweis()
+        roh = basis.mail("Shop <news@shop.test>", "Kopie-Test", text="Identischer Inhalt")
+        u_j = self.s.neu("Junk", roh, [r"\Flagged"])
+        self.assertEqual(self.lauf("retten", "--uid", u_j), 0, self.aus)
+        fid = self._freigabe_id()
+        self.assertEqual(self.lauf("retten", "--uid", u_j, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        # Zweite, nie gerettete inhaltsgleiche Mail in INBOX (ohne \Flagged)
+        u_gleich = self.s.neu("INBOX", roh)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        offene_e = [e for e in self._liste() if e["uid"] == u_gleich]
+        self.assertEqual(len(offene_e), 1)
+        self.assertEqual(self._entscheide((offene_e[0], "aussortieren", "werbung")), 0, self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(len(self.s.boxes["INBOX"].mails), 1)
+        self.assertNotIn(u_gleich, self.s.boxes["INBOX"].mails)
+        self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 1)
+
+    def test_M2_4_aussortieren_markierter_mail_bleibt_gesperrt(self):
+        self._mit_move_nachweis()
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung")), 0, self.aus)
+        self.s.aendere("INBOX", u_a, add={r"\Flagged"})
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertFalse(self.moves())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "uebersprungen")
+
+
+class _FakeConnectProxy(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+
+    def __init__(self, mode="ok", http_code=202):
+        self.mode, self.http_code = mode, http_code
+        self.connects, self.requests = [], []
+        super().__init__(("127.0.0.1", 0), _FakeConnectHandler)
+        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
+
+
+class _FakeConnectHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        srv = self.server
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = self.request.recv(4096)
+            if not chunk:
+                return
+            buf.extend(chunk)
+        kopf, _, rest = bytes(buf).partition(b"\r\n\r\n")
+        first = kopf.split(b"\r\n", 1)[0].decode("ascii", "replace")
+        srv.connects.append(first)
+        if srv.mode == "reject":
+            self.request.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            return
+        self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        req_buf = bytearray(rest)
+        while b"\r\n\r\n" not in req_buf:
+            chunk = self.request.recv(4096)
+            if not chunk:
+                break
+            req_buf.extend(chunk)
+        # Body falls Content-Length vorhanden mitlesen
+        rk, _, rb = bytes(req_buf).partition(b"\r\n\r\n")
+        m_cl = re.search(rb"Content-Length:\s*(\d+)", rk, re.I)
+        if m_cl:
+            soll = int(m_cl[1])
+            while len(rb) < soll:
+                chunk = self.request.recv(4096)
+                if not chunk:
+                    break
+                rb += chunk
+        srv.requests.append(rk + b"\r\n\r\n" + rb)
+        if srv.mode == "drop_after_post":
+            return
+        self.request.sendall(
+            f"HTTP/1.1 {srv.http_code} Accepted\r\nContent-Length: 0\r\n\r\n".encode("ascii")
+        )
+
+
+class TestM4OneClickProxyUndFreigabe(_TestMixIn):
+    OC = "List-Unsubscribe: <https://abmelden.shop.test/u?t=1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+
+    def _start_proxy(self, **kw):
+        p = _FakeConnectProxy(**kw)
+        self.addCleanup(p.server_close)
+        self.addCleanup(p.shutdown)
+        return p
+
+    def _patch_dns_und_lokalsperre(self, ip, conn_targets=None):
+        echt_gai = socket.getaddrinfo
+        echt_conn = socket.create_connection
+        fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+
+        def fake_gai(host, port, *args, **kwargs):
+            if host == "abmelden.shop.test":
+                return [(fam, socket.SOCK_STREAM, 6, "", (ip, int(port)))]
+            return echt_gai(host, port, *args, **kwargs)
+
+        def safe_conn(addr, *args, **kwargs):
+            if conn_targets is not None:
+                conn_targets.append(addr)
+            if addr[0] not in ("127.0.0.1", "::1"):
+                raise OSError(f"Verbindung nach außen im Test gesperrt: {addr[0]}")
+            return echt_conn(addr, *args, **kwargs)
+
+        return contextlib.ExitStack(), fake_gai, safe_conn
+
+    def test_M4_1_proxy_connect_an_gepruefte_ip_nie_hostname(self):
+        for ip, erwartetes_ziel in (
+            ("93.184.216.34", "93.184.216.34:443"),
+            ("2606:2800:220:1:248:1893:25c8:1946", "[2606:2800:220:1:248:1893:25c8:1946]:443"),
+        ):
+            with self.subTest(ip=ip):
+                proxy = self._start_proxy(mode="ok", http_code=202)
+                sni_seen = []
+                def fake_wrap(ctx_self, sock, server_hostname=None, **kw):
+                    sni_seen.append(server_hostname)
+                    return sock
+                stack, fake_gai, safe_conn = self._patch_dns_und_lokalsperre(ip)
+                with stack:
+                    stack.enter_context(mock.patch.dict(os.environ, {"https_proxy": f"http://127.0.0.1:{proxy.server_address[1]}"}))
+                    stack.enter_context(mock.patch.object(m.socket, "getaddrinfo", side_effect=fake_gai))
+                    stack.enter_context(mock.patch.object(m.socket, "create_connection", side_effect=safe_conn))
+                    stack.enter_context(mock.patch.object(m.ssl.SSLContext, "wrap_socket", autospec=True, side_effect=fake_wrap))
+                    erg = m.abmelde_post("https://abmelden.shop.test/u?t=1")
+                self.assertEqual(erg[:2], (202, ""))
+                self.assertEqual(proxy.connects, [f"CONNECT {erwartetes_ziel} HTTP/1.1"])
+                self.assertEqual(sni_seen, ["abmelden.shop.test"])
+                self.assertEqual(len(proxy.requests), 1)
+                self.assertIn(b"Host: abmelden.shop.test", proxy.requests[0])
+                self.assertIn(b"List-Unsubscribe=One-Click", proxy.requests[0])
+
+    def test_M4_2_proxy_lehnt_ab_kein_direktversuch_freigabe_nicht_gesendet(self):
+        self._mit_move_nachweis()
+        u_1 = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt", extra=self.OC, dkim_sign=True))
+        proxy = self._start_proxy(mode="reject")
+        conn_targets = []
+        stack, fake_gai, safe_conn = self._patch_dns_und_lokalsperre("93.184.216.34", conn_targets)
+        with stack:
+            stack.enter_context(mock.patch.dict(os.environ, {"https_proxy": f"http://127.0.0.1:{proxy.server_address[1]}"}))
+            stack.enter_context(mock.patch.object(m.socket, "getaddrinfo", side_effect=fake_gai))
+            stack.enter_context(mock.patch.object(m.socket, "create_connection", side_effect=safe_conn))
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1), 0, self.aus)
+            fid = self._freigabe_id()
+            conn_targets.clear()
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid), 1, self.aus)
+        self.assertEqual(len(proxy.connects), 1)
+        self.assertEqual(proxy.requests, [])
+        self.assertEqual([a for a in conn_targets if a != ("127.0.0.1", self.s.server_address[1])],
+                         [("127.0.0.1", proxy.server_address[1])])
+        reg = json.loads((self.z / "Freigaben.json").read_text())
+        self.assertEqual(reg[fid]["status"], "nicht_gesendet")
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1), 0, self.aus)
+
+    def test_M4_3_private_lokale_und_nat64_ip_kein_connect(self):
+        proxy = self._start_proxy(mode="ok")
+        for ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fe80::1",
+                   "64:ff9b::127.0.0.1", "64:ff9b::93.184.216.34", "64:ff9b:1::10.0.0.1"):
+            with self.subTest(ip=ip):
+                stack, fake_gai, safe_conn = self._patch_dns_und_lokalsperre(ip)
+                with stack:
+                    stack.enter_context(mock.patch.dict(os.environ, {"https_proxy": f"http://127.0.0.1:{proxy.server_address[1]}"}))
+                    stack.enter_context(mock.patch.object(m.socket, "getaddrinfo", side_effect=fake_gai))
+                    stack.enter_context(mock.patch.object(m.socket, "create_connection", side_effect=safe_conn))
+                    with self.assertRaises(m.Stopp):
+                        m.abmelde_post("https://abmelden.shop.test/u?t=1")
+        self.assertEqual(proxy.connects, [])
+
+    def test_M4_4_abbruch_nach_senden_unklar_sperrt_und_klaerschalter_loest(self):
+        self._mit_move_nachweis()
+        u_1 = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt", extra=self.OC, dkim_sign=True))
+        proxy = self._start_proxy(mode="drop_after_post")
+        def fake_wrap(ctx_self, sock, server_hostname=None, **kw):
+            return sock
+        stack, fake_gai, safe_conn = self._patch_dns_und_lokalsperre("93.184.216.34")
+        with stack:
+            stack.enter_context(mock.patch.dict(os.environ, {"https_proxy": f"http://127.0.0.1:{proxy.server_address[1]}"}))
+            stack.enter_context(mock.patch.object(m.socket, "getaddrinfo", side_effect=fake_gai))
+            stack.enter_context(mock.patch.object(m.socket, "create_connection", side_effect=safe_conn))
+            stack.enter_context(mock.patch.object(m.ssl.SSLContext, "wrap_socket", autospec=True, side_effect=fake_wrap))
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1), 0, self.aus)
+            fid = self._freigabe_id()
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid), 1, self.aus)
+        self.assertEqual(len(proxy.requests), 1)
+        reg = json.loads((self.z / "Freigaben.json").read_text())
+        self.assertEqual(reg[fid]["status"], "unklar")
+        # Sperrt neuen Probelauf und move-test
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1), 1, self.aus)
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 1, self.aus)
+        # Klärschalter als nicht_gesendet (sendet nichts!)
+        with mock.patch.object(m, "abmelde_post", side_effect=AssertionError("kein POST erlaubt")):
+            self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", fid, "--als", "nicht_gesendet"), 0, self.aus)
+        reg = json.loads((self.z / "Freigaben.json").read_text())
+        self.assertEqual(reg[fid]["status"], "nicht_gesendet")
+        self.assertEqual(reg[fid]["geklaert_als"], "nicht_gesendet")
+        self.assertTrue(reg[fid].get("geklaert_utc"))
+        self.assertTrue(reg[fid].get("geklaert_von"))
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1), 0, self.aus)
+            fid2 = self._freigabe_id()
+        # Zweiter Fall: unklar -> --klaeren --als angenommen
+        stack2, fake_gai2, safe_conn2 = self._patch_dns_und_lokalsperre("93.184.216.34")
+        with stack2:
+            stack2.enter_context(mock.patch.dict(os.environ, {"https_proxy": f"http://127.0.0.1:{proxy.server_address[1]}"}))
+            stack2.enter_context(mock.patch.object(m.socket, "getaddrinfo", side_effect=fake_gai2))
+            stack2.enter_context(mock.patch.object(m.socket, "create_connection", side_effect=safe_conn2))
+            stack2.enter_context(mock.patch.object(m.ssl.SSLContext, "wrap_socket", autospec=True, side_effect=fake_wrap))
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid2), 1, self.aus)
+        with mock.patch.object(m, "abmelde_post", side_effect=AssertionError("kein POST erlaubt")):
+            self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", fid2, "--als", "angenommen"), 0, self.aus)
+        abm = json.loads((self.z / "Abmeldungen.json").read_text())["eintraege"]
+        self.assertEqual(abm[0]["status"], "angenommen")
+        self.assertIn("angenommen", abm[0]["beleg"])
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+
+    def test_M4_5_ohne_oder_mit_fremder_oder_verbrauchter_freigabe_kein_post(self):
+        self._mit_move_nachweis()
+        u_1 = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt", extra=self.OC, dkim_sign=True))
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])), \
+             mock.patch.object(m, "abmelde_post", return_value=(202, "", "antwort")) as post:
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren"), 1, self.aus)
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", "fremde-id"), 1, self.aus)
+            post.assert_not_called()
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1), 0, self.aus)
+            fid = self._freigabe_id()
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid), 1, self.aus)
+            self.assertEqual(post.call_count, 1)
+
+
+class TestRestpunkteR1R2R3(_TestMixIn):
+    def test_R1_deleted_skip_bleibt_offen_und_wird_nachgeholt_andere_bleiben_terminal(self):
+        self._mit_move_nachweis()
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt A"))
+        u_c = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt C"))
+        u_del = self.s.neu("INBOX", basis.mail("Freund <a@freunde.test>", "Alt"), [r"\Deleted"])
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        e_c = next(x for x in self._liste() if x["uid"] == u_c)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung"), (e_c, "aussortieren", "werbung")), 0, self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertIn("INBOX: 2", self.aus)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "offen")
+        self.assertIn("(\\Deleted)", verlauf[e_a["instanz_id"]]["status_grund"])
+        self.assertTrue(verlauf[e_a["instanz_id"]].get("status_utc"))
+        # \Deleted entfernen, aber Mail C selbst mit \Flagged markieren -> C bleibt terminal uebersprungen, A wird nachgeholt
+        self.s.aendere("INBOX", u_del, remove={r"\Deleted"})
+        self.s.aendere("INBOX", u_c, add={r"\Flagged"})
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "verschoben")
+        self.assertEqual(verlauf[e_c["instanz_id"]]["status"], "uebersprungen")
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertFalse(self.moves())
+
+    def test_R2_freigabe_abgebrochen_nach_geprueftem_nicht_verschieben(self):
+        for ordner, befehl in (("Junk", "retten"), ("Gefiltert", "zurueckholen")):
+            with self.subTest(ordner=ordner, befehl=befehl):
+                self._mit_move_nachweis()
+                u_ziel = self.s.neu(ordner, basis.mail("Amt <post@behoerde.test>", "Wichtig"))
+                u_del = self.s.neu(ordner, basis.mail("Alt <a@x.test>", "Alt"), [r"\Deleted"])
+                self.assertEqual(self.lauf(befehl, "--uid", u_ziel), 0, self.aus)
+                fid = self._freigabe_id()
+                self.s.befehle.clear()
+                self.assertEqual(self.lauf(befehl, "--uid", u_ziel, "--ausfuehren", "--freigabe", fid), 1, self.aus)
+                self.assertFalse(self.moves())
+                reg = json.loads((self.z / "Freigaben.json").read_text())
+                self.assertEqual(reg[fid]["status"], "abgebrochen")
+                self.assertIn("(\\Deleted)", reg[fid].get("grund", ""))
+                self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+                self.assertEqual(self.lauf(befehl, "--uid", u_ziel), 0, self.aus)
+
+    def test_R3_quellalarm_behaelt_wahren_status_und_verbraucht_freigabe(self):
+        # 1) Aussortieren
+        self._mit_move_nachweis(move_loescht_deleted=True)
+        u_a = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt"))
+        u_b = self.s.neu("INBOX", basis.mail("Freund <b@freunde.test>", "Fremd"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e_a = next(x for x in self._liste() if x["uid"] == u_a)
+        self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung")), 0, self.aus)
+        markiert = []
+        def markiere(s, rest, ordner):
+            if rest == "UID SEARCH DELETED" and ordner == "INBOX" and not markiert:
+                s.aendere("INBOX", u_b, add={r"\Deleted"}); markiert.append(u_b)
+        self.s.nach.append(markiere)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        ea = json.loads((self.z / "Verlauf.json").read_text())[e_a["instanz_id"]]
+        self.assertEqual(ea["status"], "verschoben")
+        self.assertEqual(ea["ziel_ordner"], "Gefiltert")
+        self.assertNotIn("transfer", ea)
+        self.assertEqual(ea["quellalarm"]["fehlende_uids"], [u_b])
+
+        # 2) Retten und Zurückholen
+        for ordner, befehl, ziel_status in (("Junk", "retten", "gerettet"), ("Gefiltert", "zurueckholen", "zurueckgeholt")):
+            with self.subTest(ordner=ordner, befehl=befehl):
+                self._mit_move_nachweis(move_loescht_deleted=True)
+                u_z = self.s.neu(ordner, basis.mail("Amt <post@behoerde.test>", "Bescheid"))
+                u_f = self.s.neu(ordner, basis.mail("Freund <b@freunde.test>", "Fremd"))
+                self.assertEqual(self.lauf(befehl, "--uid", u_z), 0, self.aus)
+                fid = self._freigabe_id()
+                flag = []
+                def markiere_ordner(s, rest, cur, o=ordner, uf=u_f, fl=flag):
+                    if rest == "UID SEARCH DELETED" and cur == o and not fl:
+                        s.aendere(o, uf, add={r"\Deleted"}); fl.append(uf)
+                self.s.nach.append(markiere_ordner)
+                self.assertEqual(self.lauf(befehl, "--uid", u_z, "--ausfuehren", "--freigabe", fid), 1, self.aus)
+                self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+                verlauf = json.loads((self.z / "Verlauf.json").read_text())
+                ve = next(iter(verlauf.values()))
+                self.assertEqual((ve["ordner"], ve["status"], ve["entscheidung"]), ("INBOX", ziel_status, "behalten"))
+                self.assertEqual(ve["quellalarm"]["fehlende_uids"], [u_f])
+
+
+if __name__ == "__main__":
+    unittest.main()

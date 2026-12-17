@@ -1,0 +1,3132 @@
+#!/usr/bin/env python3
+"""Offline-Tests für icloud_mail.py gegen einen nachgebauten IMAP-Server auf 127.0.0.1.
+Kein Zugriff auf iCloud, keine echten Mails. Aufruf: python3 test_icloud_mail.py"""
+import contextlib, datetime as dt, hashlib, io, json, os, re, socket, socketserver, sys, tempfile, threading, unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import icloud_mail as m
+
+# Testprofil: entspricht einer typischen einstellungen.json (synthetische Werte).
+TEST_EINSTELLUNGEN = {
+    "konto": "konto@example.invalid",
+    "name": "Testnutzer",
+    "immer_behalten": ["versicherung", "elster", "finanzamt", "finanzverwaltung"],
+    "dropbox_ausschluss": [["privat & haus", "zugangsdaten"], ["archiv", "sicherungen"],
+                           ["alte-backups"]],
+}
+m.einstellungen_anwenden(TEST_EINSTELLUNGEN)
+
+PW = "abcd-efgh-ijkl-mnop"
+HEUTE = dt.date.today()
+
+
+def mail(von, betreff, tage=0, text="Hallo", extra="", auth="dmarc=pass", html=None, anhang=None, mid=None,
+         auth_host="bimi.icloud.com", dkim_sign=False):
+    d = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=tage)
+    dom = re.search(r"@([^>]+)", von)[1]
+    a = ""
+    if auth:
+        hf = f" header.from={dom}" if ("header.from=" not in auth and "dmarc=" in auth) else ""
+        dk_auth = f"; dkim=pass header.d={dom} header.s=s1 header.b=y" if (dkim_sign and "dkim=" not in auth) else ""
+        a = f"Authentication-Results: {auth_host}; {auth}{hf}{dk_auth}\r\n"
+    dk = ""
+    if dkim_sign:
+        dk = f"DKIM-Signature: v=1; a=rsa-sha256; d={dom}; s=s1; h=from:subject:list-unsubscribe:list-unsubscribe-post; bh=x; b=y\r\n"
+    kopf = (f"{a}Received: from sender.test by mx.icloud.com\r\nFrom: {von}\r\nTo: user@example.test\r\nSubject: {betreff}\r\nDate: {d.strftime('%a, %d %b %Y %H:%M:%S +0000')}\r\n"
+            f"Message-ID: <{mid or hashlib.md5((von + betreff + str(tage)).encode()).hexdigest()}@mail.test>\r\n{dk}{extra}MIME-Version: 1.0\r\n")
+    if anhang:
+        kopf += 'Content-Type: multipart/mixed; boundary="B"\r\n\r\n'
+        kopf += f"--B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n--B\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"{anhang}\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=\r\n--B--\r\n"
+    elif html:
+        kopf += f"Content-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n"
+    else:
+        kopf += f"Content-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n"
+    return kopf.encode()
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+
+    def __init__(self, move=True, uidplus=True, condstore=True, kopie_kaputt=False, kopiere_flags=False,
+                 copyuid_senden=True, falsche_copyuid_src=False, abbruch_bei=None, hook=None,
+                 gemischtes_fetch=None, login_ablehnen=False, ohne_flags=False, nachgereicht_flags=None,
+                 list_literal=None, move_capability=None, iscream=False, append_transform=None,
+                 exakte_message_id_suche=True):
+        super().__init__(("127.0.0.1", 0), Sitzung)
+        self.ordner = {
+            "INBOX": {"val": 1, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren"], "mails": {}},
+            "Junk": {"val": 2, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren", "\\Junk"], "mails": {}},
+            "Deleted Messages": {"val": 3, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren", "\\Trash"], "mails": {}},
+            "Entw&APw-rfe": {"val": 4, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren", "\\Drafts"], "mails": {}},
+        }
+        self.move, self.uidplus, self.condstore, self.kopie_kaputt = move, uidplus, condstore, kopie_kaputt
+        self.move_capability = move if move_capability is None else move_capability
+        self.iscream = iscream
+        self.append_transform = append_transform
+        self.exakte_message_id_suche = exakte_message_id_suche
+        self.kopiere_flags, self.copyuid_senden, self.falsche_copyuid_src = kopiere_flags, copyuid_senden, falsche_copyuid_src
+        self.abbruch_bei, self.hook, self.gemischtes_fetch = abbruch_bei, hook, gemischtes_fetch
+        self.login_ablehnen, self.ohne_flags = login_ablehnen, ohne_flags
+        self.nachgereicht_flags, self.list_literal = nachgereicht_flags, list_literal
+        self.befehle = []
+        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
+
+    def neu(self, ordner, roh, flags=(), internaldate=None):
+        o = self.ordner[ordner]
+        u = o["next"]
+        o["next"] += 1
+        o["modseq"] = o.get("modseq", 1) + 1
+        idate = internaldate or dt.datetime.now(dt.timezone.utc)
+        o["mails"][u] = [roh, set(flags), idate, o["modseq"]]
+        return u
+
+
+def _header_werte(roh, feld):
+    """Liest nur echte Headerzeilen bis zur ersten Leerzeile und gibt getrimmte Feldwerte zurück."""
+    kopf = roh.split(b"\r\n\r\n", 1)[0]
+    zeilen = []
+    for zeile in kopf.split(b"\r\n"):
+        if zeile[:1] in (b" ", b"\t") and zeilen:
+            zeilen[-1] += b" " + zeile.strip(b" \t")
+        else:
+            zeilen.append(zeile)
+    ziel = feld.lower()
+    werte = []
+    for zeile in zeilen:
+        if b":" not in zeile:
+            continue
+        name, _, wert = zeile.partition(b":")
+        if name.strip(b" \t").lower() == ziel:
+            werte.append(wert.strip(b" \t"))
+    return werte
+
+
+class Sitzung(socketserver.StreamRequestHandler):
+    # Kleine IMAP-Antworten sofort senden, auch wenn Linux ACKs verzögert.
+    disable_nagle_algorithm = True
+
+    def handle(self):
+        s, aktuell, aktueller_name, ro = self.server, None, None, True
+
+        def aus(t):
+            self.wfile.write((t if isinstance(t, bytes) else t.encode()) + b"\r\n")
+
+        def pruefe_abbruch(punkt):
+            if s.abbruch_bei == punkt:
+                s.abbruch_bei = None
+                raise ConnectionResetError("Simulierter Abbruch bei " + punkt)
+
+        aus("* OK (TEST) p00-iscream-test bereit" if s.iscream else "* OK bereit")
+        for zeile in self.rfile:
+            t, _, rest = zeile.decode().strip().partition(" ")
+            s.befehle.append(rest if not rest.startswith("LOGIN") else "LOGIN")
+            b = rest.split(" ")[0].upper()
+            if s.hook:
+                s.hook(b, rest, s, aktueller_name, aktuell)
+            if b == "CAPABILITY":
+                caps = ["IMAP4rev1"] + (["MOVE"] if s.move_capability else []) + (["UIDPLUS"] if s.uidplus else []) + (["CONDSTORE"] if s.condstore else [])
+                aus("* CAPABILITY " + " ".join(caps))
+                aus(t + " OK fertig")
+            elif b == "LOGIN":
+                if s.login_ablehnen:
+                    aus(t + " NO [AUTHENTICATIONFAILED] abgelehnt")
+                else:
+                    aus(t + (" OK angemeldet" if PW in rest else " NO falsch"))
+            elif b == "LIST":
+                for n, info in s.ordner.items():
+                    if s.list_literal and n == s.list_literal:
+                        nb = n.encode("ascii")
+                        aus(f'* LIST ({" ".join(info["attrs"])}) "/" {{{len(nb)}}}\r\n'.encode() + nb)
+                    else:
+                        aus(f'* LIST ({" ".join(info["attrs"])}) "/" "{n}"')
+                aus(t + " OK fertig")
+            elif b == "APPEND":
+                angabe = re.fullmatch(r'APPEND "([^"]+)" \(\\Seen\) \{(\d+)\}', rest)
+                if not angabe or angabe[1] not in s.ordner:
+                    aus(t + " BAD APPEND"); continue
+                ziel, size = angabe[1], int(angabe[2])
+                aus("+ weiter")
+                roh = self.rfile.read(size)
+                if len(roh) != size or self.rfile.readline() != b"\r\n":
+                    aus(t + " BAD Literal"); continue
+                if s.append_transform:
+                    roh = s.append_transform(roh)
+                uid = s.neu(ziel, roh, [r"\Seen"])
+                response = getattr(s, "append_response", f"[APPENDUID {s.ordner[ziel]['val']} {uid}]")
+                aus(f"{t} OK {response} fertig")
+            elif b == "CREATE":
+                s.ordner[re.search(r'"(.+)"', rest)[1]] = {"val": 99, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren"], "mails": {}}
+                aus(t + " OK fertig")
+            elif b in ("SELECT", "EXAMINE"):
+                n = re.search(r'"(.+)"', rest)[1]
+                aktuell, aktueller_name, ro = s.ordner[n], n, (b == "EXAMINE")
+                aus(f"* {len(aktuell['mails'])} EXISTS")
+                aus(f"* OK [UIDVALIDITY {aktuell['val']}] ok")
+                if getattr(s, "unstable", False):
+                    aus("* OK [UIDNOTSTICKY] transient")
+                if s.condstore:
+                    aus(f"* OK [HIGHESTMODSEQ {aktuell.get('modseq', 1)}] ok")
+                aus(t + " OK [READ-" + ("ONLY]" if ro else "WRITE]"))
+            elif b == "EXPUNGE":
+                if ro:
+                    aus(t + " NO schreibgeschuetzt"); continue
+                for u in [u for u, x in aktuell["mails"].items() if "\\Deleted" in x[1]]:
+                    del aktuell["mails"][u]
+                aus(t + " OK fertig")
+            elif b == "UID":
+                teile = rest.split(" ", 3)
+                bef = teile[1].upper()
+                if bef == "SEARCH":
+                    krit = rest.split(" ", 2)[2]
+                    tr = list(aktuell["mails"])
+                    if krit.startswith("SINCE"):
+                        ab = dt.datetime.strptime(krit.split()[1], "%d-%b-%Y").date()
+                        tr = [u for u in tr if aktuell["mails"][u][2].date() >= ab]
+                    elif krit.startswith("HEADER "):
+                        suche = re.fullmatch(r'HEADER Message-ID "((?:[^"\\\r\n]|\\["\\])*)"', krit)
+                        if not suche:
+                            aus(t + " BAD HEADER"); continue
+                        gesucht = re.sub(r'\\(["\\])', r'\1', suche[1]).encode("ascii")
+                        if s.exakte_message_id_suche:
+                            tr = [u for u in tr
+                                  if any(w.lower() == gesucht.lower()
+                                         for w in _header_werte(aktuell["mails"][u][0], b"message-id"))]
+                        else:
+                            tr = [u for u in tr
+                                  if any(gesucht.lower() in w.lower()
+                                         for w in _header_werte(aktuell["mails"][u][0], b"message-id"))]
+                    elif krit.startswith("UID "):
+                        tr = [u for u in tr if u == int(krit.split()[1])]
+                    elif re.fullmatch(r'(FROM|SUBJECT) "(?:[^"\\]|\\.)*"', krit):
+                        # RFC 3501: Teilstring ohne Groß-/Kleinschreibung im jeweiligen Kopffeld.
+                        feld, _, wert = krit.partition(" ")
+                        gesucht = re.sub(r'\\(.)', r'\1', wert[1:-1]).encode("ascii").lower()
+                        tr = [u for u in tr if any(gesucht in w.lower() for w in
+                                                   _header_werte(aktuell["mails"][u][0], feld.lower().encode()))]
+                    elif krit == "ALL":
+                        pass
+                    elif krit == "DELETED":
+                        tr = [u for u in tr if any(fl.lower() == "\\deleted" for fl in aktuell["mails"][u][1])]
+                    else:
+                        aus(t + " BAD SEARCH"); continue
+                    if krit.startswith("HEADER ") and aktueller_name in getattr(s, "header_antwort", {}):
+                        for antwort in s.header_antwort[aktueller_name]:
+                            aus("* SEARCH " + antwort)
+                    else:
+                        aus("* SEARCH " + " ".join(map(str, tr)))
+                    aus(t + " OK fertig")
+                elif bef == "FETCH":
+                    u = int(teile[2])
+                    x = aktuell["mails"].get(u)
+                    assert "BODY.PEEK" in rest
+                    if s.gemischtes_fetch:
+                        aus(s.gemischtes_fetch)
+                    if x:
+                        roh = x[0] if "PEEK[]" in rest else x[0].split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                        id_str = x[2].strftime("%d-%b-%Y %H:%M:%S +0000")
+                        fl_part = "" if s.ohne_flags else f'FLAGS ({" ".join(sorted(x[1]))}) '
+                        ms_part = f"MODSEQ ({x[3]}) " if s.condstore else ""
+                        aus(f'* 1 FETCH (UID {u} {fl_part}{ms_part}INTERNALDATE "{id_str}" RFC822.SIZE {len(x[0])} BODY[] {{{len(roh)}}}'.encode() + b"\r\n" + roh + b")")
+                        if s.nachgereicht_flags:
+                            aus(s.nachgereicht_flags(u, x) if callable(s.nachgereicht_flags) else s.nachgereicht_flags)
+                    aus(t + " OK fertig")
+                elif bef == "COPY":
+                    u = int(teile[2])
+                    z = re.search(r'"(.+)"', rest)[1]
+                    pruefe_abbruch("copy_vor")
+                    src_entry = aktuell["mails"][u]
+                    fl = set(src_entry[1]) if s.kopiere_flags else set()
+                    k = s.neu(z, b"kaputt\r\n\r\nx" if s.kopie_kaputt else src_entry[0], fl, src_entry[2])
+                    pruefe_abbruch("copy_nach")
+                    if s.uidplus and s.copyuid_senden:
+                        src_cu = (u + 99) if s.falsche_copyuid_src else u
+                        aus(f"* OK [COPYUID {s.ordner[z]['val']} {src_cu} {k}] kopiert")
+                    aus(t + " OK fertig")
+                elif bef == "MOVE":
+                    if not s.move:
+                        aus(t + " BAD MOVE nicht unterstuetzt"); continue
+                    if ro:
+                        aus(t + " NO schreibgeschuetzt"); continue
+                    u = int(teile[2])
+                    z = re.search(r'"(.+)"', rest)[1]
+                    pruefe_abbruch("move_vor")
+                    src_entry = aktuell["mails"].pop(u)
+                    fl = set(src_entry[1]) if s.kopiere_flags else set()
+                    k = s.neu(z, b"kaputt\r\n\r\nx" if s.kopie_kaputt else src_entry[0], fl, src_entry[2])
+                    pruefe_abbruch("move_nach")
+                    if s.copyuid_senden:
+                        src_cu = (u + 99) if s.falsche_copyuid_src else u
+                        aus(f"* OK [COPYUID {s.ordner[z]['val']} {src_cu} {k}] bewegt")
+                    aus(f"* {u} EXPUNGE")
+                    aus(t + " OK fertig")
+                elif bef == "STORE":
+                    if ro:
+                        aus(t + " NO schreibgeschuetzt"); continue
+                    u = int(teile[2])
+                    pruefe_abbruch("store_vor")
+                    x = aktuell["mails"].get(u)
+                    m_unch = re.search(r"UNCHANGEDSINCE\s+(\d+)", rest, re.I)
+                    if m_unch and s.condstore and (not x or x[3] > int(m_unch.group(1))):
+                        aus(f"{t} OK [MODIFIED {u}] geaendert")
+                        continue
+                    if x:
+                        fm = re.search(r"([+-]?FLAGS(?:\.SILENT)?)\s*\(([^)]*)\)", rest, re.I)
+                        op = (fm.group(1) if fm else "+FLAGS").upper()
+                        fls = fm.group(2).split() if (fm and fm.group(2).strip()) else ["\\Deleted"]
+                        if op.startswith("-"):
+                            for fl in fls:
+                                x[1].discard(fl)
+                        else:
+                            for fl in fls:
+                                x[1].add(fl)
+                        aktuell["modseq"] = aktuell.get("modseq", 1) + 1
+                        x[3] = aktuell["modseq"]
+                    pruefe_abbruch("store_nach")
+                    aus(t + " OK fertig")
+                elif bef == "EXPUNGE":
+                    if not s.uidplus:
+                        aus(t + " BAD UID EXPUNGE braucht UIDPLUS"); continue
+                    u = int(teile[2])
+                    pruefe_abbruch("expunge_vor")
+                    x = aktuell["mails"].get(u)
+                    if x and any(fl.lower() == "\\deleted" for fl in x[1]):
+                        aktuell["mails"].pop(u, None)
+                    pruefe_abbruch("expunge_nach")
+                    aus(t + " OK fertig")
+            elif b == "LOGOUT":
+                return
+            else:
+                aus(t + " BAD unbekannt")
+
+
+class MailTestBasis(unittest.TestCase):
+    def start(self, **k):
+        self.s = Server(**k)
+        transport = mock.patch.object(m, "_TEST_TRANSPORT", m.imaplib.IMAP4)
+        transport.start()
+        self.addCleanup(transport.stop)
+        self.addCleanup(self.s.server_close)
+        self.addCleanup(self.s.shutdown)
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.z = Path(t.name)
+        p = mock.patch.dict(os.environ, {
+            "ICLOUD_APP_PASSWORT": PW,
+            "ICLOUD_MAIL_TESTMODUS": "1",
+            "ICLOUD_MAIL_TESTSERVER": f"127.0.0.1:{self.s.server_address[1]}",
+        })
+        p.start()
+        self.addCleanup(p.stop)
+
+    def lauf(self, *a):
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            rc = m.main(["--zustand", str(self.z), *map(str, a)])
+        self.aus = o.getvalue() + e.getvalue()
+        self.assertNotIn(PW, self.aus)
+        return rc
+
+    def liste(self):
+        return json.loads((self.z / "Pruefliste.json").read_text())["eintraege"]
+
+    def entscheide(self, *paare):
+        (self.z / "e.json").write_text(json.dumps([
+            {"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": w, "art": a, "grund": "Test"}
+            for e, w, a in paare
+        ]))
+        return self.lauf("entscheiden", "--datei", self.z / "e.json")
+
+    def freigabe_id(self):
+        match = re.search(r"Freigabe-ID:\s*([0-9a-f]+)", self.aus)
+        self.assertIsNotNone(match, self.aus)
+        return match.group(1)
+
+
+class Test(MailTestBasis):
+    def test_01_verbindung_nur_lesend(self):
+        self.start(move=True, uidplus=True)
+        self.s.neu("INBOX", mail("A <a@x.test>", "1"))
+        self.assertEqual(self.lauf("verbindung"), 0)
+        self.assertIn("MOVE=ja, UIDPLUS=ja", self.aus)
+        self.assertIn("INBOX: 1", self.aus)
+        self.assertIn("Entwürfe: 0", self.aus)
+        self.assertFalse([b for b in self.s.befehle if re.match("SELECT|UID STORE|UID COPY|UID MOVE|CREATE|EXPUNGE", b)])
+
+    def test_02_falsches_passwort(self):
+        self.start()
+        with mock.patch.dict(os.environ, {"ICLOUD_APP_PASSWORT": "zzzz-zzzz-zzzz-zzzz"}):
+            self.assertEqual(self.lauf("verbindung"), 1)
+            self.assertIn(m.KONTO, self.aus)
+            self.assertNotIn("zzzz", self.aus)
+        with mock.patch.dict(os.environ, {"ICLOUD_APP_PASSWORT": "kurz!"}):
+            self.assertEqual(self.lauf("verbindung"), 1)
+            self.assertNotIn("kurz!", self.aus)
+
+    def test_03_passwortdatei_braucht_600(self):
+        self.start()
+        p = self.z / "zugang.json"
+        p.write_text(json.dumps({"icloud_app_passwort": PW}))
+        with mock.patch.dict(os.environ, {"ICLOUD_APP_PASSWORT": ""}):
+            p.chmod(0o644); self.assertEqual(self.lauf("verbindung"), 1)
+            p.chmod(0o600); self.assertEqual(self.lauf("verbindung"), 0)
+
+    def test_04_vollstaendig_lesen(self):
+        self.start()
+        lang = "Zeile äöü € " * 900 + "ENDE"
+        self.s.neu("INBOX", mail("A <a@x.test>", "lang", text=lang))
+        self.s.neu("INBOX", mail("B <b@x.test>", "html", html="<head><style>p{}</style><body><p>Gr&uuml;&szlig;e</p><a href='https://x.test/unsubscribe?u=1'>hier abmelden</a>"))
+        self.s.neu("INBOX", mail("C <c@x.test>", "pdf", anhang="../Rechnung.pdf"))
+        self.lauf("pruefen")
+        l = {e["betreff"]: e for e in self.liste()}
+        self.assertIn("gekuerzt", l["lang"])
+        self.assertIn("Grüße", l["html"]["html_als_text"])
+        self.assertEqual(l["html"]["abmeldelinks"][0]["ziel"], "https://x.test/unsubscribe?u=1")
+        self.assertEqual(l["pdf"]["anhaenge"][0]["bytes"], 8)
+        self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1), 0); self.assertIn("ENDE", self.aus)
+        self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 3, "--anhaenge", self.z / "anh"), 0)
+        self.assertEqual([p.name for p in (self.z / "anh").iterdir()], ["Rechnung.pdf"])
+
+    def test_05_ablauf_verschieben(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "20% Rabatt"))
+        self.s.neu("Junk", mail("Los <x@los.test>", "Gewinn"))
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Ihre Rechnung"))
+        self.lauf("pruefen")
+        l = {e["betreff"]: e for e in self.liste()}
+        self.assertEqual(self.entscheide((l["20% Rabatt"], "aussortieren", "werbung"), (l["Gewinn"], "aussortieren", "spam"), (l["Ihre Rechnung"], "behalten", "rechnung")), 0)
+        self.assertEqual(self.lauf("verschieben"), 0); self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 2)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self.assertEqual(len(self.s.ordner["Junk"]["mails"]), 0)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 2)
+        self.assertEqual(len(self.s.ordner["Deleted Messages"]["mails"]), 0)
+        self.lauf("verschieben", "--ausfuehren"); self.assertIn("Nichts zu verschieben", self.aus)
+        self.lauf("pruefen"); self.assertEqual(self.liste(), [])
+        # zurückholen braucht Freigabe aus dem Probelauf
+        self.assertEqual(self.lauf("zurueckholen", "--uid", 1), 0)
+        fid = self.freigabe_id()
+        self.assertEqual(self.lauf("zurueckholen", "--uid", 1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 2)
+        self.lauf("pruefen"); self.assertEqual(self.liste(), [])
+        self.lauf("verschieben"); self.assertIn("Nichts", self.aus)
+
+    def test_06_schutzregeln(self):
+        self.start()
+        self.s.neu("INBOX", mail("Versicherung <info@mail.versicherung.test>", "Werbung Versicherung"))
+        self.s.neu("INBOX", mail("Bank <a@bank.test>", "Phishing", auth="dmarc=fail"))
+        self.s.neu("INBOX", mail("X <a@x.test>", "Markiert"), {"\\Flagged"})
+        self.lauf("pruefen")
+        self.assertEqual(self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()]), 1)
+        self.assertEqual(self.aus.count("NICHT übernommen"), 3)
+        self.assertIn("Noch ohne Entscheidung: 3", self.aus)
+        self.lauf("pruefen"); self.assertEqual(len(self.liste()), 3)
+
+    def vorbereitet(self, **k):
+        self.start(**k)
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Rabatt"))
+        self.lauf("pruefen")
+        self.entscheide((self.liste()[0], "aussortieren", "werbung"))
+
+    def test_07_abweichender_zielhash_keine_weitere_bewegung(self):
+        self.vorbereitet(move=True, kopie_kaputt=True)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertIn("nicht eindeutig", self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), 1)
+
+    def test_08_uidvalidity_und_flagge_seit_pruefung(self):
+        self.vorbereitet(); self.s.ordner["INBOX"]["val"] = 77
+        self.lauf("verschieben", "--ausfuehren"); self.assertIn("uebersprungen", self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self.vorbereitet(); self.s.ordner["INBOX"]["mails"][1][1].add("\\Flagged")
+        self.lauf("verschieben", "--ausfuehren"); self.assertIn("markiert", self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+
+    def test_09_ohne_move_und_uidplus_stoppt_sicher(self):
+        self.vorbereitet(move=False, uidplus=False)
+        self.s.neu("INBOX", mail("F <f@f.test>", "fremd"), {"\\Deleted"})
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertIn("kein atomares MOVE", self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 2)
+        self.assertFalse([b for b in self.s.befehle if b.startswith("EXPUNGE")])
+        self.vorbereitet(move=False, uidplus=True)
+        for args in ([], ["--erlaube-uidplus"]):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren", *args), 1, self.aus)
+        self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+        self.assertNotIn("Gefiltert", self.s.ordner)
+        self.assertFalse(any(re.match("UID (STORE|COPY|MOVE|EXPUNGE)|CREATE|EXPUNGE", x) for x in self.s.befehle))
+
+    def test_10_hoechstens_20(self):
+        self.start()
+        for i in range(23):
+            self.s.neu("INBOX", mail("Shop <news@shop.test>", f"Rabatt {i}"))
+        self.lauf("pruefen", "--max", 15); self.assertIn("8 weitere", self.aus)
+        self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()])
+        self.lauf("pruefen"); self.assertEqual(len(self.liste()), 8)
+        self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()])
+        self.lauf("verschieben", "--ausfuehren")
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 20); self.assertIn("3 weitere", self.aus)
+
+    def test_11_altbestand_wird_nicht_neu_gemeldet(self):
+        self.start(); roh = mail("A <a@x.test>", "alt"); self.s.neu("INBOX", roh)
+        (self.z / "Altbestand.json").write_text(json.dumps({"sha256": [m.sha(roh)]}))
+        self.lauf("pruefen"); self.assertEqual(self.liste(), [])
+
+    def test_12_suchen_mit_umlaut(self):
+        self.start(); self.s.neu("Entw&APw-rfe", mail("A <a@x.test>", "x", text="Kündigung zum Jahresende"))
+        self.assertEqual(self.lauf("suchen", "--text", "kündigung"), 0); self.assertIn("1 Treffer", self.aus)
+        self.lauf("suchen", "--von", "gibtsnicht", "--seit", "2020-01-01"); self.assertIn("0 Treffer", self.aus)
+
+    OC = "List-Unsubscribe: <mailto:u@shop.test>, <https://abmelden.shop.test/u?t=1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+
+    def test_13_abmelden(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Rabatt", extra=self.OC, dkim_sign=True))
+        self.s.neu("INBOX", mail("Y <n@y.test>", "ohne"))
+        self.s.neu("INBOX", mail("B <n@bank.test>", "falsch", auth="dmarc=fail", extra=self.OC, dkim_sign=True))
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
+            with mock.patch.object(m, "abmelde_post", return_value=(202, "")) as post:
+                self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1), 0)
+                post.assert_not_called()
+                fid = self.freigabe_id()
+                self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+                post.assert_called_once_with("https://abmelden.shop.test/u?t=1")
+                self.assertIn("Versandende unbestätigt", self.aus)
+                self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 2, "--ausfuehren", "--freigabe", fid), 1)
+                self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 3, "--ausfuehren", "--freigabe", fid), 1)
+                self.assertEqual(post.call_count, 1)
+            e = json.loads((self.z / "Abmeldungen.json").read_text())["eintraege"]
+            self.assertEqual((len(e), e[0]["status"], e[0]["versandende_bestaetigt"]), (1, "angenommen", False))
+            e[0]["status"] = "ausgenommen"
+            (self.z / "Abmeldungen.json").write_text(json.dumps({"eintraege": e}))
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1), 1)
+            self.assertIn("ausgenommen", self.aus)
+
+    def test_14_abmeldeziel_nur_https_und_global_ip(self):
+        for u in ("http://x.test/a", "https://127.0.0.1/a", "https://[::1]/", "https://localhost/", "https://a:b@x.test/", "https://x.test:8443/"):
+            with self.assertRaises(m.Stopp):
+                m.abmelde_post(u)
+
+    def test_15_ueberwachung(self):
+        self.start()
+        ab = (HEUTE - dt.timedelta(days=20)).isoformat()
+        def e(n, d, st="abgemeldet"):
+            return {"name": n, "domains": [d], "datum": ab, "status": st, "weg": "t", "beleg": "t"}
+        (self.z / "n.json").write_text(json.dumps([
+            e("Spaet", "spaet.test"), e("Frueh", "frueh.test"), e("Ruhig", "ruhig.test"), e("Laden", "demo-laden.test"),
+            e("Offen", "offen.test", "offen"), e("Konto", "spotify.com"), e("Beleg", "beleg.test"),
+        ]))
+        self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "n.json"), 0)
+        U = "List-Unsubscribe: <https://x.test/u>\r\n"
+        def dt_vor(tage): return dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=tage)
+        self.s.neu("INBOX", mail("S <n@spaet.test>", "Werbung spät", 2, extra=U), internaldate=dt_vor(2))
+        self.s.neu("INBOX", mail("F <n@frueh.test>", "Werbung früh", 15, extra=U), internaldate=dt_vor(15))
+        self.s.neu("INBOX", mail("S <n@spaet.test>", "vor Abmeldung", 25, extra=U), internaldate=dt_vor(25))
+        self.s.neu("INBOX", mail("R <n@ruhig.test>", "vor Abmeldung 21", 21, extra=U), internaldate=dt_vor(21))
+        self.s.neu("Junk", mail("N <nl_at_news_demo-laden_test_sample1234_demo5678@privaterelay.appleid.com>", "Coupons", 3, extra=U, auth=""), internaldate=dt_vor(3))
+        self.s.neu("INBOX", mail("Sp <no-reply@alerts.spotify.com>", "Anmeldung", 1), internaldate=dt_vor(1))
+        self.s.neu("INBOX", mail("B <a@beleg.test>", "Ihre Bestellung", 1), internaldate=dt_vor(1))
+        self.lauf("pruefen"); l = {x["betreff"]: x for x in self.liste()}
+        self.assertTrue(l["Coupons"]["bereits_abgemeldet"])
+        self.entscheide((l["Werbung spät"], "aussortieren", "newsletter"), (l["Werbung früh"], "aussortieren", "werbung"),
+                       (l["Anmeldung"], "behalten", "konto"), (l["Ihre Bestellung"], "behalten", "bestellung"))
+        self.lauf("verschieben", "--ausfuehren")
+        self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        b = {x["name"]: x for x in json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"]}
+        self.assertEqual({k: v["stand"] for k, v in b.items()}, {
+            "Spaet": "TROTZ ABMELDUNG WERBUNG",
+            "Frueh": "Nachzügler innerhalb 14 Tagen",
+            "Ruhig": "ruhig",
+            "Laden": "neue Mail, noch zu prüfen",
+            "Offen": "Abmeldung offen",
+            "Konto": "ruhig",
+            "Beleg": "ruhig",
+        })
+        self.assertEqual(b["Spaet"]["mails"][0]["ordner"], "Gefiltert")
+
+    def test_16_parallellauf_gesperrt(self):
+        self.start()
+        with m.sperre(self.z):
+            self.assertEqual(self.lauf("pruefen"), 1)
+            self.assertIn("bereits aktiv", self.aus)
+
+    def test_17_echtheit(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        self.assertEqual(h(mail("A <a@x.test>", "1"))["urteil"], "ok")
+        self.assertEqual(h(mail("A <a@x.test>", "1", auth=""))["urteil"], "auffaellig")
+        self.assertEqual(h(mail("A <a@x.test>", "1", auth="spf=pass smtp.mailfrom=a@x.test"))["urteil"], "ok")
+        self.assertEqual(h(mail("A <a@x.test>", "1", auth="spf=softfail smtp.mailfrom=a@x.test"))["urteil"], "auffaellig")
+
+    def test_18_proxy_tunnel(self):
+        class P(socketserver.StreamRequestHandler):
+            def handle(self):
+                z = self.rfile.readline().decode()
+                while self.rfile.readline().strip():
+                    pass
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n\r\nGRUSS" if "erlaubt" in z else b"HTTP/1.1 403 Forbidden\r\n\r\n")
+        s = socketserver.ThreadingTCPServer(("127.0.0.1", 0), P); s.daemon_threads = True
+        threading.Thread(target=s.serve_forever, args=(0.01,), daemon=True).start(); self.addCleanup(s.server_close); self.addCleanup(s.shutdown)
+        with mock.patch.dict(os.environ, {"https_proxy": f"http://127.0.0.1:{s.server_address[1]}"}):
+            t = m._tunnel("erlaubt.test", 993, 5); self.assertEqual(t.makefile("rb").read(5), b"GRUSS"); t.close()
+            with self.assertRaisesRegex(m.Stopp, "Direkte Netzwerkprotokolle"):
+                m._tunnel("gesperrt.test", 993, 5)
+
+    def test_19_kaputte_mail_bricht_nicht_ab(self):
+        self.start()
+        self.s.neu("INBOX", b"From: =?utf-8?q?=ff?= <\r\nSubject: \xff\xfe roh\r\nDate: Quatsch\r\nMessage-ID: <[kaputt\r\nContent-Type: text/plain; charset=gibtsnicht\r\n\r\nInhalt \xe4\r\n")
+        self.s.neu("INBOX", b"nur muell"); self.s.neu("INBOX", mail("A <a@x.test>", "gut"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus); self.assertEqual(len(self.liste()), 3)
+        self.assertIn("Inhalt", self.liste()[0]["text"]); self.assertEqual(self.liste()[0]["echtheit"]["urteil"], "auffaellig")
+
+    def test_20_anhaenge_ablegen(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung", anhang="Rechnung.pdf"))
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Kopie", anhang="Nochmal.pdf"))
+        self.s.neu("INBOX", mail("Bank <a@bank.test>", "Phishing", anhang="x.pdf", auth="dmarc=fail"))
+        self.s.neu("INBOX", mail("A <a@x.test>", "ohne"))
+        self.lauf("pruefen"); self.entscheide(*[(e, "behalten", "rechnung") for e in self.liste()])
+        self.lauf("anhaenge-offen"); self.assertIn("2 Mails", self.aus); self.assertNotIn("Phishing", self.aus)
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 3), 1); self.assertIn("auffällig", self.aus)
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0)
+        e = json.loads(self.aus.split("\nHinweis")[0])[0]
+        self.assertEqual(Path(e["datei"]).read_bytes(), b"%PDF-1.4")
+        def fertig(**k):
+            (self.z / "f.json").write_text(json.dumps([{"sha256": e["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/x.pdf", "size": 8, "content_hash": e["content_hash"], "dropbox_id": "id:abc123", **k}]))
+            return self.lauf("anhang-fertig", "--datei", self.z / "f.json")
+        self.assertEqual(fertig(content_hash="0" * 64), 1); self.assertEqual(fertig(size=9), 1); self.assertEqual(fertig(status="nicht_noetig"), 1)
+        self.assertTrue(Path(e["datei"]).exists())
+        self.assertEqual(fertig(status="unklar", grund="Anbieter unklar"), 0); self.lauf("anhaenge-offen"); self.assertIn(f"wartet auf {m.NUTZER}", self.aus)
+        self.assertEqual(fertig(), 0); self.assertFalse(Path(e["datei"]).exists()); self.lauf("anhaenge-offen"); self.assertIn("1 Mails", self.aus)
+        self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 2); self.assertIn("/Rechnungen/x.pdf", self.aus); self.lauf("anhaenge-offen"); self.assertIn("0 Mails", self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 4)
+
+    def test_21_anhang_liegt_schon_in_dropbox(self):
+        self.start(); self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung", anhang="R.pdf"))
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
+        (self.z / "b.json").write_text(json.dumps({"has_more": False, "entries": [{"path_display": "/Alt/R.pdf", "size": 8, "content_hash": m.content_hash(b"%PDF-1.4")}, {".tag": "folder", "path_display": "/Ordner"}]}))
+        self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self.z / "b.json")
+        self.assertIn("/Alt/R.pdf", self.aus); self.assertNotIn('"datei"', self.aus)
+        self.lauf("anhaenge-offen"); self.assertIn("0 Mails", self.aus)
+
+    def test_22_eingebettetes_bild_wird_geprueft(self):
+        self.start()
+        roh = mail("Shop <r@shop.test>", "Ticket-Bild", anhang="ticket.png").replace(b"application/pdf", b"image/png").replace(b"Content-Disposition: attachment", b"Content-ID: <1>\r\nContent-Disposition: inline")
+        self.s.neu("INBOX", roh); self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "bestellung"))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0)
+        erg = json.loads(self.aus.split("\nHinweis")[0])
+        self.assertEqual(erg[0]["status"], "offen")
+        self.assertTrue(erg[0]["eingebettet_cid"])
+        self.lauf("anhaenge-offen"); self.assertIn("1 Mails", self.aus)
+
+    # ---------- Neue Regressionstests für Etappe B (Funde 1-6, 8-12, 18) ----------
+    def test_f01_kein_globales_expunge_bei_zweitem_client(self):
+        def client2_hook(cmd, rest, srv, ordner_name, aktuell):
+            if rest.startswith("UID MOVE") and ordner_name == "INBOX":
+                aktuell["mails"][2][1].add("\\Deleted")
+        self.vorbereitet(hook=client2_hook)
+        self.s.neu("INBOX", mail("Fremd <f@x.test>", "Fremde Mail"))
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(set(self.s.ordner["INBOX"]["mails"]), {2})
+        self.assertIn("\\Deleted", self.s.ordner["INBOX"]["mails"][2][1])
+        self.assertFalse(any("EXPUNGE" in cmd for cmd in self.s.befehle))
+
+    def test_f02_strenge_copyuid_und_uid_move(self):
+        for opts in (dict(copyuid_senden=False), dict(falsche_copyuid_src=True)):
+            self.vorbereitet(**opts)
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+            self.assertIn("COPYUID", self.aus)
+            self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+            self.assertNotIn("ziel_uid", next(iter(m.lade(self.z / "Verlauf.json", {}).values())))
+        self.vorbereitet(move=True, uidplus=False)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+
+    def test_f03_deleted_und_flagged_vor_abschluss_pruefen(self):
+        self.vorbereitet()
+        self.s.ordner["INBOX"]["mails"][1][1].add("\\Deleted")
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0)
+        self.assertIn("uebersprungen", self.aus)
+        self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+        def spaet(cmd, rest, srv, name, aktuell):
+            if rest.startswith("UID MOVE") and name == "INBOX":
+                aktuell["mails"][1][1].add("\\Flagged")
+        self.vorbereitet(kopiere_flags=True, hook=spaet)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertIn("zurückgelegt", self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 0)
+
+    def test_f04_gebundene_freigabe_gegen_uid_wechsel(self):
+        # F4: Ändert sich UIDVALIDITY oder Mailhash zwischen Vorschau und --ausfuehren, muss Freigabe scheitern
+        self.start()
+        self.s.neu("INBOX", mail("Anbieter A <a@a.test>", "NL A", extra=self.OC, dkim_sign=True))
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
+            with mock.patch.object(m, "abmelde_post", return_value=(200, "")) as post:
+                self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1), 0)
+                fid = self.freigabe_id()
+                # Mail unter UID 1 wird durch Anbieter B ersetzt
+                self.s.ordner["INBOX"]["val"] = 99
+                self.s.ordner["INBOX"]["mails"][1][0] = mail("Anbieter B <b@b.test>", "NL B", extra=self.OC, dkim_sign=True)
+                self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1, "--ausfuehren", "--freigabe", fid), 1)
+                post.assert_not_called()
+                self.assertIn("Freigabe", self.aus)
+
+    def test_f05_echtheit_fakes_und_apple_relay_beide_richtungen(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+
+        # Spoofed Auth unterhalb fremder Received-Zeile -> auffällig
+        spoof = (b"Received: from mx.icloud.com by mail.icloud.com\r\n"
+                 b"Received: from attacker.evil by mx.attacker.evil\r\n"
+                 b"Authentication-Results: attacker.evil; dmarc=pass header.from=bank.test\r\n"
+                 b"From: Bank <s@bank.test>\r\nSubject: Test\r\n\r\nhi")
+        self.assertEqual(h(spoof)["urteil"], "auffaellig")
+
+        # pass vor fail -> fail gewinnt
+        pass_vor_fail = mail("B <a@bank.test>", "x", auth="dmarc=pass header.from=bank.test; dmarc=fail header.from=bank.test")
+        self.assertEqual(h(pass_vor_fail)["urteil"], "auffaellig")
+
+        # dmarc = pass mit Leerzeichen -> ok
+        leerzeichen = mail("B <a@shop.test>", "x", auth="dmarc = pass header.from = shop.test")
+        self.assertEqual(h(leerzeichen)["urteil"], "ok")
+
+        # Fremder SPF-pass für andere Domain -> auffällig
+        fremd_spf = mail("B <a@bank.test>", "x", auth="spf=pass smtp.mailfrom=evil.test")
+        self.assertEqual(h(fremd_spf)["urteil"], "auffaellig")
+
+        # Abweichende Domain ohne Apple-Relay ist KEIN Apple-Relay und wird auffällig
+        kein_relay = mail("B <a@bank.test>", "x", auth="dmarc=pass header.from=other.test")
+        self.assertFalse(h(kein_relay)["ueber_apple_relay"])
+        self.assertEqual(h(kein_relay)["urteil"], "auffaellig")
+
+        # Apple-Relay Richtung 1: echte Mail über privaterelay.appleid.com mit belegter Auth -> ok + ueber_apple_relay=True
+        relay_ok = mail("Shop <info_at_shop_test_abc12345@privaterelay.appleid.com>", "Angebot",
+                        auth="dmarc=pass header.from=shop.test; dkim=pass header.d=shop.test; spf=pass smtp.mailfrom=privaterelay.appleid.com")
+        r1 = h(relay_ok)
+        self.assertTrue(r1["ueber_apple_relay"])
+        self.assertEqual(r1["urteil"], "ok")
+
+        # Apple-Relay Richtung 2: Mail an privaterelay.appleid.com mit dmarc=fail oder fehlender Auth -> auffällig
+        relay_bad = mail("Shop <info_at_shop_test_abc12345@privaterelay.appleid.com>", "Fake", auth="dmarc=fail header.from=shop.test")
+        self.assertEqual(h(relay_bad)["urteil"], "auffaellig")
+        relay_none = mail("Shop <info_at_shop_test_abc12345@privaterelay.appleid.com>", "Unklar", auth="")
+        self.assertEqual(h(relay_none)["urteil"], "auffaellig")
+
+        # Abmeldung aus Junk und ohne DKIM auf List-Unsubscribe -> gesperrt
+        self.start()
+        self.s.neu("Junk", mail("Shop <news@shop.test>", "Spam", extra=self.OC, dkim_sign=True))
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Ohne DKIM", extra=self.OC, dkim_sign=False))
+        self.assertEqual(self.lauf("abmelden", "--ordner", "Junk", "--uid", 1), 1)
+        self.assertIn("Spamordner", self.aus)
+        self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1), 1)
+        self.assertIn("DKIM", self.aus)
+
+    def test_f06_junk_behalten_wird_erneut_gemeldet_und_retten(self):
+        self.start()
+        self.s.neu("Junk", mail("Amt <bescheid@amt.test>", "Wichtige Rechnung"))
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
+        # Beim nächsten Lauf weiterhin als junk_offen gemeldet!
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(len(self.liste()), 1)
+        self.assertTrue(self.liste()[0]["junk_offen"])
+        self.assertIn("30-Tage", self.aus)
+        # Retten nach INBOX mit Freigabe
+        self.assertEqual(self.lauf("retten", "--uid", 1), 0)
+        fid = self.freigabe_id()
+        self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["Junk"]["mails"]), 0)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self.lauf("pruefen"); self.assertEqual(self.liste(), [])
+
+    def test_f08_einmalcodes_maskiert(self):
+        self.start()
+        self.s.neu("INBOX", mail("Login <no@x.test>", "Ihr Einmalcode 482910",
+                                 text="Code: 991234 und Link https://x.test/auth?token=SECRET12345"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertNotIn("482910", self.aus)
+        self.assertNotIn("991234", self.aus)
+        self.assertNotIn("SECRET12345", self.aus)
+        pr = (self.z / "Pruefliste.json").read_text()
+        self.assertNotIn("482910", pr)
+        self.assertNotIn("991234", pr)
+        self.assertNotIn("SECRET12345", pr)
+
+    def test_f09_lokale_dateisicherheit(self):
+        self.start()
+        long_name = "ä" * 80 + ".pdf"
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung", anhang="../../evil.pdf"))
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Lang", anhang=long_name))
+        self.lauf("pruefen"); self.entscheide(*[(e, "behalten", "rechnung") for e in self.liste()])
+        # Symlink im Zielordner wird abgelehnt
+        anh = self.z / "anhaenge"; anh.mkdir()
+        target = self.z / "fremd.txt"; target.write_text("UNVERAENDERT")
+        h2 = m.sha(b"%PDF-1.4")
+        (anh / h2[:16]).mkdir()
+        (anh / h2[:16] / "evil.pdf").symlink_to(target)
+        # Symlink im Zielordner muss abgelehnt werden und target bleibt unberührt
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
+        self.assertIn("Symlink", self.aus)
+        self.assertEqual(target.read_text(), "UNVERAENDERT")
+        (anh / h2[:16] / "evil.pdf").unlink()
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0)
+        # Fremddatei im Arbeitsunterordner bleibt bei anhang-fertig erhalten
+        e = json.loads(self.aus.split("\nHinweis")[0])[0]
+        fremd_im_dir = Path(e["datei"]).parent / "fremd_behalten.txt"
+        fremd_im_dir.write_text("BLEIBT")
+        (self.z / "f.json").write_text(json.dumps([{"sha256": e["sha256"], "status": "nicht_noetig", "grund": "Test"}]))
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f.json"), 0)
+        self.assertTrue(fremd_im_dir.exists())
+        self.assertFalse(Path(e["datei"]).exists())
+        # Byte-Länge <= 120
+        dn = m.dateiname(type("T", (), {"get_filename": lambda self: long_name})())
+        self.assertLessEqual(len(dn.encode("utf-8")), 120)
+
+    def test_f10_abbruch_und_wiederholung_nie_verlust_nie_dublette(self):
+        for abbruch in ("move_vor", "move_nach"):
+            with self.subTest(abbruch=abbruch):
+                self.vorbereitet(abbruch_bei=abbruch)
+                self.s.neu("INBOX", mail("Fremd <f@x.test>", "Bleibt da"))
+                for _ in range(2):
+                    self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+                    self.assertIn(2, self.s.ordner["INBOX"]["mails"])
+                    self.assertEqual(sum(b"Rabatt" in x[0] for box in self.s.ordner.values()
+                                         for x in box["mails"].values()), 1)
+                self.assertIn("unklar", self.aus)
+                self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), 1)
+
+    def test_f11_bytegleiche_mails_und_gemischtes_fetch(self):
+        # Zwei bytegleiche Mails + unaufgefordertes FETCH einer anderen UID mit \Flagged
+        roh = mail("Shop <news@shop.test>", "Kopie-Newsletter")
+        self.start(gemischtes_fetch=b"* 99 FETCH (UID 99 FLAGS (\\Flagged))")
+        self.s.neu("INBOX", roh)
+        self.s.neu("INBOX", roh)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        l = self.liste()
+        self.assertEqual(len(l), 2)
+        self.assertFalse(l[0]["markiert"])  # fremde UID 99 Flags dürfen nicht durchschlagen
+        # Erste behalten, zweite aussortieren -> kollidieren nicht
+        self.assertEqual(self.entscheide((l[0], "behalten", "info" if False else "vorgang"), (l[1], "aussortieren", "werbung")), 0)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+
+    def test_f12_abmeldeziel_interne_dns_ip_blockiert(self):
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]):
+            with self.assertRaises(m.Stopp):
+                m.abmelde_post("https://evil.example/unsub")
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))]):
+            with self.assertRaises(m.Stopp):
+                m.abmelde_post("https://internal.example/unsub")
+
+    def test_f18_testserver_nur_mit_testmodus_und_kein_debug(self):
+        self.start()
+        with mock.patch.dict(os.environ, {"ICLOUD_MAIL_TESTMODUS": "0"}):
+            self.assertEqual(self.lauf("verbindung"), 1)
+            self.assertIn("Testserver im Normalbetrieb gesperrt", self.aus)
+        m.imaplib.Debug = 4
+        self.assertEqual(self.lauf("verbindung"), 0)
+        self.assertEqual(m.imaplib.Debug, 0)
+
+
+
+    # ---------- Neue Regressionstests für Etappe C (Funde 13-17, 25, 29) ----------
+    def test_f13_ueberwachung_public_suffix_mid_alias_und_verwandt(self):
+        # F13a: co.uk darf keine fremden Domains als verwandt verknüpfen
+        self.assertNotEqual(m.stamm("shop.co.uk"), m.stamm("other.co.uk"))
+        self.start()
+        ab = (HEUTE - dt.timedelta(days=20)).isoformat()
+        (self.z / "a.json").write_text(json.dumps([
+            {"name": "UKShop", "domains": ["ukshop.co.uk"], "alias_domains": ["mail.ukbrand.test"],
+             "list_ids": ["nl.ukshop.co.uk"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"},
+            {"name": "Anbieter", "domains": ["anbieter.test"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"},
+        ]))
+        self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "a.json"), 0)
+        # Fremder co.uk-Shop darf NICHT zugeordnet werden
+        self.s.neu("INBOX", mail("Fremd <news@fremd.co.uk>", "UK Werbung", 2))
+        # Verwandte Unterdomain ohne List-Unsubscribe muss "zu_pruefen" bleiben (nicht pauschal keine_werbung!)
+        self.s.neu("INBOX", mail("Sub <info@sub.anbieter.test>", "Info ohne Listenkopf", 2))
+        # Neue Hauptdomain per alias_domains / List-ID erkannt
+        self.s.neu("INBOX", mail("Brand <news@mail.ukbrand.test>", "Alias-Werbung", 2, extra="List-ID: <nl.ukshop.co.uk>\r\n"))
+        # Gleiche Message-ID bei zwei Mails: zuerst Rechnung, dann Werbung -> erste darf nicht überschrieben werden
+        self.s.neu("INBOX", mail("Anbieter <rechnung@anbieter.test>", "Rechnung", 5, mid="gleiche-mid"))
+        self.s.neu("INBOX", mail("Anbieter <news@anbieter.test>", "Werbung danach", 1, mid="gleiche-mid"))
+        self.lauf("pruefen"); l = {x["betreff"]: x for x in self.liste()}
+        self.entscheide((l["Rechnung"], "behalten", "rechnung"), (l["Werbung danach"], "aussortieren", "werbung"))
+        self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        b = {x["name"]: x for x in json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"]}
+        self.assertEqual(b["UKShop"]["stand"], "neue Mail, noch zu prüfen")
+        self.assertEqual(b["Anbieter"]["stand"], "TROTZ ABMELDUNG WERBUNG")
+        # Rechnung mit gleicher Message-ID darf nicht als Werbung im Bericht stehen, aber sub.anbieter.test schon als zu_pruefen
+        betreffs = [x["betreff"] for x in b["Anbieter"]["mails"]]
+        self.assertNotIn("Rechnung", betreffs)
+        self.assertIn("Info ohne Listenkopf", betreffs)
+        self.assertIn("Werbung danach", betreffs)
+
+    def test_f14_internaldate_berlin_und_fehlende_ordner(self):
+        # F14: 00:20 Uhr Berliner Zeit am 15. Tag (23:20 UTC am Vortag) muss als Tag 15 (> 14) zählen
+        self.start()
+        del self.s.ordner["Deleted Messages"]  # fehlender überwachter Ordner muss gemeldet werden
+        ab_datum = dt.date(2026, 12, 1)
+        (self.z / "a.json").write_text(json.dumps([
+            {"name": "SpaetBerlin", "domains": ["berlin.test"], "datum": ab_datum.isoformat(),
+             "status": "abgemeldet", "weg": "t", "beleg": "t"},
+        ]))
+        self.lauf("abmeldung-eintragen", "--datei", self.z / "a.json")
+        # 15.12.2026 23:20 UTC == 16.12.2026 00:20 Europe/Berlin -> 15 Tage nach 01.12.2026!
+        utc_ts = dt.datetime(2026, 12, 15, 23, 20, tzinfo=dt.timezone.utc)
+        raw_m = mail("B <n@berlin.test>", "Mitternacht Berlin", tage=0, extra="List-Unsubscribe: <https://berlin.test/u>\r\n")
+        self.s.neu("INBOX", raw_m, internaldate=utc_ts)
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "aussortieren", "werbung"))
+        self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text())
+        self.assertIn("Deleted Messages", rep["fehlende_ordner"])
+        self.assertEqual(rep["eintraege"][0]["stand"], "TROTZ ABMELDUNG WERBUNG")
+        self.assertEqual(rep["eintraege"][0]["mails"][0]["tage_danach"], 15)
+
+    def test_f15_anhaenge_schutz_uid_wechsel_und_nachbewertung(self):
+        # F15: lesen --anhaenge & anhaenge verweigern gesperrte/falsche UID; retten/zurueckholen bewertet Anhänge neu
+        self.start()
+        self.s.neu("INBOX", mail("Bank <a@bank.test>", "Phishing", anhang="evil.pdf", auth="dmarc=fail"))
+        self.s.neu("Junk", mail("Amt <r@amt.test>", "Bescheid", anhang="bescheid.pdf"))
+        self.lauf("pruefen"); l = {x["betreff"]: x for x in self.liste()}
+        self.entscheide((l["Phishing"], "behalten", "sicherheit"), (l["Bescheid"], "aussortieren", "sonstiges"))
+        # lesen --anhaenge auf auffällige Mail blockiert
+        self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1, "--anhaenge", self.z / "out"), 1)
+        # Retten aus Junk in INBOX mit Freigabe -> muss anhaenge_status="offen" setzen
+        self.assertEqual(self.lauf("retten", "--uid", 1), 0)
+        fid = self.freigabe_id()
+        self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.lauf("anhaenge-offen"); self.assertIn("Bescheid", self.aus)
+        # UID-Wechsel / Fremdmail unter UID 1 in INBOX wird abgelehnt
+        self.s.ordner["INBOX"]["mails"][1][0] = mail("Andere <x@x.test>", "Andere Mail", anhang="fremd.pdf")
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
+
+    def test_f16_alle_mime_teile_inline_pdf_eml_und_alt_text(self):
+        # F16: namenloses Inline-PDF, angehängte EML, img alt-Text und normale Links
+        self.start()
+        raw = (
+            b"From: Shop <s@shop.test>\r\nTo: user@example.test\r\nSubject: Komplett\r\n"
+            b"Date: Tue, 15 Dec 2026 10:00:00 +0000\r\nMessage-ID: <f16@mail.test>\r\n"
+            b"Authentication-Results: bimi.icloud.com; dmarc=pass header.from=shop.test\r\n"
+            b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"M\"\r\n\r\n"
+            b"--M\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+            b"<p>Hallo</p><img alt=\"QR-Code Ticket\"><a href=\"https://shop.test/rechnung/1\">Zur Rechnung</a>\r\n"
+            b"--M\r\nContent-Type: application/pdf\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            b"JVBERi0xLjQ=\r\n"
+            b"--M\r\nContent-Type: message/rfc822\r\n\r\n"
+            b"From: Inner <i@x.test>\r\nSubject: Eingebettet\r\n\r\nInnerer Text\r\n"
+            b"--M--\r\n"
+        )
+        self.s.neu("INBOX", raw)
+        self.lauf("pruefen"); e = self.liste()[0]
+        self.assertIn("QR-Code Ticket", e["html_als_text"])
+        self.assertEqual(e["alle_links"][0]["ziel"], "https://shop.test/rechnung/1")
+        self.assertEqual(len(e["anhaenge"]), 2)
+        typen = {a["typ"] for a in e["anhaenge"]}
+        self.assertEqual(typen, {"application/pdf", "message/rfc822"})
+
+    def test_f17_dropbox_bestand_size_has_more_und_beleg(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung", anhang="R.pdf"))
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
+        # has_more=true wird abgelehnt
+        (self.z / "b_more.json").write_text(json.dumps({"has_more": True, "entries": []}))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self.z / "b_more.json"), 1)
+        # falscher size trotz gleichem hash zählt nicht als vorhanden
+        (self.z / "b_wrong_size.json").write_text(json.dumps({"has_more": False, "entries": [
+            {"path_display": "/R.pdf", "size": 999, "content_hash": m.content_hash(b"%PDF-1.4")}
+        ]}))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self.z / "b_wrong_size.json"), 0)
+        erg = json.loads(self.aus.split("\nHinweis")[0])
+        self.assertEqual(erg[0]["status"], "offen")
+        # anhang-fertig ohne dropbox_id/rev und in verbotenem Ordner abgelehnt
+        (self.z / "f_no_id.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"]}]))
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f_no_id.json"), 1)
+        (self.z / "f_forbid.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/Privat & Haus/Zugangsdaten/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"], "dropbox_id": "id:1"}]))
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f_forbid.json"), 1)
+        # Korrekt ablegen, dann mit leerem vollständigen Bestand prüfen -> alter Ablagestatus wird wieder offen
+        (self.z / "f_ok.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"], "dropbox_id": "id:1"}]))
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f_ok.json"), 0)
+        (self.z / "b_empty.json").write_text(json.dumps({"has_more": False, "entries": []}))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self.z / "b_empty.json"), 0)
+        erg2 = json.loads(self.aus.split("\nHinweis")[0])
+        self.assertEqual(erg2[0]["status"], "offen")
+
+    def test_f25_widerspruch_und_korrigieren(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung 123"))
+        self.lauf("pruefen")
+        # aussortieren mit art='rechnung' wird als widersprüchlich abgelehnt
+        self.assertEqual(self.entscheide((self.liste()[0], "aussortieren", "rechnung")), 1)
+        self.assertIn("Widerspruch", self.aus)
+        self.assertEqual(self.entscheide((self.liste()[0], "aussortieren", "werbung")), 0)
+        # korrigieren dreht Entscheidung auf behalten und protokolliert Lernregel
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 1,
+                                   "--entscheidung", "behalten", "--art", "rechnung", "--grund", "War doch eine Rechnung"), 0, self.aus)
+        lern = json.loads((self.z / "Lernregeln.json").read_text())["shop.test"]
+        self.assertEqual(lern["behalten"], 1)
+        self.assertEqual(lern["aussortieren"], 0)
+        self.assertEqual(len(lern["korrekturen"]), 1)
+
+    def test_f29_suchen_unbegrenzt_und_warnung(self):
+        self.start()
+        for i in range(3):
+            self.s.neu("INBOX", mail("Meta <p@meta.com>", f"Antwort {i}"))
+        self.assertEqual(self.lauf("suchen", "--von", "meta", "--max", 2), 0)
+        self.assertIn("UNVOLLSTÄNDIG", self.aus)
+        self.assertEqual(self.lauf("suchen", "--von", "meta", "--max", 0), 0)
+        self.assertIn("3 Treffer (vollständig durchsucht)", self.aus)
+
+    # ---------- Neue Regressionstests Runde 2 (Funde 1-4, 7-15, 20-29, 38) ----------
+    def test_r2_01_08_race_delete_ziel_und_condstore_flagged(self):
+        # Ohne MOVE gibt es auch bei vorhandenem UIDPLUS keinerlei Schreibbefehl.
+        self.vorbereitet(move=False, uidplus=True)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertFalse(any(cmd.startswith(("CREATE", "UID STORE", "UID MOVE", "UID COPY", "UID EXPUNGE"))
+                             for cmd in self.s.befehle))
+        for flag in ("\\Flagged", "\\Deleted", None):
+            self.vorbereitet()
+            reads = []
+            def change(cmd, rest, srv, name, box):
+                if rest.startswith("UID FETCH") and name == "INBOX":
+                    reads.append(1)
+                    if len(reads) == 2:
+                        if flag:
+                            box["mails"][1][1].add(flag)
+                        box["mails"][1][3] += 1
+            self.s.hook = change
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0 if flag else 1)
+            self.assertFalse(any(cmd.startswith("UID MOVE") for cmd in self.s.befehle))
+            self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+
+    def test_r2_02_wiederaufnahme_verwechselt_keine_alte_zielkopie(self):
+        self.vorbereitet(abbruch_bei="move_vor")
+        roh = self.s.ordner["INBOX"]["mails"][1][0]
+        self.s.ordner["Gefiltert"] = {"val": 99, "next": 1, "modseq": 1, "attrs": [], "mails": {}}
+        self.s.neu("Gefiltert", roh)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertIn("unklar", self.aus)
+        self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+
+    def test_r2_03_23_entscheiden_keine_hash_verwechslung_und_dubletten_sperre(self):
+        # Fund 3: Entscheidung mit bekannter sha256 aber ungültiger instanz_id wird auf neue UID NICHT per Hash übertragen
+        roh = mail("Shop <news@shop.test>", "Kopie")
+        self.start()
+        self.s.neu("INBOX", roh)
+        self.lauf("pruefen")
+        e1 = self.liste()[0]
+        # UID 1 verschwindet, UID 2 mit identischen Bytes erscheint
+        del self.s.ordner["INBOX"]["mails"][1]
+        self.s.neu("INBOX", roh)
+        self.lauf("pruefen")
+        (self.z / "e.json").write_text(json.dumps([
+            {"instanz_id": e1["instanz_id"], "sha256": e1["sha256"], "entscheidung": "aussortieren", "art": "werbung", "grund": "Alt"},
+        ]))
+        self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "e.json"), 1, self.aus)
+        self.assertIn("instanz_id steht nicht in der Prüfliste", self.aus)
+
+        # Fund 23: Doppelte instanz_id im selben Entscheidungs-Stapel wird abgelehnt
+        e2 = self.liste()[0]
+        (self.z / "dup.json").write_text(json.dumps([
+            {"instanz_id": e2["instanz_id"], "sha256": e2["sha256"], "entscheidung": "behalten", "art": "vorgang", "grund": "Erst"},
+            {"instanz_id": e2["instanz_id"], "sha256": e2["sha256"], "entscheidung": "aussortieren", "art": "werbung", "grund": "Dann"},
+        ]))
+        self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "dup.json"), 1, self.aus)
+        self.assertIn("doppelte", self.aus)
+
+    def test_r2_04_arbeitsdatei_manipulation_und_symlink_eltern_verhindert(self):
+        # Fund 4: Manipulation der exportierten Arbeitsdatei oder Austausch des Unterordners gegen Symlink blockiert Löschen
+        self.start()
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung 1", anhang="R1.pdf"))
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung 2", anhang="R2.pdf").replace(b"JVBERi0xLjQ=", b"JVBERi0xLjU="))
+        self.lauf("pruefen"); self.entscheide(*[(e, "behalten", "rechnung") for e in self.liste()])
+        # Fall A: Dateiinhalt nach Export ersetzt
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0)
+        e1 = json.loads(self.aus.split("\nHinweis")[0])[0]
+        Path(e1["datei"]).write_bytes(b"FREMDE DATEI")
+        (self.z / "f1.json").write_text(json.dumps([{"sha256": e1["sha256"], "status": "nicht_noetig", "grund": "Test"}]))
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f1.json"), 1, self.aus)
+        self.assertIn("verändert", self.aus)
+        self.assertEqual(Path(e1["datei"]).read_bytes(), b"FREMDE DATEI")
+        # Fall B: Unterordner durch Symlink auf echtes Verzeichnis mit Opferdatei ersetzt
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 2), 0)
+        e2 = json.loads(self.aus.split("\nHinweis")[0])[0]
+        p2 = Path(e2["datei"])
+        sub_dir = p2.parent
+        opfer_dir = self.z / "opfer_ziel"; opfer_dir.mkdir()
+        (opfer_dir / p2.name).write_bytes(b"%PDF-1.4")
+        p2.unlink(); sub_dir.rmdir()
+        sub_dir.symlink_to(opfer_dir)
+        (self.z / "f2.json").write_text(json.dumps([{"sha256": e2["sha256"], "status": "nicht_noetig", "grund": "Test"}]))
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f2.json"), 1, self.aus)
+        self.assertTrue((opfer_dir / p2.name).exists())
+
+    def test_r2_07_nachgereichte_und_fehlende_flags(self):
+        # Fund 7a: Nach BODY separat nachgereichtes FETCH derselben UID mit \Flagged wird erkannt
+        self.start(nachgereicht_flags=b"* 1 FETCH (UID 1 FLAGS (\\Flagged))")
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Späte Flagge"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertTrue(self.liste()[0]["markiert"])
+
+        # Fund 7b: Fehlende FLAGS in FETCH-Antwort sperren Schreibaktionen (nicht als leer werten!)
+        self.vorbereitet()
+        self.s.ohne_flags = True
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertIn("keine FLAGS", self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+
+    def test_r2_09_10_11_auth_boundary_relay_und_dkim_selektor(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Fund 9: Echtes dmarc=none + untergeschobener Apple-Benannter Header -> auffaellig; mehrdeutig -> auffaellig
+        spoof_apple = (
+            b"Received: from mx.icloud.com by mail.icloud.com\r\n"
+            b"Authentication-Results: mx.icloud.com; dmarc=none header.from=bank.test\r\n"
+            b"Received: from evil.example by mail.evil.example\r\n"
+            b"Authentication-Results: mail.apple.com; dmarc=pass header.from=bank.test\r\n"
+            b"From: Bank <s@bank.test>\r\nSubject: Test\r\n\r\nhi"
+        )
+        self.assertEqual(h(spoof_apple)["urteil"], "auffaellig")
+        ambig = mail("Bank <s@bank.test>", "Test", auth="dmarc=none header.from=bank.test; dmarc=pass header.from=bank.test")
+        self.assertEqual(h(ambig)["urteil"], "auffaellig")
+
+        # Fund 10: Apple Relay nennt shop.test, authentifizierte Domain ist other.test -> auffaellig
+        relay_mismatch = mail("Shop <info_at_shop_test_abc12345@privaterelay.appleid.com>", "Fake Relay",
+                              auth="dmarc=none header.from=other.test; dkim=pass header.d=other.test")
+        self.assertEqual(h(relay_mismatch)["urteil"], "auffaellig")
+
+        # Fund 11: Zwei DKIM-Signaturen für shop.test: pass-Signatur signiert Abmeldeheader NICHT, fail-Signatur schon -> blockiert!
+        roh_dkim = (
+            b"From: Shop <news@shop.test>\r\nSubject: Angebot\r\n"
+            b"List-Unsubscribe: <https://abmelden.shop.test/u?t=1>\r\n"
+            b"List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+            b"Authentication-Results: bimi.icloud.com; dmarc=pass header.from=shop.test; "
+            b"dkim=pass header.d=shop.test header.s=good header.b=GGGGGGGG; "
+            b"dkim=fail header.d=shop.test header.s=bad header.b=BBBBBBBB\r\n"
+            b"DKIM-Signature: v=1; a=rsa-sha256; d=shop.test; s=good; h=from:subject; bh=x; b=GGGGGGGGYYYY\r\n"
+            b"DKIM-Signature: v=1; a=rsa-sha256; d=shop.test; s=bad; h=from:list-unsubscribe:list-unsubscribe-post; bh=x; b=BBBBBBBBYYYY\r\n"
+            b"MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhi"
+        )
+        self.assertFalse(m.oneclick_dkim_ok(email.message_from_bytes(roh_dkim, policy=email.policy.default)))
+
+    def test_r2_12_https_proxy_tls(self):
+        # Fund 12: https:// Proxy nutzt TLS-Wrap; unbekanntes Schema wird abgelehnt
+        called = {}
+        fake_sock = mock.MagicMock()
+        fake_tls = mock.MagicMock()
+        fake_tls.recv.side_effect = [bytes([b]) for b in b"HTTP/1.1 200 Connection established\r\n\r\n"]
+        fake_ctx = mock.MagicMock()
+        def wrap(sock, server_hostname=None):
+            called["wrapped"] = server_hostname
+            return fake_tls
+        fake_ctx.wrap_socket.side_effect = wrap
+        with mock.patch.dict(os.environ, {"https_proxy": "https://user:pw@proxy.local:8443"}):
+            with mock.patch("socket.create_connection", return_value=fake_sock):
+                with mock.patch("ssl.create_default_context", return_value=fake_ctx):
+                    res = m._tunnel("imap.mail.me.com", 993, 5)
+        self.assertIs(res, fake_tls)
+        self.assertEqual(called["wrapped"], "proxy.local")
+        with mock.patch.dict(os.environ, {"https_proxy": "socks5://proxy.local:1080"}):
+            with self.assertRaises(m.Stopp):
+                m._tunnel("imap.mail.me.com", 993, 5)
+
+    def test_r2_13_28_instanz_verlauf_und_gleiche_mid_spam(self):
+        # Fund 13: Entscheidete INBOX-Mail unterdrückt keine neue bytegleiche Instanz in Junk!
+        self.start()
+        roh = mail("Shop <news@shop.test>", "Kopie-Newsletter")
+        self.s.neu("INBOX", roh)
+        self.lauf("pruefen")
+        self.assertEqual(self.entscheide((self.liste()[0], "behalten", "vorgang")), 0, self.aus)
+        self.s.neu("Junk", roh)
+        self.lauf("pruefen")
+        self.assertEqual(len(self.liste()), 1)
+        self.assertEqual(self.liste()[0]["ordner"], "Junk")
+
+        # Fund 28: Alte Rechnung und neue Werbung mit identischer Message-ID -> Werbung wird nicht als keine_werbung maskiert!
+        ab = (HEUTE - dt.timedelta(days=20)).isoformat()
+        (self.z / "ab.json").write_text(json.dumps([
+            {"name": "Shop", "domains": ["shop.test"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"}
+        ]))
+        self.lauf("abmeldung-eintragen", "--datei", self.z / "ab.json")
+        self.s.neu("INBOX", mail("Shop <rechnung@shop.test>", "Alte Rechnung", 5, mid="shared-mid"))
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Neue Werbung", 1, mid="shared-mid"))
+        # Nur die Rechnung im Verlauf entscheiden; die Neue Werbung ist noch unentschieden
+        self.lauf("pruefen")
+        re_e = [x for x in self.liste() if x["betreff"] == "Alte Rechnung"][0]
+        self.entscheide((re_e, "behalten", "rechnung"))
+        self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"][0]
+        self.assertEqual(rep["stand"], "neue Mail, noch zu prüfen")
+        self.assertEqual([x["betreff"] for x in rep["mails"]], ["Neue Werbung"])
+
+    def test_r2_14_freigabe_in_arbeit_nach_abbruch(self):
+        # Fund 14a: Abbruch nach Start von retten sperrt erneute Nutzung derselben Freigabe-ID
+        self.start(abbruch_bei="move_vor")
+        self.s.neu("Junk", mail("Amt <a@amt.test>", "Wichtig"))
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "aussortieren", "sonstiges"))
+        self.assertEqual(self.lauf("retten", "--uid", 1), 0)
+        fid = self.freigabe_id()
+        self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 1)
+        self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 1, self.aus)
+        self.assertIn("in_arbeit", self.aus)
+
+        # Fund 14b: Abbruch bei One-Click POST sperrt erneute Nutzung derselben Freigabe-ID
+        self.start()
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Rabatt", extra=self.OC, dkim_sign=True))
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1), 0)
+            fid2 = self.freigabe_id()
+            with mock.patch.object(m, "abmelde_post", side_effect=OSError("Abbruch nach POST")):
+                self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1, "--ausfuehren", "--freigabe", fid2), 1)
+            with mock.patch.object(m, "abmelde_post", return_value=(202, "")) as post2:
+                self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1, "--ausfuehren", "--freigabe", fid2), 1, self.aus)
+                post2.assert_not_called()
+                self.assertIn("in_arbeit", self.aus)
+
+    def test_r2_15_einmalcodes_gruppiert_und_kleinbuchstaben(self):
+        # Fund 15: Satzzeichen, zusammengesetzte Begriffe, gruppierte Codes und Kleinbuchstaben-Codes werden maskiert; ISO-Datum bleibt
+        self.start()
+        self.s.neu("INBOX", mail("Auth <no@x.test>", "Ihr Bestätigungscode lautet: 123456. Vom 2026-12-16",
+                                 text="Code: 1234-5678, Login-Code: ab12cd34 am 2026-12-16."))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        pr = (self.z / "Pruefliste.json").read_text()
+        for geheim in ("123456", "1234-5678", "5678", "ab12cd34"):
+            self.assertNotIn(geheim, self.aus)
+            self.assertNotIn(geheim, pr)
+        self.assertIn("2026-12-16", pr)
+
+    def test_r2_20_21_22_list_literal_spam_und_korrigieren_flagged(self):
+        # Fund 20 & 21: LIST mit Literal (erzeugt b'' in imaplib) und Ordnername "Spam" mit \Junk funktioniert durchgehend
+        self.start(list_literal="Spam")
+        self.s.ordner["Spam"] = self.s.ordner.pop("Junk")
+        self.s.neu("Spam", mail("Shop <news@shop.test>", "Spam-Werbung"))
+        self.s.neu("Spam", mail("Amt <a@amt.test>", "Falsch in Spam"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        l = {e["betreff"]: e for e in self.liste()}
+        self.entscheide((l["Spam-Werbung"], "aussortieren", "werbung"), (l["Falsch in Spam"], "behalten", "sonstiges"))
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["Spam"]["mails"]), 1)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+        # Retten aus Special-Use \Junk ("Spam")
+        self.assertEqual(self.lauf("retten", "--uid", 2), 0, self.aus)
+        fid = self.freigabe_id()
+        self.assertEqual(self.lauf("retten", "--uid", 2, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+
+        # Fund 22: korrigieren darf markierte Mail NICHT zum Aussortieren freigeben
+        self.s.neu("INBOX", mail("VIP <v@x.test>", "Wichtig"), {"\\Flagged"})
+        self.lauf("pruefen"); e_vip = self.liste()[0]
+        self.entscheide((e_vip, "behalten", "info"))
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 2,
+                                   "--entscheidung", "aussortieren", "--art", "werbung", "--grund", "Test"), 1, self.aus)
+        self.assertIn("markiert", self.aus)
+
+    def test_r2_24_25_26_defekt_mime_offen_rueckrechnung_dateiname(self):
+        # Fund 24: Defektes Base64 wird als "unklar" (nicht "nicht_noetig") geführt
+        self.start()
+        kaputt = (
+            b"Authentication-Results: bimi.icloud.com; dmarc=pass header.from=shop.test\r\n"
+            b"Received: from sender.test by mx.icloud.com\r\n"
+            b"From: Shop <r@shop.test>\r\nSubject: Kaputtes PDF\r\nDate: Tue, 15 Dec 2026 10:00:00 +0000\r\n"
+            b"Message-ID: <kaputt@mail.test>\r\n"
+            b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n"
+            b"--B\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"kaputt.pdf\"\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\n!!!KAPUTT!!!\r\n--B--\r\n"
+        )
+        self.s.neu("INBOX", kaputt)
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0)
+        erg = json.loads(self.aus.split("\nHinweis")[0])
+        self.assertEqual(erg[0]["status"], "unklar")
+        self.assertNotIn("datei", erg[0])
+        self.assertTrue(erg[0]["defekt"])
+
+        # Fund 25: Wenn Anhang im Dropbox-Bestand fehlt -> Mailstatus fällt von "fertig" auf "offen" zurück
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Sauber", anhang="ok.pdf"))
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 2), 0)
+        e2 = json.loads(self.aus.split("\nHinweis")[0])[0]
+        (self.z / "f.json").write_text(json.dumps([{"sha256": e2["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/ok.pdf", "size": 8, "content_hash": e2["content_hash"], "dropbox_id": "id:1"}]))
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f.json"), 0)
+        (self.z / "leer.json").write_text(json.dumps({"has_more": False, "entries": []}))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 2, "--bestand", self.z / "leer.json"), 0)
+        self.lauf("anhaenge-offen"); self.assertIn("Sauber", self.aus)
+
+        # Fund 26: Namenskollision bei bereits 120 Byte langem Dateinamen
+        lang = "a" * 116 + ".pdf"
+        names = set()
+        for idx in range(5):
+            p, k = m._schreibe_exklusiv(self.z / "namenstest", lang, f"d{idx}".encode())
+            self.assertLessEqual(len(k.encode("utf-8")), 120)
+            self.assertTrue(k.endswith(".pdf"))
+            names.add(k)
+        self.assertEqual(len(names), 5)
+
+    def test_r2_27_ueberwachung_abmeldetag_berlin_since_puffer(self):
+        # Fund 27: Abmeldung am 16.12.2026 00:10 Berlin, Mail um 00:20 Berlin = 15.12.2026 23:20 UTC
+        self.start()
+        (self.z / "a.json").write_text(json.dumps([
+            {"name": "Mitternacht", "domains": ["mitternacht.test"], "datum": "2026-12-16", "status": "abgemeldet", "weg": "t", "beleg": "t"}
+        ]))
+        self.lauf("abmeldung-eintragen", "--datei", self.z / "a.json")
+        utc_ts = dt.datetime(2026, 12, 15, 23, 20, tzinfo=dt.timezone.utc)
+        self.s.neu("INBOX", mail("M <n@mitternacht.test>", "Um 00:20 Berlin", extra="List-Unsubscribe: <https://x.test/u>\r\n"), internaldate=utc_ts)
+        self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        self.assertIn("SINCE 15-Dec-2026", " ".join(self.s.befehle))
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"][0]
+        self.assertEqual(rep["stand"], "neue Mail, noch zu prüfen")
+
+    def test_r2_38_mock_uid_expunge_braucht_deleted(self):
+        # Fund 38: Mock-UID-EXPUNGE löscht ohne \Deleted NICHT
+        self.start(move=False, uidplus=True)
+        self.s.neu("INBOX", mail("A <a@x.test>", "Unmarkiert"))
+        with m.sitzung(self.z) as c:
+            m.oeffne(c, m.ordnerliste(c), "INBOX", schreiben=True)
+            c.uid("EXPUNGE", "1")
+        self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+
+
+    def test_r3_unvollstaendiger_bestand_setzt_keine_ablage_zurueck(self):
+        self.start()
+        f = self.z / "bestand.json"
+        eintrag = {"path_display": "/A.pdf", "size": 1, "content_hash": m.content_hash(b"a")}
+        for fehler in ([], {}, {"entries": []}, {"has_more": False},
+                       {"entries": [{"path_display": "/A.pdf", "size": 1, "content_hash": "zz"}], "has_more": False},
+                       {"entries": [eintrag, dict(eintrag, size=9)], "has_more": False}):
+            f.write_text(json.dumps(fehler))
+            with self.subTest(fehler=fehler), self.assertRaises(m.Stopp):
+                m._lade_bestand(f)
+        f.write_text(json.dumps({"has_more": False, "entries": [eintrag]}))
+        self.assertEqual(m._lade_bestand(f), {(m.content_hash(b"a"), 1): "/A.pdf"})
+        # Patch 16.12. abends (Runde 5): Eintrag OHNE content_hash wird geladen
+        # (Connector liefert keinen), landet aber nur in der Verdachtsliste.
+        f.write_text(json.dumps({"has_more": False, "entries": [{"path_display": "/A.pdf", "size": 1}]}))
+        b = m._lade_bestand(f)
+        self.assertEqual(b, {})
+        self.assertEqual(b.ohne_hash, ((1, "a.pdf", "/A.pdf"),))
+
+    def test_r3_fehlende_copyuid_stoppt_auch_folgelauf(self):
+        self.start(copyuid_senden=False)
+        for nr in (1, 2):
+            self.s.neu("INBOX", mail("Shop <news@shop.test>", f"Werbung {nr}", nr))
+        self.assertEqual(self.lauf("pruefen"), 0)
+        self.assertEqual(len(self.liste()), 2)
+        self.assertEqual(self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()]), 0)
+        for _ in range(2):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+            self.assertIn("unklar", self.aus)
+            self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+            self.assertEqual(sum(cmd.startswith("UID MOVE") for cmd in self.s.befehle), 1)
+
+    def test_r3_wiederaufnahme_nur_mit_gebundener_uid(self):
+        self.vorbereitet()
+        with mock.patch.object(m, "_bestaetige_move", side_effect=OSError("Abbruch")):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0)
+        self.assertIn("nach Abbruch im Ziel bestätigt", self.aus)
+        self.assertEqual(sum(cmd.startswith("UID MOVE") for cmd in self.s.befehle), 1)
+
+    def test_r3_legacy_transfer_kein_expunge(self):
+        self.vorbereitet()
+        v = m.lade(self.z / "Verlauf.json", {})
+        next(iter(v.values())).update(status="in_arbeit", transfer=dict(phase="kopiert", ziel_val=99, ziel_uid=1))
+        m.schreibe(self.z / "Verlauf.json", v)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+        self.assertFalse(any(x.startswith(("UID COPY", "UID STORE", "UID MOVE", "UID EXPUNGE")) for x in self.s.befehle))
+
+    def test_r3_junk_anderer_name(self):
+        self.start()
+        self.s.ordner["Unerwuenscht"] = self.s.ordner.pop("Junk")
+        self.s.neu("Unerwuenscht", mail("a@shop.test", "Test"))
+        self.assertEqual(self.lauf("pruefen"), 0)
+        self.assertEqual(self.entscheide((self.liste()[0], "aussortieren", "werbung")), 0)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+
+    def test_r3_strikte_instanz(self):
+        self.start()
+        self.s.neu("INBOX", mail("a@shop.test", "Test"))
+        self.lauf("pruefen")
+        e = self.liste()[0]
+        for daten in ({"sha256": e["sha256"]}, {"instanz_id": e["instanz_id"], "sha256": "0"*64}, {}):
+            m.schreibe(self.z / "e", [dict(daten, entscheidung="aussortieren", art="spam", grund="Test")])
+            self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "e"), 1)
+            self.assertFalse(m.lade(self.z / "Verlauf.json", {}))
+
+    def test_r3_mehrdeutige_signaturen(self):
+        import email, email.policy
+        def parsed(h):
+            return email.message_from_bytes(h.encode(), policy=email.policy.default)
+        h = ("Authentication-Results: mx.icloud.com; dmarc=pass header.from=shop.test; "
+             "dkim=pass header.d=shop.test header.s=shared; dkim=fail header.d=shop.test header.s=shared header.b=ABCDefgh\r\n"
+             "Received: from sender.test by mx.icloud.com\r\nFrom: a@shop.test\r\nDKIM-Signature: v=1; d=shop.test; s=shared; h=from; b=ABCDefgh\r\n"
+             "DKIM-Signature: v=1; d=shop.test; s=shared; h=from:list-unsubscribe:list-unsubscribe-post; b=abcdefgh\r\n"
+             + self.OC + "\r\n")
+        self.assertFalse(m.oneclick_dkim_ok(parsed(h)))
+        self.assertFalse(m.oneclick_dkim_ok(parsed(h.replace("shared;", "shared header.b=ABCDefgh;", 1))))
+        self.assertTrue(m.oneclick_dkim_ok(parsed(h.replace("shared;", "shared header.b=abcdefgh;", 1))))
+        self.assertFalse(m.oneclick_dkim_ok(parsed(h.replace("From:", self.OC + "From:"))))
+        for gesch in (";none", "mx.icloud.com; dmarc=pass", "mx.icloud.com; spf=none (dmarc=pass header.from=shop.test)"):
+            meldung = parsed("Authentication-Results: " + gesch + "\r\nFrom: a@shop.test\r\n\r\n")
+            self.assertEqual(m.header_pruefung(meldung)["urteil"], "auffaellig")
+
+    def test_r3_wechsel_waehrend_aufraeumen(self):
+        self.start()
+        h = m.sha(b"abc")
+        sub = self.z / h[:16]
+        sub.mkdir()
+        datei = sub / "a"
+        datei.write_bytes(b"abc")
+        orig = os.rename
+        def wechsel(*args, **kwargs):
+            (sub / "neu").write_bytes(b"fremd")
+            os.replace(sub / "neu", datei)
+            return orig(*args, **kwargs)
+        with mock.patch.object(os, "rename", side_effect=wechsel), self.assertRaises(m.Stopp):
+            m._loesche_eigene_arbeitsdatei(self.z, h[:16], "a", h, 3)
+        self.assertEqual([x.read_bytes() for x in sub.rglob("inhalt")], [b"fremd"])
+
+
+    def test_r3_abbruch_blockiert_neue_freigabe(self):
+        self.start()
+        self.s.neu("INBOX", mail("a@shop.test", "Test", extra=self.OC, dkim_sign=True))
+        args = ["abmelden", "--ordner", "INBOX", "--uid", 1]
+        with mock.patch.object(m, "abmelde_ziel_pruefen"), mock.patch.object(m, "abmelde_post", return_value=(None, "timeout")) as post:
+            self.assertEqual(self.lauf(*args), 0)
+            fid = self.freigabe_id()
+            self.assertEqual(self.lauf(*args, "--ausfuehren", "--freigabe", fid), 1)
+            self.assertEqual(self.lauf(*args), 1)
+            self.assertIn("unklar", self.aus)
+            self.assertEqual(post.call_count, 1)
+
+    def test_r3_ablage_grenzen(self):
+        self.assertTrue(m._ablage_erlaubt("/Rechnungen/a.pdf"))
+        for pfad in ("/Archiv/Sicherungen/x", "/Alte-Backups/test", "/x/../y", "x.pdf",
+                     "/Privat & Haus/Zugangsdaten/info"):
+            self.assertFalse(m._ablage_erlaubt(pfad))
+        self.assertFalse(m._ist_globale_ip("224.0.0.1"))
+        self.assertFalse(m._ist_globale_ip("::ffff:127.0.0.1"))
+
+    def test_r3_keine_auth_ohne_transportschicht(self):
+        import email, email.policy
+        for roh in (b"Authentication-Results: mx.icloud.com; dmarc=pass header.from=shop.test\r\nFrom: a@shop.test\r\n\r\n",
+                    b"Received: from sender.test by mx.icloud.com\r\nAuthentication-Results: mx.icloud.com; dmarc=pass header.from=shop.test\r\nFrom: a@shop.test\r\n\r\n"):
+            self.assertEqual(m.header_pruefung(email.message_from_bytes(roh, policy=email.policy.default))["urteil"], "auffaellig")
+
+
+    # ---------- Runde 4: iCloud-Sonderfälle, live beobachtet am 16.12.2026 ----------
+
+    def test_r4_serverbegruessung_ist_kein_move_nachweis(self):
+        self.vorbereitet(move=True, move_capability=False, iscream=True)
+        self.assertEqual(self.lauf("verbindung"), 0)
+        self.assertIn("MOVE=nein", self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self.assertFalse(any(re.match("APPEND|CREATE|UID (MOVE|COPY|STORE|EXPUNGE)", b) for b in self.s.befehle))
+
+    def test_r4_move_ohne_capability_und_ohne_nachweis_blockiert(self):
+        # Server könnte MOVE, bewirbt es aber nicht. Ohne Nachweis gilt für jeden
+        # iCloud-Server: kein einziger MOVE-Befehl, Mail bleibt liegen.
+        self.vorbereitet(move=True, move_capability=False, iscream=False)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertIn("kein atomares MOVE", self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self.assertFalse(any(b.startswith("UID MOVE") for b in self.s.befehle))
+
+    def test_r4_apple_einzelheader_echte_kette_ok(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Aufbau wie live bei iCloud: interne Apple-Hops ohne öffentliche Domain,
+        # fünf Einzel-Authentication-Results zwischen den Received-Zeilen, alle pass.
+        roh = (b"Return-path: <bounces@shop.test>\r\n"
+               b"Received: from p00-icloudmta-smtpin-test by p179-mailgateway-smtp-test\r\n"
+               b"Received: from mail.shop.test by p00-icloudmta-smtpin-test\r\n"
+               b"Authentication-Results: bimi.icloud.com; bimi=pass header.d=shop.test\r\n"
+               b"Authentication-Results: arc.icloud.com; arc=none\r\n"
+               b"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=shop.test\r\n"
+               b"Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=shop.test header.s=s1 header.b=yyyy\r\n"
+               b"Authentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=news@shop.test\r\n"
+               b"DKIM-Signature: v=1; a=rsa-sha256; d=shop.test; s=s1; h=from:subject; bh=x; b=yyyy\r\n"
+               b"Received: from intern.shop.test by mta.shop.test\r\n"
+               b"From: Shop <news@shop.test>\r\nSubject: Angebot\r\n\r\nhi")
+        e = h(roh)
+        self.assertEqual(e["urteil"], "ok", e)
+        self.assertEqual(e["dmarc"], "pass")
+        self.assertEqual(e["spf"], "pass")
+        self.assertEqual(e["dkim"], "pass")
+
+    def test_r4_apple_einzelheader_widerspruch_auffaellig(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Zwei Apple-DMARC-Einzelheader mit widersprüchlichen Ergebnissen -> auffällig.
+        roh = (b"Received: from p00-icloudmta-smtpin-test by p179-mailgateway-smtp-test\r\n"
+               b"Received: from mail.shop.test by p00-icloudmta-smtpin-test\r\n"
+               b"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=shop.test\r\n"
+               b"Authentication-Results: dmarc.icloud.com; dmarc=fail header.from=shop.test\r\n"
+               b"Received: from intern.shop.test by mta.shop.test\r\n"
+               b"From: Shop <news@shop.test>\r\nSubject: Angebot\r\n\r\nhi")
+        self.assertEqual(h(roh)["urteil"], "auffaellig")
+
+    def test_r4_gefaketer_apple_header_unter_fremder_grenze_auffaellig(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Echte Apple-Kette meldet dmarc=none; ein darunter (Senderzone) gefälschter
+        # Apple-Header mit dmarc=pass darf nicht zählen -> auffällig.
+        roh = (b"Received: from p00-icloudmta-smtpin-test by p179-mailgateway-smtp-test\r\n"
+               b"Received: from mail.shop.test by p00-icloudmta-smtpin-test\r\n"
+               b"Authentication-Results: dmarc.icloud.com; dmarc=none header.from=shop.test\r\n"
+               b"Received: from evil.example by mail.evil.example\r\n"
+               b"Authentication-Results: mail.apple.com; dmarc=pass header.from=shop.test\r\n"
+               b"From: Shop <news@shop.test>\r\nSubject: Angebot\r\n\r\nhi")
+        self.assertEqual(h(roh)["urteil"], "auffaellig")
+
+    def test_r4_einzelheader_ohne_received_darunter_auffaellig(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Apple-Einzelheader direkt über den eigenen Kopfzeilen, ohne Received-Zeile
+        # darunter: Senderzone, keine Transportkette -> auffällig.
+        roh = (b"Received: from mail.shop.test by p00-icloudmta-smtpin-test\r\n"
+               b"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=shop.test\r\n"
+               b"Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=shop.test header.s=s1 header.b=yyyy\r\n"
+               b"From: Shop <news@shop.test>\r\nSubject: Angebot\r\n\r\nhi")
+        self.assertEqual(h(roh)["urteil"], "auffaellig")
+
+
+    def test_r4_apple_relay_layout_mit_dkim_gegenprobe_ok(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Relay-Layout wie live bei Beispiel A/B: zwei Apple-Hops, Einzelheader,
+        # keine Received-Zeile unter den Ergebnissen, Date steht vor From.
+        # Die DKIM-Angabe passt zur echten DKIM-Signature der Mail.
+        roh = (b"Return-path: <nr_at_rp_mailing_shop_test_abc@icloud.com>\r\n"
+               b"Received: from p00-icloudmta-smtpin-test by p179-mailgateway-smtp-test\r\n"
+               b"Received: from mout.shop.test by p00-icloudmta-smtpin-test\r\n"
+               b"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=mailing.shop.test\r\n"
+               b"Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=mailing.shop.test header.s=s1 header.b=ABCD1234\r\n"
+               b"Authentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=nr@rp.mailing.shop.test\r\n"
+               b"DKIM-Signature: v=1; a=rsa-sha256; d=mailing.shop.test; s=s1; h=from:subject:date; bh=x; b=ABCD1234efgh\r\n"
+               b"Date: Wed, 16 Dec 2026 18:00:00 +0100\r\n"
+               b"To: Hide My Email <user@example.test>\r\n"
+               b"From: Shop <ebon_at_mailing_shop_test_abc12345@icloud.com>\r\n"
+               b"Subject: Dein Bon\r\n\r\nhi")
+        e = h(roh)
+        self.assertEqual(e["urteil"], "ok", e)
+
+    def test_r4_apple_relay_layout_falsche_dkim_angabe_auffaellig(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Gleiches Relay-Layout, aber die DKIM-Angabe im Ergebnis-Header passt zu
+        # keiner echten Signatur (Signatur ist von fremder Domain) -> auffällig.
+        roh = (b"Return-path: <nr_at_rp_mailing_shop_test_abc@icloud.com>\r\n"
+               b"Received: from p00-icloudmta-smtpin-test by p179-mailgateway-smtp-test\r\n"
+               b"Received: from mout.shop.test by p00-icloudmta-smtpin-test\r\n"
+               b"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=mailing.shop.test\r\n"
+               b"Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=mailing.shop.test header.s=s1 header.b=ABCD1234\r\n"
+               b"Authentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=nr@rp.mailing.shop.test\r\n"
+               b"DKIM-Signature: v=1; a=rsa-sha256; d=fremd.example; s=s1; h=from:subject:date; bh=x; b=ABCD1234efgh\r\n"
+               b"Date: Wed, 16 Dec 2026 18:00:00 +0100\r\n"
+               b"To: Hide My Email <user@example.test>\r\n"
+               b"From: Shop <ebon_at_mailing_shop_test_abc12345@icloud.com>\r\n"
+               b"Subject: Dein Bon\r\n\r\nhi")
+        self.assertEqual(h(roh)["urteil"], "auffaellig")
+
+
+    def test_r4_relay_zwei_kennungen_ok(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Apple-Relay-Adresse mit zwei angehängten Kennungen (Beispiel A).
+        # Domain ist mailing.shop.test, nicht mailing.shop.test.<Kennung>.
+        roh = (b"Authentication-Results: bimi.icloud.com; dmarc=pass header.from=mailing.shop.test; "
+               b"dkim=pass header.d=mailing.shop.test header.s=s1 header.b=yyyy\r\n"
+               b"Received: from sender.test by mx.icloud.com\r\n"
+               b"From: Shop <info_at_mailing_shop_test_test0001_sample02@icloud.com>\r\n"
+               b"Subject: Bon\r\n\r\nhi")
+        e = h(roh)
+        self.assertEqual(e["urteil"], "ok", e)
+        self.assertEqual(e["originaldomain"], "mailing.shop.test")
+        self.assertEqual(m._relay_claim("info_at_mailing_shop_test_test0001_sample02@icloud.com"),
+                         "mailing.shop.test")
+        self.assertEqual(m._relay_claim("info_at_shop_test_abc12345@privaterelay.appleid.com"), "shop.test")
+
+    def test_r4_relay_zwei_kennungen_fremde_domain_auffaellig(self):
+        import email, email.policy
+        def h(x):
+            return m.header_pruefung(email.message_from_bytes(x, policy=email.policy.default))
+        # Relay-Adresse nennt mailing.shop.test, authentifiziert ist fremd.test -> auffällig.
+        roh = (b"Authentication-Results: bimi.icloud.com; dmarc=pass header.from=fremd.test; "
+               b"dkim=pass header.d=fremd.test header.s=s1 header.b=yyyy\r\n"
+               b"Received: from sender.test by mx.icloud.com\r\n"
+               b"From: Shop <info_at_mailing_shop_test_test0001_sample02@icloud.com>\r\n"
+               b"Subject: Bon\r\n\r\nhi")
+        self.assertEqual(h(roh)["urteil"], "auffaellig")
+
+
+
+    def test_iscream_ohne_copyuid_stoppt_ohne_ersatz(self):
+        self.vorbereitet(move=True, move_capability=True, iscream=True, copyuid_senden=False)
+        for _ in range(2):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertEqual(sum(cmd.startswith("UID MOVE") for cmd in self.s.befehle), 1)
+        self.assertFalse(any(cmd.startswith(("UID COPY", "UID STORE", "UID EXPUNGE", "EXPUNGE")) for cmd in self.s.befehle))
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+
+
+class PatchSchutz(unittest.TestCase):
+    # Lokale, rein synthetische Nachrichten und gemockte Server. Keine DNS-Anfragen.
+    kopf = ("Received: from p00-icloudmta-smtpin-test by p179-mailgateway-smtp-test\r\n"
+            "Received: from mx.shop.test by p00-icloudmta-smtpin-test\r\n")
+    dmarc = "Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=shop.test\r\n"
+    dkim = "Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=shop.test header.s=aa header.b=ABCD1234\r\n"
+    spf = "Authentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=shop.test\r\n"
+    signatur = "DKIM-Signature: v=1; d=shop.test; s=aa; h=from:date; b=ABCD1234efgh\r\n"
+    von = "From: Shop <mail@shop.test>\r\n\r\nTest"
+    extern = "Received: from relay.test by mx.shop.test\r\n"
+    def pruefe(self, kopf):
+        import email, email.policy
+        return m.header_pruefung(email.message_from_bytes((kopf + self.von).encode(), policy=email.policy.default))["urteil"]
+
+    def test_fremde_domain_mit_icloud_im_namen(self):
+        for by in ("noticloud.example", "mx.icloud.com.example", "p34-anders.example"):
+            with self.subTest(by=by):
+                self.assertEqual(self.pruefe(self.dmarc + f"Received: from mx.shop.test by {by}\r\n"), "auffaellig")
+
+    def test_by_host_im_kommentar_ist_kein_empfaenger(self):
+        self.assertEqual(self.pruefe(self.dmarc + "Received: from mail.test (by mx.icloud.com) by other.test\r\n"), "auffaellig")
+
+    def test_keine_neue_vertrauenskette_nach_externem_eingang(self):
+        roh = ("Received: from extern.test by mx.icloud.com\r\n"
+               "Received: from intern.test by mx.icloud.com\r\n")
+        self.assertEqual(self.pruefe(roh + self.dmarc + self.extern), "auffaellig")
+
+    def test_ein_einzelner_pass_nach_eingang_genuegt_nicht(self):
+        self.assertEqual(self.pruefe(self.kopf + self.dmarc + self.extern), "auffaellig")
+
+    def test_fremde_dkim_signatur_bestaetigt_keinen_absender(self):
+        selbst = self.dkim.replace("shop.test", "andere.test")
+        sig = self.signatur.replace("shop.test", "andere.test")
+        self.assertEqual(self.pruefe(self.kopf + self.dmarc + selbst + self.spf + sig), "auffaellig")
+
+    def test_dkim_im_relay_ohne_zuordnung_gesperrt(self):
+        for ohne in (" header.s=aa", " header.b=ABCD1234"):
+            with self.subTest(ohne=ohne):
+                self.assertEqual(self.pruefe(self.kopf + self.dmarc + self.dkim.replace(ohne, "") + self.spf + self.signatur), "auffaellig")
+
+    def test_uneindeutige_dkim_signatur_gesperrt(self):
+        for sig in (self.signatur * 2, self.signatur.replace("s=aa", "s=bb; s=aa")):
+            with self.subTest(sig=sig):
+                self.assertEqual(self.pruefe(self.kopf + self.dmarc + self.dkim + self.spf + sig), "auffaellig")
+
+    def test_unpassende_pruefstelle(self):
+        self.assertEqual(self.pruefe(self.kopf + self.dmarc.replace("dmarc.icloud", "spf.icloud") + self.dkim + self.spf + self.signatur), "auffaellig")
+
+    def test_spf_widerspruch(self):
+        self.assertEqual(self.pruefe(self.kopf + self.dmarc + self.dkim + self.spf + self.spf.replace("=pass", "=fail") + self.signatur), "auffaellig")
+
+    def test_beschaedigte_transportkette(self):
+        kopf = self.kopf.replace("by p00-icloudmta", "by p101-icloudmta")
+        self.assertEqual(self.pruefe(kopf + self.dmarc + self.dkim + self.spf + self.signatur), "auffaellig")
+
+    def test_widerspruch_zwischen_den_bloecken(self):
+        richtung = self.dmarc + self.kopf + self.dmarc.replace("=pass", "=fail")
+        self.assertEqual(self.pruefe(richtung + self.dkim + self.spf + self.signatur), "auffaellig")
+
+    def test_doppelte_dkim_parameter_nicht_eindeutig(self):
+        ar = self.dkim.replace("header.s=aa", "header.s=aa header.s=bb")
+        self.assertEqual(self.pruefe(self.kopf + self.dmarc + ar + self.spf + self.signatur), "auffaellig")
+
+    def test_interne_zeilenumbrueche_und_kommentare(self):
+        kopf = self.kopf.replace(" by ", " (Transport)\r\n\tby ")
+        self.assertEqual(self.pruefe(kopf + self.dmarc + self.dkim + self.spf + self.signatur), "ok")
+
+    def test_keine_abweichende_host_oder_begruessungsausnahme(self):
+        for host, port, begruessung in (("anders.test", 993, b"* OK iscream ready"),
+                                       ("imap.mail.me.com", 143, b"* OK iscream ready"),
+                                       ("imap.mail.me.com", 993, b"* OK notiscreamservice ready")):
+            with self.subTest(host=host, port=port, begruessung=begruessung):
+                c = mock.Mock(host=host, port=port, welcome=begruessung)
+                c.capability.return_value = ("OK", [b"IMAP4rev1 UIDPLUS"])
+                with mock.patch.dict(os.environ, {"ICLOUD_MAIL_TESTSERVER": ""}), \
+                     mock.patch.object(m, "passwort", return_value=PW), mock.patch.object(m, "TunnelIMAP", return_value=c):
+                    self.assertFalse(m.hat_move(m.verbinde(None)))
+
+    def test_auch_tls_und_servername_ersetzen_keinen_nachweis(self):
+        c = mock.Mock(host="imap.mail.me.com", port=993, welcome=b"* OK p00-iscream-test ready")
+        c.capability.return_value = ("OK", [b"IMAP4rev1 UIDPLUS"])
+        with mock.patch.dict(os.environ, {"ICLOUD_MAIL_TESTSERVER": ""}), \
+             mock.patch.object(m, "passwort", return_value=PW), mock.patch.object(m, "TunnelIMAP", return_value=c) as connect:
+            self.assertFalse(m.hat_move(m.verbinde(None)))
+            self.assertTrue(connect.call_args.kwargs["ssl_context"].check_hostname)
+            c.uid.assert_not_called()
+
+# ================= Runde 5: Bestand ohne content_hash (Connector) =================
+
+class TestBestandOhneHash(MailTestBasis):
+    def _mail_mit_anhang(self):
+        self.start(); self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung", anhang="R.pdf"))
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
+
+    def _bestand(self, eintraege):
+        f = self.z / "b_hashlos.json"
+        f.write_text(json.dumps({"has_more": False, "entries": eintraege}))
+        return f
+
+    def test_r5_hashlos_ohne_treffer_wird_bereitgelegt(self):
+        self._mail_mit_anhang()
+        f = self._bestand([{"path_display": "/Alt/Anders.pdf", "size": 12345}])
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", f), 0)
+        erg = json.loads(self.aus.split("\nHinweis")[0])
+        self.assertEqual(erg[0]["status"], "offen")
+        self.assertTrue(Path(erg[0]["datei"]).exists())
+
+    def test_r5_hashlos_gleicher_name_und_groesse_ist_verdacht(self):
+        # "R.pdf" hat im Fake 8 Byte ("%PDF-1.4"). Gleicher Name + gleiche Größe ohne
+        # Hash -> NICHT kopieren, Status unklar mit Verdachtspfad, keine Arbeitsdatei.
+        self._mail_mit_anhang()
+        f = self._bestand([{"path_display": "/Alt/R.pdf", "size": 8}])
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", f), 0)
+        erg = json.loads(self.aus.split("\nHinweis")[0])
+        self.assertEqual(erg[0]["status"], "unklar")
+        self.assertEqual(erg[0]["duplikat_verdacht"], "/Alt/R.pdf")
+        self.assertNotIn("datei", erg[0])
+
+    def test_r5_hashlos_gleiche_groesse_anderer_name_pruefen(self):
+        self._mail_mit_anhang()
+        f = self._bestand([{"path_display": "/Alt/GanzAnders.pdf", "size": 8}])
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", f), 0)
+        erg = json.loads(self.aus.split("\nHinweis")[0])
+        self.assertEqual(erg[0]["status"], "unklar")
+        self.assertEqual(erg[0]["duplikat_verdacht"], "/Alt/GanzAnders.pdf")
+        self.assertNotIn("datei", erg[0])
+
+    def test_r5_verdacht_loest_sich_mit_hash_im_bestand(self):
+        # Nach Download-Vergleich trägt der Agent den berechneten Hash ein:
+        # identisch -> schon_in_dropbox.
+        self._mail_mit_anhang()
+        f = self._bestand([{"path_display": "/Alt/R.pdf", "size": 8}])
+        self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", f)
+        f2 = self._bestand([{"path_display": "/Alt/R.pdf", "size": 8, "content_hash": m.content_hash(b"%PDF-1.4")}])
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", f2), 0)
+        erg = json.loads(self.aus.split("\nHinweis")[0])
+        self.assertEqual(erg[0]["status"], "schon_in_dropbox")
+        self.assertEqual(erg[0]["hinweis"], "/Alt/R.pdf")
+
+
+
+    def _mit_liste(self, *eintraege):
+        args = ("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self._bestand(eintraege))
+        self.assertEqual(self.lauf(*args), 0, self.aus)
+        return json.loads(self.aus)[0]
+
+    def _melden(self, e, *args, **metadaten):
+        beleg = dict(sha256=e["sha256"], status="abgelegt", size=8, rev="123",
+                     dropbox_pfad="/Test/Abgelegt.pdf", content_hash=e["content_hash"])
+        beleg.update(metadaten)
+        datei = self.z / "beleg.json"
+        datei.write_text(json.dumps([beleg]))
+        return self.lauf("anhang-fertig", "--datei", datei, *args)
+
+    def test_r5_alle_kandidaten_und_identischer_hinter_fremdem(self):
+        self._mail_mit_anhang()
+        a = dict(path_display="/Alt/R.pdf", size=8)
+        b = dict(path_display="/Belege/Umbenannt.pdf", size=8)
+        e = self._mit_liste(a, b)
+        self.assertEqual(e.get("duplikat_kandidaten"), [a["path_display"], b["path_display"]])
+        self.assertNotIn("datei", e)
+        self.assertEqual(self.lauf("anhaenge-offen"), 0)
+        self.assertNotIn(f"wartet auf {m.NUTZER}", self.aus)
+        a["content_hash"] = m.content_hash(b"%PDF-1.3")
+        e = self._mit_liste(a, b)
+        self.assertEqual(e["duplikat_kandidaten"], [b["path_display"]])
+        b["content_hash"] = m.content_hash(b"%PDF-1.4")
+        e = self._mit_liste(a, b)
+        self.assertEqual((e["status"], e["hinweis"]), ("schon_in_dropbox", b["path_display"]))
+        self.assertNotIn("datei", e)
+
+    def test_r5_bereits_abgelegt_erneut_ohne_hash_keine_zweite_kopie(self):
+        self._mail_mit_anhang()
+        e = self._mit_liste()
+        self.assertEqual(self._melden(e), 0)
+        e = self._mit_liste(dict(path_display="/Test/Abgelegt.pdf", size=8))
+        self.assertEqual(e["status"], "unklar")
+        self.assertNotIn("datei", e)
+        e = self._mit_liste(dict(path_display="/Test/Abgelegt.pdf", size=8, content_hash=e["content_hash"]))
+        self.assertEqual(e["status"], "schon_in_dropbox")
+        self.assertNotIn("datei", e)
+
+    def test_r5_verschiedener_hash_loest_sperre(self):
+        self._mail_mit_anhang()
+        k = dict(path_display="/Test/R.pdf", size=8)
+        self.assertEqual(self._mit_liste(k)["status"], "unklar")
+        e = self._mit_liste(dict(k, content_hash=m.content_hash(b"%PDF-1.3")))
+        self.assertEqual(e["status"], "offen")
+        self.assertEqual(Path(e["datei"]).read_bytes(), b"%PDF-1.4")
+
+    def test_r5_kein_umgehen_des_verdachts_ohne_bestand(self):
+        self._mail_mit_anhang()
+        e = self._mit_liste(dict(path_display="/Test/R.pdf", size=8))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
+        self.assertEqual(self._melden(e), 1)
+        self.assertEqual(m.lade(self.z/"AnhangJournal.json", {})[e["sha256"]]["status"], "unklar")
+
+    def test_r5_manuelle_rueckfrage_bleibt_erhalten(self):
+        self._mail_mit_anhang()
+        e = self._mit_liste()
+        self.assertEqual(self._melden(e, status="unklar", grund="Zuordnung offen"), 0)
+        k = dict(path_display="/Test/R.pdf", size=8)
+        self._mit_liste(k)
+        e = self._mit_liste(dict(k, content_hash=m.content_hash(b"%PDF-1.3")))
+        j = m.lade(self.z/"AnhangJournal.json", {})[e["sha256"]]
+        self.assertEqual((j["status"],j.get("grund")), ("unklar","Zuordnung offen"))
+
+    def test_r5_keine_inkonsistenten_bestandsdaten(self):
+        self.start()
+        for k in (".tag", "object_type"):
+            self.assertEqual(m._lade_bestand(self._bestand([{k: "folder", "path_display": "/Ordner", "size": 0}])), {})
+        for x in ({".tag":"folder","object_type":"file","size":8},{"size":False},{"size":-1},{},
+                  {"size":8,"content_hash":""},{"size":8,"path_lower":"/anders.pdf"}):
+            with self.subTest(x=x), self.assertRaises(m.Stopp):
+                m._lade_bestand(self._bestand([dict(x, path_display="/A.pdf")]))
+
+    def test_r5_keine_leeren_uploadbelege(self):
+        self._mail_mit_anhang()
+        e = self._mit_liste()
+        for ung in (" ", True, {}, []):
+            self.assertEqual(self._melden(e,rev=ung), 1)
+            self.assertTrue(Path(e["datei"]).is_file())
+
+    def test_r5_rueckdownload_prueft_unabhaengige_datei(self):
+        self._mail_mit_anhang()
+        e = self._mit_liste()
+        datei = Path(e["datei"])
+        ziel = self.z / "download.pdf"
+        def pruefen(**kw):
+            return self._melden(e, "--rueckdownload", ziel, content_hash=None, **kw)
+        self.assertEqual(self._melden(e, "--rueckdownload", datei, content_hash=None), 1)
+        self.assertEqual(self._melden(e, content_hash=None), 1)
+        ziel.write_bytes(b"%PDF-1.3")
+        self.assertEqual(pruefen(), 1)
+        ziel.unlink()
+        ziel.symlink_to(datei)
+        self.assertEqual(pruefen(), 1)
+        ziel.unlink()
+        os.link(datei, ziel)
+        self.assertEqual(pruefen(), 1)
+        ziel.unlink()
+        ziel.write_bytes(datei.read_bytes())
+        self.assertEqual(pruefen(rev=""), 1)
+        self.assertEqual(self._melden(e, "--rueckdownload", ziel, content_hash="0"*64), 1)
+        self.assertTrue(datei.exists())
+        self.assertEqual(pruefen(), 0)
+        self.assertTrue(ziel.is_file())
+        self.assertFalse(datei.exists())
+
+    def test_r5_hash_grenzen_und_symlink(self):
+        self.start()
+        p = self.z / "Download.bin"
+        block = 4*1024*1024
+        for n in (0, 1, block-1, block, block+1, 2*block):
+            b = b"x"*n
+            p.write_bytes(b)
+            self.assertEqual(self.lauf("dropbox-hash", "--datei", p), 0)
+            self.assertEqual(json.loads(self.aus), {"size":n, "content_hash":m.content_hash(b)})
+        l = self.z/"Link"
+        l.symlink_to(p)
+        self.assertEqual(self.lauf("dropbox-hash", "--datei", l), 1)
+
+
+class TestRelayLayout(unittest.TestCase):
+    # Die beiden anonymisierten Reihenfolgen stammen aus der Diagnose.
+    # Werte, Signaturen, Adressen und die nicht benannten Felder sind synthetisch.
+    @staticmethod
+    def beispiel(variante):
+        felder = [
+            "Return-Path: <test@example.test>",
+            "Envelope-To: test@example.test",
+            "Received: from p00-icloudmta-smtpin-sample by p179-mailgateway-smtp-sample",
+            "X-Apple-Test: 1", "X-iCloud-Test: 2", "X-Apple-Test: 3",
+            "Received: from mx.example.test by p00-icloudmta-smtpin-sample",
+            "X-Test: 1", "X-Test: 2", "X-Test: 3",
+            "Authentication-Results: bimi.icloud.com; bimi=none",
+        ]
+        if variante == "A":
+            felder += ["BIMI-Location: omitted", "X-Test: 4"]
+        felder += [
+            "X-Test: 5",
+            "Authentication-Results: arc.icloud.com; arc=none",
+            "Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=shop.test",
+            "X-Test: 6", "X-Test: 7",
+            "Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=service.test header.s=send header.b=SERV1234",
+            "Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=shop.test header.s=mail header.b=SHOP1234",
+            "Received-SPF: pass (local result)",
+            "Authentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=shop.test",
+            "DKIM-Signature: v=1; d=shop.test; s=mail; h=from:date; b=SHOP1234abcd",
+            "DKIM-Signature: v=1; d=service.test; s=send; h=from:date; b=SERV1234abcd",
+        ]
+        if variante == "A":
+            felder += ["Date: Wed, 16 Dec 2026 18:00:00 +0100"]
+        else:
+            felder += ["List-ID: <shop.test>", "List-Help: omitted", "Feedback-ID: omitted", "MIME-Version: 1.0"]
+        felder += ["From: Info <info_at_shop_test_abc12345_def67890@icloud.com>", "Subject: Test", "", ""]
+        return "\r\n".join(felder)
+
+    @staticmethod
+    def parse(text):
+        return m.email.message_from_bytes(text.encode(), policy=m.email.policy.default)
+
+    def bestaetigt(self, text):
+        result = m.header_pruefung(self.parse(text))
+        self.assertEqual(result["urteil"], "ok", result["warnungen"])
+        self.assertTrue(result["ueber_apple_relay"])
+        self.assertEqual(result["originaldomain"], "shop.test")
+        self.assertEqual({e["d"] for e in result["dkim_eintraege"]}, {"shop.test", "service.test"})
+        self.assertEqual(len(result["dkim_eintraege"]), 2)
+
+    def gesperrt(self, text):
+        mail = self.parse(text)
+        self.assertEqual(m.header_pruefung(mail)["urteil"], "auffaellig")
+        self.assertFalse(m.oneclick_dkim_ok(mail))
+
+    def test_layout_a(self):
+        self.bestaetigt(self.beispiel("A"))
+
+    def test_layout_b(self):
+        self.bestaetigt(self.beispiel("B"))
+
+    def test_dkim_reihenfolge_und_faltung(self):
+        feld = self.beispiel("B").split("\r\n")
+        i, j = [n for n, z in enumerate(feld) if z.startswith("Authentication-Results: dkim-")]
+        feld[i], feld[j] = feld[j], feld[i]
+        self.bestaetigt("\r\n".join(feld).replace(" header.s=", "\r\n\theader.s="))
+
+    def test_kein_ueberqueren_einer_weiteren_empfangsgrenze(self):
+        s = self.beispiel("A")
+        for zusatz in ("Received: from sender.test by fremd.test", "Received: from mx.test by mx.icloud.com",
+                       "From: Fremd <mail@example.test>", "Subject: Ende", "Message-ID: <test@invalid>",
+                       "DKIM-Signature: v=1; d=a.test; s=a; h=from; b=abcd"):
+            with self.subTest(feld=zusatz.split(":")[0]):
+                self.gesperrt(s.replace("X-Test: 6", zusatz))
+
+    def test_unbekannte_pruefstelle_und_fremder_empfaenger(self):
+        s = self.beispiel("A")
+        self.gesperrt(s.replace("by p00-icloudmta-smtpin-sample", "by fakeicloud.example"))
+        self.gesperrt(s.replace("dkim-verifier.icloud.com", "dkim-verifier.icloud.com.test", 1))
+        self.gesperrt(s.replace("BIMI-Location: omitted", "Authentication-Results: fremd.test; bimi=pass"))
+
+    def test_metadaten_duerfen_keine_ergebnisse_ersetzen(self):
+        s = self.beispiel("B")
+        for name in ("dmarc", "spf", "dkim-verifier"):
+            with self.subTest(name=name):
+                self.gesperrt(s.replace("Authentication-Results: " + name, "X-Authentication-Results: " + name))
+
+    def test_ungueltige_oder_unvollstaendige_zweite_signatur(self):
+        s = self.beispiel("A")
+        for alt, neu in (("SHOP1234abcd", "SHOP5678abcd"), ("SERV1234abcd", "SERV5678abcd"),
+                         ("header.s=mail ", "header.s=wrong "), ("header.b=SHOP1234", "header.b=abc"),
+                         ("s=mail; h=from", "s=mail; h=to"), ("SHOP1234abcd", "shop1234abcd")):
+            with self.subTest(alt=alt):
+                self.gesperrt(s.replace(alt, neu))
+
+    def test_dkim_kollision_statt_zweiter_unabhaengiger_pruefung(self):
+        s = self.beispiel("A")
+        ursprung = "header.d=service.test header.s=send header.b=SERV1234"
+        ziel = "header.d=shop.test header.s=mail header.b=SHOP1234"
+        self.gesperrt(s.replace(ursprung, ziel))
+        self.gesperrt(s.replace(ursprung, ziel[:-2]))
+        self.gesperrt(s.replace("pass "+ursprung, "fail "+ziel))
+
+    def test_doppelte_dmarc_spf_und_falsche_methode(self):
+        s = self.beispiel("A")
+        self.gesperrt(s.replace("X-Test: 6", "Authentication-Results: dmarc.icloud.com; dmarc=fail header.from=shop.test"))
+        self.gesperrt(s.replace("X-Test: 6", "Authentication-Results: spf.icloud.com; spf=fail"))
+        self.gesperrt(s.replace("spf.icloud.com; spf=", "spf.icloud.com; dmarc="))
+        self.gesperrt(s.replace("dmarc=pass", "dmarc=fail"))
+
+    def test_kein_beliebiges_ueberspringen(self):
+        s = self.beispiel("A")
+        self.gesperrt(s.replace("X-Test: 6", "Unknown-Header: value"))
+        self.gesperrt(s.replace("X-Test: 1", "Authentication-Results: mx.icloud.com; dmarc=pass header.from=shop.test"))
+        self.gesperrt(s.replace("X-Test: 6", "Received-SPF: pass"))
+        self.gesperrt(s.replace("X-Test: 1", "X-Test: a\r\n" * 100))
+
+    def test_kein_positiver_befund_fuer_fremde_relay_domain(self):
+        self.gesperrt(self.beispiel("B").replace("_at_shop_test_", "_at_fremd_test_"))
+
+    def test_oneclick_nur_zugeordnete_unterschrift(self):
+        suffix = ":list-unsubscribe:list-unsubscribe-post"
+        header = "List-Unsubscribe: <https://example.test/unsub>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+        s = self.beispiel("B").replace("Subject:", header + "Subject:")
+        fremd = s.replace("s=send; h=from:date", "s=send; h=from:date"+suffix)
+        self.assertFalse(m.oneclick_dkim_ok(self.parse(fremd)))
+        korrekt = s.replace("s=mail; h=from:date", "s=mail; h=from:date"+suffix)
+        self.assertTrue(m.oneclick_dkim_ok(self.parse(korrekt)))
+
+
+    def ohne_selektor(self, variante="A"):
+        # Apple meldet header.d und header.b. Die Signaturen selbst haben weiterhin s=.
+        return self.beispiel(variante).replace("header.s=send ", "").replace("header.s=mail ", "")
+
+    def test_apple_ohne_gemeldeten_selektor_a(self):
+        self.bestaetigt(self.ohne_selektor())
+
+    def test_apple_ohne_gemeldeten_selektor_b(self):
+        self.bestaetigt(self.ohne_selektor("B"))
+
+    def test_ein_gemeldeter_selektor_bleibt_verbindlich(self):
+        s = self.beispiel("B")
+        for selector in ("mail", "send"):
+            with self.subTest(selector=selector):
+                ohnes = s.replace(f"header.s={selector} ", "")
+                self.bestaetigt(ohnes)
+                self.gesperrt(ohnes.replace("header.s=", "header.s=falsch"))
+
+    def test_apple_keine_zuordnung_mit_zu_kurzem_praefix(self):
+        for prefix in ("", "S", "SHOP", "SHOP123", "shop1234", "SHOP1235"):
+            with self.subTest(laenge=len(prefix)):
+                self.gesperrt(self.ohne_selektor().replace("header.b=SHOP1234", "header.b=" + prefix))
+
+    def test_apple_praefix_muss_global_eindeutig_sein(self):
+        s = self.ohne_selektor()
+        self.gesperrt(s.replace("SERV1234", "SHOP1234"))
+        self.gesperrt(s.replace("SERV1234abcd", "SHOP1234efgh").replace("header.b=SERV1234","header.b=SHOP1234efgh"))
+
+    def test_apple_zugeordnete_signatur_braucht_selektor_und_from(self):
+        s = self.ohne_selektor()
+        self.gesperrt(s.replace("s=mail; ", ""))
+        self.gesperrt(s.replace("s=mail;", "s=;"))
+        self.gesperrt(s.replace("s=mail; h=from:date", "s=mail; h=date"))
+
+    def test_apple_kein_ausweichen_bei_leerem_oder_falschem_selektor(self):
+        s = self.ohne_selektor()
+        for wert in ("", '""', "falsch", "send"):
+            with self.subTest(wert=wert):
+                self.gesperrt(s.replace("header.b=SHOP1234","header.b=SHOP1234 header.s="+wert))
+
+    def test_apple_kein_treffer_bei_vertauschten_domains(self):
+        s = self.ohne_selektor("B")
+        self.gesperrt(s.replace("header.d=shop.test", "header.d=service.test"))
+        self.gesperrt(s.replace("header.d=shop.test ", ""))
+        self.gesperrt(s.replace("header.d=service.test", "header.d=other.test"))
+        self.gesperrt(s.replace("_at_shop_test_", "_at_fremd_test_"))
+
+    def test_apple_konflikt_selbe_signatur_ohne_selektor(self):
+        s = self.ohne_selektor()
+        eintrag = "Authentication-Results: dkim-verifier.icloud.com; dkim=fail header.d=shop.test header.b=SHOP1234"
+        self.gesperrt(s.replace("Received-SPF:", eintrag+"\r\nReceived-SPF:"))
+        self.gesperrt(s.replace("Received-SPF:", eintrag.replace("dkim=fail","dkim=pass")+"\r\nReceived-SPF:"))
+
+    def test_apple_kein_lockern_der_eingangsgrenze(self):
+        s = self.ohne_selektor("B")
+        self.gesperrt(s.replace("X-Test: 7", "Received: from sender.test by fremd.test"))
+        self.gesperrt(s.replace("dkim-verifier.icloud.com", "dkim-verifier.icloud.com.test", 1))
+        self.gesperrt(s.replace("dmarc=pass", "dmarc=fail"))
+        self.gesperrt(s.replace("dmarc=pass", "dmarc=none"))
+
+    def test_apple_ohne_selektor_kein_neuer_abmeldeweg(self):
+        anhang = ":list-unsubscribe:list-unsubscribe-post"
+        header = "List-Unsubscribe: <https://example.test/abo>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+        s = self.ohne_selektor().replace("Subject:", header + "Subject:")
+        fremd = s.replace("s=send; h=from:date", "s=send; h=from:date"+anhang)
+        self.bestaetigt(fremd)
+        self.assertFalse(m.oneclick_dkim_ok(self.parse(fremd)))
+        korrekt = s.replace("s=mail; h=from:date", "s=mail; h=from:date"+anhang)
+        self.bestaetigt(korrekt)
+        self.assertTrue(m.oneclick_dkim_ok(self.parse(korrekt)))
+        self.assertFalse(m.oneclick_dkim_ok(self.parse(korrekt.replace("header.b=SHOP1234", "header.b=SHOP"))))
+
+
+class TestDirekteAppleMail(unittest.TestCase):
+    # Synthetisch. Apple nennt den Selektor nur in der Signatur selbst.
+    @staticmethod
+    def beispiel():
+        return "\r\n".join([
+            "Return-Path: <post@brief.example.test>",
+            "Envelope-To: test@example.test",
+            "Received: from p00-icloudmta-smtpin-sample by p179-mailgateway-smtp-sample",
+            "X-Apple-Test: 1", "X-Apple-Test: 2", "X-iCloud-Test: 3",
+            "Received: from mx.example.test by p00-icloudmta-smtpin-sample",
+            "X-Test: 1", "X-Test: 2", "X-Test: 3",
+            "Authentication-Results: bimi.icloud.com; bimi=none",
+            "X-Test: 4",
+            "Authentication-Results: arc.icloud.com; arc=none",
+            "Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=brief.example.test",
+            "X-Test: 5", "X-Test: 6",
+            "Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=example.test header.i=@example.test header.b=Aa1+/Bb2",
+            "Received-SPF: pass (local result)",
+            "Authentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=post@brief.example.test",
+            "DKIM-Signature: v=1; a=rsa-sha256; d=example.test; s=versand; i=@example.test;",
+            "\th=from:to:subject:date:message-id; bh=AAAA; b=Aa1+/Bb2abcD",
+            "X-Test: 7", "X-Test: 8",
+            "Date: Wed, 16 Dec 2026 20:30:00 +0100",
+            "From: info@brief.example.test",
+            "To: test@example.test",
+            "Subject: Mitteilung",
+            "Message-ID: <beispiel@example.test>", "", "Text",
+        ])
+
+    def auswertung(self, text):
+        msg = m.email.message_from_bytes(text.encode(), policy=m.email.policy.default)
+        return m.header_pruefung(msg)
+
+    def bestaetigt(self, text):
+        e = self.auswertung(text)
+        self.assertEqual(e["urteil"], "ok", e["warnungen"])
+        self.assertFalse(e["ueber_apple_relay"])
+        self.assertEqual([e[k] for k in ("dmarc", "spf", "dkim")], ["pass"] * 3)
+        self.assertEqual(e["originaldomain"], "brief.example.test")
+
+    def gesperrt(self, *aenderungen):
+        original = self.beispiel()
+        for alt, neu in aenderungen:
+            with self.subTest(alt=alt, neu=neu):
+                self.assertIn(alt, original)
+                self.assertEqual(self.auswertung(original.replace(alt, neu))["urteil"], "auffaellig")
+
+    def test_direkt_domain_der_signatur_ist_elterndomain(self):
+        self.bestaetigt(self.beispiel())
+
+    def test_direkt_gleiche_domain_faltung_und_anzeigename(self):
+        text = self.beispiel().replace("d=example.test", "d=brief.example.test")
+        text = text.replace("i=@example.test", "i=@brief.example.test")
+        text = text.replace("header.b=Aa1+/Bb2", '\r\n\theader.b = "Aa1+/Bb2"')
+        text = text.replace("From: info@brief.example.test", "From: Dienst <info@brief.example.test>")
+        self.bestaetigt(text)
+
+    def test_direkt_dmarc_muss_exakt_passen(self):
+        self.gesperrt(("dmarc=pass", "dmarc=none"), ("dmarc=pass", "dmarc=fail"),
+                       ("header.from=brief.example.test", "header.from=example.test"),
+                       ("header.from=brief.example.test", "header.from=fremd.test"),
+                       ("header.from=", "header.from=fremd.test header.from="))
+
+    def test_direkt_spf_muss_exakt_passen(self):
+        self.gesperrt(("spf=pass", "spf=softfail"), ("spf=pass", "spf=fail"),
+                       ("smtp.mailfrom=post@brief.example.test", "smtp.mailfrom=post@example.test"),
+                       ("smtp.mailfrom=post@brief.example.test", "smtp.mailfrom=post@brief.example.test.fake"),
+                       ("smtp.mailfrom=post@brief.example.test", ""))
+
+    def test_direkt_dkim_ist_unverzichtbar(self):
+        self.gesperrt(("dkim=pass", "dkim=none"), ("dkim=pass", "dkim=fail"),
+                       ("header.d=example.test", "header.d=fremd.test"),
+                       ("d=example.test", "d=fremd.test"), ("h=from:", "h="),
+                       ("s=versand;", ""), ("s=versand;", "s=;"), ("s=versand;", "s=bad!;"))
+
+    def test_direkt_selektor_nie_ignorieren(self):
+        self.bestaetigt(self.beispiel().replace("header.b=", "header.s=versand header.b="))
+        for wert in ("", "falsch", '""', "versand header.s=anders"):
+            self.gesperrt(("header.b=", "header.s=" + wert + " header.b="))
+
+    def test_direkt_praefix_genau_und_lang_genug(self):
+        for wert in ("", "Aa1+", "Aa1+/Bb", "aa1+/Bb2", "Aa1+/Bb3", "Aa1+/Bb2aBcD", "Aa1+/Bb2!"):
+            self.gesperrt(("header.b=Aa1+/Bb2", "header.b=" + wert))
+        self.bestaetigt(self.beispiel().replace("header.b=Aa1+/Bb2", "header.b=Aa1+/Bb2abcD"))
+
+    def test_direkt_ungueltige_parameter_gesperrt(self):
+        for wert in ('"Aa1+/Bb2', 'Aa1+/Bb2"', '<Aa1+/Bb2>', '<"Aa1+/Bb2">'):
+            self.gesperrt(("header.b=Aa1+/Bb2", "header.b=" + wert))
+        self.gesperrt(("header.d=example.test", "header.d=<example.test>"),
+                       ("header.b=Aa1+/Bb2", "header.b=Aa1+/Bb2 header.b=Aa1+/Bb2"))
+
+    def test_direkt_kein_mehrdeutiger_praefix(self):
+        for dom in ("example.test", "fremd.test"):
+            sig = f"DKIM-Signature: d={dom}; s=zweite; h=from; b=Aa1+/Bb2ZZZZ"
+            self.gesperrt(("X-Test: 7", sig))
+
+    def test_direkt_identitaet(self):
+        self.gesperrt(("header.i=@example.test", "header.i=@fremd.test"),
+                       ("i=@example.test", "i=@fremd.test"),
+                       ("header.i=@example.test", "header.i=@example.test header.i=@fremd.test"))
+        self.bestaetigt(self.beispiel().replace("header.i=@example.test ", ""))
+
+    def test_direkt_eindeutiger_absender(self):
+        self.gesperrt(("From: info@", "From: info@brief.example.test\r\nFrom: info@"),
+                       ("From: info@", "From: info@brief.example.test, person@"),
+                       ("From: info@", "From: person@fremd.test, info@"))
+
+    def test_direkt_nur_am_apple_eingang(self):
+        self.gesperrt(("X-Test: 3", "Received: from mail.test by fremd.test"),
+                       ("X-Test: 5", "Received: from fremd.test by mx.icloud.com"),
+                       ("X-Test: 6", "Subject: Kopfende"),
+                       ("by p00-icloudmta-smtpin-sample", "by p12-icloudmta-smtpin-sample"),
+                       ("dkim-verifier.icloud.com;", "dkim-verifier.icloud.com.example;"),
+                       ("bimi.icloud.com; bimi=none", "fremd.test; bimi=none"))
+
+    def test_direkt_kein_zweiter_befund_fuer_dieselbe_signatur(self):
+        zeile = next(z for z in self.beispiel().splitlines() if "dkim=pass" in z)
+        for status in ("pass", "fail", "temperror"):
+            self.gesperrt((zeile, zeile + "\r\n" + zeile.replace("pass", status)))
+
+    def test_direkt_keine_zusaetzliche_one_click_freigabe(self):
+        text = self.beispiel().replace("h=from:", "h=from:list-unsubscribe:list-unsubscribe-post:")
+        text = text.replace("Subject:", "List-Unsubscribe: <https://example.test/abo>\r\n"
+                             "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nSubject:")
+        self.bestaetigt(text)
+        msg = m.email.message_from_bytes(text.encode(), policy=m.email.policy.default)
+        self.assertFalse(m.oneclick_dkim_ok(msg))
+
+
+class TestDirektAblauf(MailTestBasis):
+    def test_apple_direkt_vorschau_und_journal_am_testserver(self):
+        self.start(move=True, move_capability=True)
+        roh = TestDirekteAppleMail.beispiel().encode()
+        self.s.neu("INBOX", roh)
+        self.s.neu("INBOX", roh.replace(b"header.b=Aa1+", b"header.b=aa1+"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        a, b = self.liste()
+        self.assertEqual((a["echtheit"]["urteil"], b["echtheit"]["urteil"]), ("ok", "auffaellig"))
+        self.assertEqual(self.entscheide((b, "aussortieren", "newsletter")), 1)
+        self.assertEqual(self.entscheide((a, "aussortieren", "newsletter")), 0)
+        self.assertEqual(self.lauf("verschieben"), 0)
+        self.assertFalse(any(c.startswith(("UID MOVE", "CREATE")) for c in self.s.befehle))
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        verlauf = m.lade(self.z/"Verlauf.json", {})
+        self.assertEqual(verlauf[a["instanz_id"]]["status"], "verschoben")
+        self.assertEqual(set(self.s.ordner["INBOX"]["mails"]), {2})
+        self.assertEqual(self.s.ordner["Gefiltert"]["mails"][1][0], roh)
+        self.assertEqual(sum(c.startswith("UID MOVE") for c in self.s.befehle), 1)
+        self.assertFalse(any(c.startswith(("EXPUNGE", "UID EXPUNGE", "UID COPY", "UID STORE")) for c in self.s.befehle))
+
+    def zwei_offene(self):
+        self.start()
+        roh = TestDirekteAppleMail.beispiel().encode()
+        # Selbst zwei bytegleiche Exemplare müssen getrennt bleiben.
+        self.s.neu("INBOX", roh)
+        self.s.neu("INBOX", roh)
+        self.assertEqual(self.lauf("pruefen"), 0)
+        a, b = self.liste()
+        self.assertEqual(a["sha256"], b["sha256"])
+        self.assertNotEqual(a["instanz_id"], b["instanz_id"])
+        self.assertEqual(self.entscheide((a, "aussortieren", "newsletter"),
+                                        (b, "aussortieren", "newsletter")), 0)
+        return a["instanz_id"], b["instanz_id"]
+
+    def test_nur_instanz_auch_bei_identischen_mails(self):
+        a, b = self.zwei_offene()
+        args = ("verschieben", "--nur-instanz", b)
+        self.assertEqual(self.lauf(*args), 0)
+        self.assertIn("1 Mail würde", self.aus)
+        self.assertFalse(any(c.startswith(("CREATE", "UID MOVE")) for c in self.s.befehle))
+        self.assertEqual(self.lauf(*args, "--ausfuehren"), 0, self.aus)
+        self.assertEqual(set(self.s.ordner["INBOX"]["mails"]), {1})
+        verlauf = m.lade(self.z/"Verlauf.json", {})
+        self.assertEqual((verlauf[a]["status"], verlauf[b]["status"]), ("offen", "verschoben"))
+        self.assertEqual(self.lauf(*args, "--ausfuehren"), 1)
+        self.assertEqual(sum(c.startswith("UID MOVE") for c in self.s.befehle), 1)
+
+    def test_nur_instanz_ohne_treffer_oder_vertauscht(self):
+        a, b = self.zwei_offene()
+        self.assertEqual(self.lauf("verschieben", "--nur-instanz", a, "--nur-instanz", b, "--ausfuehren"), 1)
+        for wert in ("", "INBOX", a[-64:], a + "x"):
+            self.assertEqual(self.lauf("verschieben", "--nur-instanz", wert, "--ausfuehren"), 1)
+        verlauf = m.lade(self.z/"Verlauf.json", {})
+        verlauf[b]["uid"] = verlauf[a]["uid"]
+        m.schreibe(self.z/"Verlauf.json", verlauf)
+        self.assertEqual(self.lauf("verschieben", "--nur-instanz", b, "--ausfuehren"), 1)
+        self.assertFalse(any(c.startswith(("CREATE", "UID MOVE")) for c in self.s.befehle))
+
+    def test_nur_instanz_kein_umgehen_eines_anderen_transfers(self):
+        a, b = self.zwei_offene()
+        verlauf = m.lade(self.z/"Verlauf.json", {})
+        for unklar in ({"status": "in_arbeit"}, {"status": "fehler", "transfer": {"phase": "vor_move"}}):
+            verlauf[a].update(unklar)
+            m.schreibe(self.z/"Verlauf.json", verlauf)
+            self.assertEqual(self.lauf("verschieben", "--nur-instanz", b, "--ausfuehren"), 1)
+        self.assertFalse(any(c.startswith(("CREATE", "UID MOVE")) for c in self.s.befehle))
+
+
+class TestBestandsvertrag(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.z = self.root/"state"
+        self.pages = self.root/"pages"
+        self.pages.mkdir()
+        self.spec = m._DROPBOX
+        self.top = self.spec.root.rstrip("/")
+        self.dest = self.root/"result.json"
+        self.entry = {"kind":"file", self.spec.path:self.top+"/a.txt", "id":"a", "rev":"r1", "size":4}
+        self.meta = {**self.spec.scope, "entry":self.entry}
+        self.args = ["bestand", "--seiten", self.pages, "--ausgabe", self.dest]
+        self.data = self.root/"data"
+        self.data.write_bytes(b"test")
+
+    def cli(self, *args):
+        extra = []
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err, \
+             mock.patch.object(m, "passwort", side_effect=AssertionError), \
+             mock.patch.object(m, "sitzung", side_effect=AssertionError):
+            result = m.main(list(map(str, [*extra, "--zustand", self.z, *args])))
+        self.stdout, self.stderr = out.getvalue(), err.getvalue()
+        self.assertFalse(self.z.exists())
+        return result
+
+    def request(self):
+        self.assertEqual(self.cli(*self.args), 3, self.stderr)
+        self.assertFalse(self.dest.exists())
+        r = json.loads(self.stdout)
+        self.assertEqual(r["status"], "anfrage")
+        self.assertNotIn("entries", r)
+        self.assertIs(r["request"]["recursive"], False)
+        return r["request"], self.pages/r["seite"]
+
+    def save(self, request, name, entries, more=False, **kw):
+        name.write_text(json.dumps({"request":request,"entries":entries,"has_more":more, **kw}))
+
+    def test_seiten_und_unterordner_vor_zugriff_filtern(self):
+        a, pa = self.request()
+        self.assertEqual(a["folder"], self.spec.root)
+        def folder(name):
+            return {self.spec.path:self.top+"/"+name,"kind":"folder", "id":name}
+        blocked = "Alte-Backups"
+        parent, child = ("Archiv","Sicherungen")
+        self.save(a, pa, [folder(blocked.upper()), folder(parent)], True, cursor="c1")
+        b, pb = self.request()
+        self.assertEqual((b["folder"], b["cursor"]), (self.spec.root, "c1"))
+        self.save(b, pb, [self.entry], cursor="last")
+        c, pc = self.request()
+        self.assertEqual((c["folder"], c["folder_id"], c["cursor"]), (self.top+"/"+parent, parent, None))
+        self.save(c, pc, [folder(parent+"/"+child), {self.spec.path:c["folder"]+"/b", "kind":"file", "size":4}])
+        self.assertEqual(self.cli(*self.args), 0, self.stderr)
+        raw = json.loads(self.dest.read_text())
+        self.assertEqual((raw["pages"], len(raw["entries"])), (3,3))
+        self.assertIs(raw["has_more"], False)
+        self.assertIsNone(raw["entries"][-1]["rev"])
+        self.assertIsNone(raw["entries"][-1]["id"])
+        result = m.inventar.inventory(raw, self.spec)
+        self.assertEqual(len(result.ohne_hash), 2)
+        self.assertEqual(result.versionen[self.entry[self.spec.path]]["rev"], "r1")
+        self.assertEqual(self.cli(*self.args), 1)
+        self.assertEqual(json.loads(self.dest.read_text()), raw)
+
+    def test_keine_fremde_seite_keine_endlosschleife(self):
+        a, pa = self.request()
+        for change in ({"folder":"/wrong"}, {"recursive":True}, {"provider":"other"}, {"cursor":"c1"}):
+            self.save(a | change, pa, [])
+            self.assertEqual(self.cli(*self.args), 1)
+        self.save(a, pa, [], True, cursor="c1")
+        b, pb = self.request()
+        self.save(b, pb, [], True, cursor="c1")
+        self.assertEqual(self.cli(*self.args), 1)
+        self.assertFalse(self.dest.exists())
+
+    def test_teilseiten_und_unerwartete_folgeseiten(self):
+        a, pa = self.request()
+        for kw in (dict(more=True), dict(more=0), dict(nextPageToken="more"), dict(truncated=True),
+                   dict(incompleteSearch=True), dict(error="denied"), dict(vollstaendig=False)):
+            self.save(a, pa, [], **kw)
+            self.assertEqual(self.cli(*self.args), 1, kw)
+        self.save(a, pa, [self.entry])
+        with self.assertRaises(m.inventar.Fehler):
+            m.inventar.inventory(m.inventar.read(pa), self.spec)
+        self.save(a, self.pages/"000003.json", [])
+        self.assertEqual(self.cli(*self.args), 1)
+        self.save(a, self.pages/"000002.json", [])
+        self.assertEqual(self.cli(*self.args), 1)
+        self.assertFalse(self.dest.exists())
+
+    def test_unzulaessige_dateien(self):
+        a, pa = self.request()
+        path = self.spec.path
+        for change in ({"id":""}, {"rev":0}, {"size":False}, {"kind":"shortcut"}, {"kind":"folder"},
+                       {"remote_sha256":"a"*64}, {"content_hash":""}, {"download_proof":{}},
+                       {path:self.top+"/b/c"}, {path:self.top+"/.."}, {path:self.top+"/ x"},
+                       {"path_lower":"/wrong"}, {"path":"/wrong"}):
+            self.save(a, pa, [self.entry | change])
+            self.assertEqual(self.cli(*self.args), 1, change)
+        for other in ({"id":"b", path:self.top+"/A.txt"}, {path:self.top+"/b"}):
+            self.save(a, pa, [self.entry, self.entry | other])
+            self.assertEqual(self.cli(*self.args), 1)
+        pa.write_text('{"entries":[],"has_more":true,"has_more":false}')
+        self.assertEqual(self.cli(*self.args), 1)
+        self.assertFalse(self.dest.exists())
+
+    def test_ungueltige_dateipfade_und_symlinks(self):
+        a, pa = self.request()
+        self.save(a, pa, [self.entry])
+        outside = self.root/"outside.json"
+        pa.rename(outside)
+        pa.symlink_to(outside)
+        self.assertEqual(self.cli(*self.args), 1)
+        pa.unlink()
+        self.save(a, pa, [self.entry])
+        self.dest.symlink_to(self.root/"missing")
+        self.assertEqual(self.cli(*self.args), 1)
+        self.assertFalse((self.root/"missing").exists())
+
+    def setup_download(self):
+        req, page = self.request()
+        self.save(req, page, [self.entry])
+        self.assertEqual(self.cli(*self.args), 0)
+        self.before, self.after = self.root/"before.json", self.root/"after.json"
+        for p in (self.before, self.after):
+            p.write_text(json.dumps(self.meta))
+        self.new = self.root/"new.json"
+        self.check = ["bestand-hash", "--bestand", self.dest, "--ausgabe", self.new,
+                      "--datei", self.data, "--vorher", self.before, "--nachher", self.after]
+
+    def test_cache_nur_bei_exakter_bindung(self):
+        self.setup_download()
+        self.assertEqual(self.cli(*self.check), 0, self.stderr)
+        raw = m.inventar.read(self.new)
+        h = m.content_hash(b"test")
+        self.assertEqual(raw["entries"][0]["content_hash"], h)
+        self.assertEqual(m.inventar.inventory(raw, self.spec), {(h,4): self.entry[self.spec.path]})
+        for change in ({}, {"id":"b"}, {"rev":"r2"}, {"rev":None}, {"size":5}, {self.spec.path:self.top+"/z"}):
+            req = m.inventar.read(self.pages/"000001.json")["request"]
+            self.save(req, self.pages/"000001.json", [self.entry | change])
+            p = self.root/"fresh.json"
+            self.assertEqual(self.cli(*self.args[:-1], p, "--cache", self.new), 0, self.stderr)
+            e = m.inventar.read(p)["entries"][0]
+            self.assertEqual(e.get("content_hash"), None if change else h)
+            p.unlink()
+        self.save(req, self.pages/"000001.json", [dict(self.entry, content_hash="b"*64)])
+        self.assertEqual(self.cli(*self.args[:-1], p, "--cache", self.new), 1)
+
+    def test_kein_download_hash_bei_unklarer_version(self):
+        self.setup_download()
+        for change in ({"id":None}, {"id":"b"}, {"rev":"new"}, {"size":0}, {"content_hash":"0"*64},
+                       {self.spec.path:self.top+"/other"}):
+            self.after.write_text(json.dumps(dict(self.meta, entry=self.entry | change)))
+            self.assertEqual(self.cli(*self.check), 1, change)
+        self.after.write_text(json.dumps(dict(self.meta, provider="other")))
+        self.assertEqual(self.cli(*self.check), 1)
+        self.after.write_text(json.dumps(self.meta))
+        self.assertEqual(self.cli(*self.check[:-1], self.before), 1)
+        self.data.write_bytes(b"other")
+        self.assertEqual(self.cli(*self.check), 1)
+        self.assertFalse(self.new.exists())
+
+    def test_beschaedigter_bestand_keine_freigabe(self):
+        self.setup_download()
+        self.assertEqual(self.cli(*self.check), 0)
+        raw = m.inventar.read(self.new)
+        raw["entries"][0]["rev"] = "r2"
+        with self.assertRaises(m.inventar.Fehler):
+            m.inventar.inventory(raw, self.spec)
+        raw["inventory_sha256"] = m.inventar._checksum(raw)
+        with self.assertRaises(m.inventar.Fehler):
+            m.inventar.inventory(raw, self.spec)
+        with self.assertRaises(m.inventar.Fehler):
+            m.inventar.collect(self.spec, lambda q: {}, {"entries":[], "has_more":False})
+
+    def test_drive_oder_anderer_connector_mit_root_id(self):
+        spec = m.inventar.Spec("google_drive", "/Mail", "root")
+        folder = {"kind":"folder", "path":"/Mail/Sub", "id":"dir"}
+        item = {"kind":"file", "path":"/Mail/Sub/A", "size":4, "id":"f", "rev":"r1"}
+        def fetch(q):
+            entries = [folder] if q["folder_id"] == "root" else [item]
+            return {"request":q, "entries":entries, "has_more":False}
+        raw = m.inventar.collect(spec, fetch)
+        meta = {**spec.scope, "entry":item}
+        digest = hashlib.sha256(b"test").hexdigest()
+        updated = m.inventar.bind_download(spec, raw, meta, meta, lambda: {"size":4,"remote_sha256":digest})
+        self.assertEqual(m.inventar.inventory(updated, spec), {(digest,4):"/Mail/Sub/A"})
+        with self.assertRaises(m.inventar.Fehler):
+            m.inventar.inventory(updated, m.inventar.Spec("google_drive", "/Mail", "other"))
+        folder.pop("id")
+        with self.assertRaises(m.inventar.Fehler):
+            m.inventar.collect(spec, fetch)
+
+
+class TestVorab(unittest.TestCase):
+    def test_vorab_offline_ohne_konto_oder_journal(self):
+        with mock.patch.object(m, "passwort", side_effect=AssertionError), \
+             mock.patch.object(m, "sitzung", side_effect=AssertionError), \
+             mock.patch.object(m, "schreibe", side_effect=AssertionError), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(m.main(["--vorab"]), 0)
+            self.assertIn("6/6", out.getvalue())
+            self.assertIn(m.VERSION, out.getvalue())
+
+    def test_vorab_fehlende_leere_oder_veraenderte_daten(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stderr(io.StringIO()):
+            p = Path(temp)/"fixtures.json"
+            original = m._FIXTURES.read_bytes()
+            with mock.patch.object(m, "_FIXTURES", p):
+                self.assertEqual(m.main(["--vorab"]), 1)
+                for data in (b"{}", original.replace(b"SHOP1234", b"OTHER123")):
+                    p.write_bytes(data)
+                    self.assertEqual(m.main(["--vorab"]), 1)
+
+    def test_vorab_erkennt_fehlentscheidung(self):
+        pruefe = m.header_pruefung
+        def fehler(mail):
+            e = pruefe(mail)
+            e["urteil"] = "ok"
+            return e
+        with mock.patch.object(m, "header_pruefung", fehler), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(m.main(["--vorab"]), 1)
+
+    def test_vorab_darf_keinen_schreibbefehl_begleiten(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ex:
+            m.main(["--vorab", "move-test", "--ausfuehren"])
+        self.assertEqual(ex.exception.code, 2)
+
+    def test_zustandsautomat_luecken_und_widerspruch(self):
+        relay = TestRelayLayout()
+        text = relay.ohne_selektor()
+        for alt, neu in (
+                ("dmarc=pass", "dmarc=pass dmarc=fail"),
+                ("dmarc=pass", "dmarc=pass header.from=other.test"),
+                ("Received-SPF:", "Received-SPF: x\r\nReceived-SPF:"),
+                ("DKIM-Signature:", "Other: x\r\nAuthentication-Results: spf.icloud.com; spf=fail\r\nDKIM-Signature:"),
+                ("X-Test: 7", "Received: from a.test by p00-icloudmta-smtpin-sample"),
+                ("X-Test: 7", "X-Test: 7\r\n" * 40)):
+            with self.subTest(feld=alt):
+                self.assertIn(alt, text)
+                relay.gesperrt(text.replace(alt, neu, 1))
+
+    def test_nur_verknuepfte_apple_hops(self):
+        relay = TestRelayLayout()
+        z = "Received: from p179-mailgateway-smtp-sample by mx.icloud.com\r\nX-Trace: ok\r\n"
+        relay.bestaetigt(z + relay.ohne_selektor())
+        relay.gesperrt(z.replace("p179-", "p180-") + relay.ohne_selektor())
+
+    def test_keine_produktion_im_testmodus(self):
+        with mock.patch.dict(os.environ, {"ICLOUD_MAIL_TESTMODUS": "1", "ICLOUD_MAIL_TESTSERVER": ""}), \
+             mock.patch.object(m, "passwort", side_effect=AssertionError), self.assertRaises(m.Stopp):
+            m.verbinde(None)
+
+    def test_kein_testtransport_aus_umgebungsvariablen(self):
+        with mock.patch.dict(os.environ, {"ICLOUD_MAIL_TESTMODUS": "1", "ICLOUD_MAIL_TESTSERVER": "127.0.0.1:42"}), \
+             mock.patch.object(m, "passwort", side_effect=AssertionError), self.assertRaises(m.Stopp):
+            m.verbinde(None)
+
+    def test_passwortdatei_ist_nur_notloesung(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+                "ICLOUD_APP_PASSWORT": "", "ICLOUD_ALLOW_PASSWORD_FILE": ""}):
+            root = Path(td)
+            p = root/"zugang.json"
+            p.write_text(json.dumps({"icloud_app_passwort": PW}))
+            p.chmod(0o600)
+
+            self.assertEqual(m.passwort(root), PW)
+            alias = root/"alias"
+            os.link(p, alias)
+            with self.assertRaises(m.Stopp):
+                m.passwort(root)
+            p.unlink()
+            p.symlink_to(alias)
+            with self.assertRaises(m.Stopp):
+                m.passwort(root)
+            os.environ["ICLOUD_APP_PASSWORT"] = PW
+            self.assertEqual(m.passwort(root), PW)
+
+
+class TestMoveNachweis(MailTestBasis):
+    def einrichten(self, **kw):
+        self.start(move_capability=False, **kw)
+        self.s.ordner["Gefiltert"] = {"val": 99, "next": 30, "modseq": 1, "attrs": [], "mails": {}}
+        self.s.neu("INBOX", b"real\r\n\r\nnot a test", [r"\Deleted"])
+        self.s.neu("Gefiltert", b"old\r\n\r\nnot a test", [r"\Flagged"])
+        self.protokoll = self.z/"MoveNachweis.json"
+
+    def probe(self):
+        return self.lauf("move-test", "--ausfuehren")
+
+    def befehle(self):
+        return [b for b in self.s.befehle if b.startswith(("APPEND", "UID MOVE"))]
+
+    def header_suchen(self):
+        ordner, erg = None, []
+        for b in self.s.befehle:
+            m_ord = re.fullmatch(r'(?:EXAMINE|SELECT) "([^"]+)"', b)
+            if m_ord:
+                ordner = m_ord[1]
+            elif b.startswith("UID SEARCH HEADER "):
+                erg.append((ordner, b))
+        return erg
+
+    def sauber(self):
+        self.assertFalse(any(re.search(r"\b(CREATE|EXPUNGE|COPY|STORE|CLOSE|DELETE)\b", b)
+                             for b in self.s.befehle))
+        self.assertEqual(self.s.ordner["INBOX"]["mails"][1][1], {r"\Deleted"})
+        self.assertEqual(self.s.ordner["Gefiltert"]["mails"][30][1], {r"\Flagged"})
+
+    def altstand(self, ende=b"\r\n"):
+        # Feste Vorlage aus 2026-12-17.1. Bewusst unabhängig vom neuen Erzeuger.
+        kennung = "abcd1234"*6
+        daten = (f"From: Mail check <check@example.invalid>\r\n"
+                 f"Date: Thu, 17 Dec 2026 06:42:00 +0000\r\n"
+                 f"Message-ID: <{kennung}@example.invalid>\r\n"
+                 f"Subject: Muse MOVE test {kennung}\r\n"
+                 "Auto-Submitted: auto-generated\r\n\r\nIMAP MOVE test.\r\n").encode("ascii")
+        self.assertEqual(len(daten), 286)
+        uid = self.s.neu("Gefiltert", daten + ende, [r"\Seen"])
+        with m.sitzung(self.z) as c:
+            journal = {"format": 1, "bindung": c.move_bindung, "zeit_utc": "2026-12-17T06:42:00+00:00",
+                       "sha256": hashlib.sha256(daten).hexdigest(), "ziel_val": 99, "inbox_val": 1,
+                       "phase": "vor_hinweg", "append_uid": uid}
+        m.schreibe(self.protokoll, journal)
+        self.s.befehle.clear()
+        return journal
+
+    def fortsetzen(self, ausfuehren=False):
+        option = ["--ausfuehren"] if ausfuehren else []
+        return self.lauf("move-test", "--fortsetzen", *option)
+
+    def bleibt_gesperrt(self):
+        vorher, befehle = self.protokoll.read_bytes(), self.befehle()
+        self.assertEqual(self.fortsetzen(), 1, self.aus)
+        self.assertEqual(self.fortsetzen(True), 1, self.aus)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertEqual(self.befehle(), befehle)
+        self.sauber()
+
+    def test_append_ein_zusaetzliches_crlf_nur_am_anfang(self):
+        self.einrichten(append_transform=lambda roh: roh + b"\r\n", kopiere_flags=True)
+        self.assertEqual(self.probe(), 0, self.aus)
+        d = m.lade(self.protokoll, {})
+        roh = self.s.ordner["Gefiltert"]["mails"][32][0]
+        self.assertEqual(len(roh), 288)
+        self.assertEqual(d["sha256"], hashlib.sha256(roh[:-2]).hexdigest())
+        self.assertEqual(d["server_sha256"], hashlib.sha256(roh).hexdigest())
+        self.assertEqual(d["phase"], "bestaetigt")
+        self.assertEqual(self.befehle(), [r'APPEND "Gefiltert" (\Seen) {286}',
+                                         'UID MOVE 31 "INBOX"', 'UID MOVE 2 "Gefiltert"'])
+        self.sauber()
+
+    def test_append_gleiche_laenge_falscher_inhalt(self):
+        self.einrichten(append_transform=lambda roh: roh.replace(b"IMAP MOVE test.", b"IMAP MOVE Test."))
+        self.assertEqual(self.probe(), 1)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"][31][0]), 286)
+        self.assertEqual(len(self.befehle()), 1)
+        self.bleibt_gesperrt()
+
+    def test_append_zwei_zusaetzliche_crlf_und_andere_abweichungen(self):
+        for ende in (b"\r\n\r\n", b"\n", b"\r", b" ", b"\t\r\n", b"\0", b" \n"):
+            with self.subTest(ende=ende):
+                self.einrichten(append_transform=lambda roh: roh + ende)
+                self.assertEqual(self.probe(), 1)
+                self.assertEqual(len(self.befehle()), 1)
+                self.bleibt_gesperrt()
+        self.einrichten(append_transform=lambda roh: roh[:-2])
+        self.assertEqual(self.probe(), 1)
+        self.assertEqual(len(self.befehle()), 1)
+        self.bleibt_gesperrt()
+
+    def test_altstand_lesend_dann_nur_protokollierte_testmail(self):
+        self.einrichten(kopiere_flags=True)
+        d = self.altstand()
+        self.s.neu("Deleted Messages", b"Subject: Alte Testmail\r\n\r\nKein Treffer.")
+        vorher = self.protokoll.read_bytes()
+        self.assertEqual(self.fortsetzen(), 0, self.aus)
+        self.assertIn("Wiederaufnahme geprüft", self.aus)
+        self.assertFalse(any(b.startswith("SELECT") for b in self.s.befehle))
+        erwartete_suche = f'UID SEARCH HEADER Message-ID "<{"abcd1234"*6}@example.invalid>"'
+        self.assertEqual(self.header_suchen(), [("Gefiltert", erwartete_suche), ("INBOX", erwartete_suche)])
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertFalse(self.befehle())
+        self.assertEqual(self.probe(), 1)
+        self.s.move_capability = True
+        self.assertEqual(self.lauf("verbindung"), 1)
+        self.assertFalse(self.befehle())
+        self.assertEqual(self.fortsetzen(True), 0, self.aus)
+        self.assertEqual(self.header_suchen(), [("Gefiltert", erwartete_suche), ("INBOX", erwartete_suche)] * 2)
+        fertig = m.lade(self.protokoll, {})
+        self.assertEqual(fertig["sha256"], d["sha256"])
+        self.assertEqual(fertig["phase"], "bestaetigt")
+        self.assertEqual(fertig["hin"], [1,31,2])
+        self.assertEqual(fertig["zurueck"], [99,2,32])
+        self.assertEqual(self.fortsetzen(True), 0, self.aus)
+        self.assertEqual(self.probe(), 0, self.aus)
+        self.assertEqual(self.befehle(), ['UID MOVE 31 "INBOX"', 'UID MOVE 2 "Gefiltert"'])
+        self.assertEqual(set(self.s.ordner["INBOX"]["mails"]), {1})
+        self.assertEqual(set(self.s.ordner["Gefiltert"]["mails"]), {30,32})
+        self.assertEqual(set(self.s.ordner["Deleted Messages"]["mails"]), {1})
+        self.sauber()
+
+    def test_altstand_ohne_crlf_oder_mit_zwei_crlf_ist_nicht_fortsetzbar(self):
+        for ende in (b"", b"\r\n\r\n"):
+            with self.subTest(ende=ende):
+                self.einrichten()
+                self.altstand(ende)
+                self.bleibt_gesperrt()
+
+    def test_fortsetzen_ohne_journal_nie_append(self):
+        self.einrichten()
+        for aus in (False, True):
+            self.assertEqual(self.fortsetzen(aus), 1)
+            self.assertFalse(self.protokoll.exists())
+            self.assertFalse(self.s.befehle)
+        self.altstand()
+        def verschwunden(b, rest, s, name, aktuell):
+            if b == "LOGIN":
+                self.protokoll.unlink()
+        self.s.hook = verschwunden
+        self.assertEqual(self.fortsetzen(True), 1)
+        self.assertFalse(self.befehle())
+        self.assertFalse(self.protokoll.exists())
+
+    def test_altstand_keine_suche_nach_ersatz_uid(self):
+        self.einrichten()
+        self.altstand()
+        mail = self.s.ordner["Gefiltert"]["mails"].pop(31)
+        self.s.neu("Gefiltert", mail[0], mail[1])
+        self.bleibt_gesperrt()
+        self.assertFalse(any(b.startswith("UID FETCH 32 ") for b in self.s.befehle))
+
+    def test_altstand_doppelte_kennung_in_einem_der_beiden_ordner(self):
+        for ordner in ("INBOX", "Gefiltert"):
+            with self.subTest(ordner=ordner):
+                self.einrichten()
+                self.altstand()
+                roh = self.s.ordner["Gefiltert"]["mails"][31][0]
+                self.s.neu(ordner, roh.replace(b"IMAP MOVE test.", b"Anderer Inhalt."), [r"\Deleted"])
+                self.bleibt_gesperrt()
+
+    def test_altstand_ungueltiger_nachweis(self):
+        self.einrichten()
+        d = self.altstand()
+        for patch in ({"format":True}, {"bindung":"a"*64}, {"append_uid":True}, {"append_uid":0},
+                      {"append_uid":30}, {"inbox_val":True}, {"ziel_val":100}, {"inbox_val":7},
+                      {"sha256":"a"*64}, {"zeit_utc":None}, {"zeit_utc":"2026-13-17T06:42:00+00:00"},
+                      {"phase":"vor_append"}, {"phase":"hinweg_gestartet"}, {"phase":"vor_rueckweg"},
+                      {"hin":[1,31,2]}, {"server_sha256":"a"*64}, {"inbox_uid":2}):
+            with self.subTest(patch=patch):
+                m.schreibe(self.protokoll, d | patch)
+                self.bleibt_gesperrt()
+
+    def test_altstand_fremde_mail_selbst_mit_passender_pruefsumme_blockiert(self):
+        self.einrichten()
+        d = self.altstand()
+        roh = self.s.ordner["Gefiltert"]["mails"][31][0].replace(b"IMAP MOVE test.", b"Andere Mail.")
+        self.s.ordner["Gefiltert"]["mails"][31][0] = roh
+        m.schreibe(self.protokoll, d | {"sha256":m.sha(roh[:-2])})
+        self.bleibt_gesperrt()
+
+    def test_altstand_erneute_pruefung_nach_lesendem_vorlauf(self):
+        for fall in ("INBOX", "Gefiltert", r"\Flagged", r"\Deleted", "Inhalt", "Kopie"):
+            with self.subTest(fall=fall):
+                self.einrichten()
+                self.altstand()
+                vorher = self.protokoll.read_bytes()
+                self.assertEqual(self.fortsetzen(), 0, self.aus)
+                test = self.s.ordner["Gefiltert"]["mails"][31]
+                if fall in ("INBOX", "Gefiltert"):
+                    self.s.ordner[fall]["val"] += 1
+                elif fall == "Inhalt":
+                    test[0] = test[0].replace(b"06:42:00", b"06:42:01")
+                elif fall == "Kopie":
+                    self.s.neu("INBOX", test[0])
+                else:
+                    test[1].add(fall)
+                self.assertEqual(self.fortsetzen(True), 1)
+                self.assertEqual(self.protokoll.read_bytes(), vorher)
+                self.assertFalse(self.befehle())
+                self.sauber()
+
+    def test_altstand_flags_modseq_oder_inhalt_waehrend_pruefung_geaendert(self):
+        for fall in ("modseq", "flags", "inhalt"):
+            def aendern(b, rest, s, name, aktuell):
+                if rest == 'SELECT "Gefiltert"':
+                    test = s.ordner["Gefiltert"]["mails"][31]
+                    if fall == "modseq":
+                        test[3] += 1
+                    elif fall == "flags":
+                        test[1].clear()
+                    else:
+                        test[0] = test[0][:-2]
+            with self.subTest(fall=fall):
+                self.einrichten(hook=aendern)
+                self.altstand()
+                vorher = self.protokoll.read_bytes()
+                self.assertEqual(self.fortsetzen(True), 1)
+                self.assertEqual(self.protokoll.read_bytes(), vorher)
+                self.assertFalse(self.befehle())
+                self.sauber()
+
+    def test_altstand_abbruch_nach_move_nie_nochmal(self):
+        for punkt in ("move_vor", "move_nach"):
+            with self.subTest(punkt=punkt):
+                self.einrichten(abbruch_bei=punkt)
+                self.s.handle_error = lambda *args: None
+                self.altstand()
+                self.assertEqual(self.fortsetzen(True), 1)
+                self.assertEqual(self.befehle(), ['UID MOVE 31 "INBOX"'])
+                self.assertEqual(m.lade(self.protokoll, {})["phase"], "hinweg_gestartet")
+                self.bleibt_gesperrt()
+
+    def test_altstand_keine_schreibfreigabe_bei_journalfehler(self):
+        self.einrichten()
+        self.altstand()
+        vorher = self.protokoll.read_bytes()
+        with mock.patch.object(m, "schreibe", side_effect=OSError("Datenträger voll")):
+            self.assertEqual(self.fortsetzen(True), 1)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertFalse(self.befehle())
+        self.sauber()
+
+    def test_neuer_nachweis_nach_append_vor_move_fortsetzbar(self):
+        for ende in (b"", b"\r\n"):
+            with self.subTest(ende=ende):
+                self.einrichten(append_transform=lambda roh: roh + ende)
+                with mock.patch.object(m, "hole_detail", side_effect=OSError("Netzfehler")):
+                    self.assertEqual(self.probe(), 1)
+                self.assertEqual(m.lade(self.protokoll, {})["phase"], "append_bestaetigt")
+                self.assertEqual(self.probe(), 1)
+                self.assertEqual(self.fortsetzen(), 0, self.aus)
+                self.assertEqual(self.fortsetzen(True), 0, self.aus)
+                self.assertEqual(len(self.befehle()), 3)
+                self.assertEqual(self.befehle()[1:], ['UID MOVE 31 "INBOX"', 'UID MOVE 2 "Gefiltert"'])
+                self.sauber()
+
+    def test_crlf_beim_move_bleibt_verboten(self):
+        for name, uid, anzahl in (("INBOX", 2, 1), ("Gefiltert", 32, 2)):
+            for extra in (True, False):
+                def aendern(b, rest, s, aktuell_name, aktuell):
+                    if rest.startswith(f"UID FETCH {uid} ") and aktuell_name == name:
+                        test = aktuell["mails"][uid]
+                        test[0] = test[0] + b"\r\n" if extra else test[0][:-2]
+                with self.subTest(name=name, extra=extra):
+                    self.einrichten(hook=aendern, append_transform=lambda roh: roh if extra else roh+b"\r\n")
+                    self.assertEqual(self.probe(), 1)
+                    self.assertEqual(len(self.befehle()), anzahl+1)
+                    self.bleibt_gesperrt()
+
+    def test_altstand_quell_uid_nach_move_noch_sichtbar(self):
+        def zurueck(b, rest, s, name, aktuell):
+            if rest == "UID SEARCH UID 31" and name == "Gefiltert":
+                aktuell["mails"][31] = s.ordner["INBOX"]["mails"][2]
+        self.einrichten(hook=zurueck)
+        self.altstand()
+        self.assertEqual(self.fortsetzen(True), 1)
+        self.assertEqual(self.befehle(), ['UID MOVE 31 "INBOX"'])
+        self.bleibt_gesperrt()
+
+    def test_bestaetigter_altnachweis_weiter_gueltig(self):
+        self.einrichten()
+        self.assertEqual(self.probe(), 0, self.aus)
+        d = m.lade(self.protokoll, {})
+        del d["server_sha256"]
+        m.schreibe(self.protokoll, d)
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.assertIn("MOVE=ja", self.aus)
+        self.assertEqual(self.fortsetzen(True), 0, self.aus)
+        self.assertEqual(len(self.befehle()), 3)
+        m.schreibe(self.protokoll, d | {"server_sha256":"ungültig"})
+        self.bleibt_gesperrt()
+
+    def test_altstand_darf_offene_transfers_und_laufsperre_nicht_umgehen(self):
+        self.einrichten()
+        self.altstand()
+        with m.sperre(self.z):
+            self.bleibt_gesperrt()
+        for name, vorgang in (("Verlauf.json", {"transfer":{"phase":"vor_move"}}),
+                              ("Freigaben.json", {"status":"in_arbeit"})):
+            p = self.z/name
+            m.schreibe(p, {"e":vorgang})
+            self.bleibt_gesperrt()
+            p.unlink()
+        self.assertFalse(self.s.befehle)
+
+    def test_modseq_zwischen_ankunft_und_rueckweg_geaendert(self):
+        def aendern(b, rest, s, name, aktuell):
+            if rest == 'SELECT "INBOX"':
+                s.ordner["INBOX"]["mails"][2][3] += 1
+        self.einrichten(hook=aendern)
+        self.altstand()
+        self.assertEqual(self.fortsetzen(True), 1)
+        self.assertEqual(self.befehle(), ['UID MOVE 31 "INBOX"'])
+        self.assertEqual(m.lade(self.protokoll, {})["phase"], "vor_rueckweg")
+        self.bleibt_gesperrt()
+
+    def test_altstand_suche_muss_genau_eine_eindeutige_antwort_liefern(self):
+        self.einrichten()
+        self.altstand()
+        for ordner, antwort in (("Gefiltert", []), ("Gefiltert", ["31 31"]), ("Gefiltert", ["30"]),
+                                ("Gefiltert", ["31","31"]), ("INBOX", ["", ""]),
+                                ("INBOX", ["?"]), ("INBOX", ["2"])):
+            with self.subTest(ordner=ordner, antwort=antwort):
+                self.s.header_antwort = {ordner:antwort}
+                self.bleibt_gesperrt()
+        # iCloud sendet bei null Treffern keine SEARCH-Zeile. Das ist eine leere INBOX, kein Fehler.
+        self.s.header_antwort = {"INBOX": []}
+        vorher = self.protokoll.read_bytes()
+        self.assertEqual(self.fortsetzen(), 0, self.aus)
+        self.assertIn("Wiederaufnahme geprüft", self.aus)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+
+    def test_altstand_sperrt_unsichere_datei_und_doppelte_json_schluessel(self):
+        self.einrichten()
+        self.altstand()
+        p = self.protokoll
+        p.chmod(0o644)
+        self.bleibt_gesperrt()
+        p.chmod(0o600)
+        alias = self.z / "Alias"
+        os.link(p, alias)
+        self.bleibt_gesperrt()
+        p.unlink()
+        p.symlink_to(alias)
+        self.bleibt_gesperrt()
+        p.unlink()
+        alias.rename(p)
+        p.write_text('{"append_uid": 30, ' + p.read_text()[1:])
+        self.bleibt_gesperrt()
+
+
+    def test_vorschau_keine_verbindung_kein_zustand(self):
+        self.einrichten()
+        self.assertEqual(self.lauf("move-test"), 0)
+        self.assertFalse(self.s.befehle)
+        self.assertFalse(self.protokoll.exists())
+        self.assertFalse((self.z/"Profil.json").exists())
+        self.assertIn("Testmail", self.aus)
+
+    def test_nachweis_ohne_capability_keine_wiederholung(self):
+        self.einrichten(kopiere_flags=True)
+        self.assertEqual(self.probe(), 0, self.aus)
+        d = m.lade(self.protokoll, {})
+        self.assertEqual((d["phase"], d["hin"], d["zurueck"]), ("bestaetigt", [1,31,2], [99,2,32]))
+        self.assertEqual(self.protokoll.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(set(self.s.ordner["INBOX"]["mails"]), {1})
+        self.assertEqual(set(self.s.ordner["Gefiltert"]["mails"]), {30,32})
+        self.assertEqual(self.probe(), 0)
+        self.assertEqual(self.lauf("verbindung"), 0)
+        self.assertIn("MOVE=ja", self.aus)
+        self.assertIn("Selbsttest", self.aus)
+        self.assertEqual(self.befehle()[1:], ['UID MOVE 31 "INBOX"', 'UID MOVE 2 "Gefiltert"'])
+        self.sauber()
+
+    def test_nachweis_schaltet_gebundenen_transfer_frei(self):
+        self.einrichten(iscream=True)
+        self.assertEqual(self.probe(), 0, self.aus)
+        self.sauber()
+        # N1: Fremde \Deleted-Mail in INBOX sperrt das reguläre Verschieben bewusst;
+        # hier nur für den Nachweis-Transfer-Test das Test-Flag aus INBOX entfernen.
+        self.s.ordner["INBOX"]["mails"][1][1].discard(r"\Deleted")
+        self.s.neu("INBOX", TestDirekteAppleMail.beispiel().encode())
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e = next(e for e in self.liste() if e["uid"] == 3)
+        self.assertEqual(self.entscheide((e, "aussortieren", "newsletter")), 0, self.aus)
+        self.assertEqual(self.lauf("verschieben", "--nur-instanz", e["instanz_id"], "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.befehle()[-1], 'UID MOVE 3 "Gefiltert"')
+        self.assertEqual(len(self.befehle()), 4)
+        self.assertFalse(any(re.search(r"\b(CREATE|EXPUNGE|COPY|STORE|CLOSE|DELETE)\b", b) for b in self.s.befehle))
+        self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+        self.assertEqual(self.s.ordner["Gefiltert"]["mails"][30][1], {r"\Flagged"})
+
+    def test_defekter_nachweis_auch_bei_spaeterer_capability_gesperrt(self):
+        self.einrichten()
+        self.assertEqual(self.probe(), 0, self.aus)
+        d = m.lade(self.protokoll, {})
+        self.s.move_capability = True
+        for daten in ({"phase":"vor_append"}, {"bindung":"a"*64}, {"inbox_uid":True},
+                      {"hin":[1,31,12]}, {"hin":[True,31,2]}, {"format":2}, {"sha256":"?"}):
+            m.schreibe(self.protokoll, d | daten)
+            self.assertEqual(self.probe(), 1)
+            self.assertEqual(self.lauf("verbindung"), 1)
+        self.assertEqual(len(self.befehle()), 3)
+        self.sauber()
+
+    def test_keine_probe_bei_fluechtigen_uids(self):
+        self.einrichten()
+        self.s.unstable = True
+        self.assertEqual(self.probe(), 1)
+        self.assertFalse(self.befehle())
+
+    def test_move_nachweis_nur_am_getesteten_endpunkt(self):
+        self.einrichten()
+        self.assertEqual(self.probe(), 0, self.aus)
+        with m.sitzung(self.z) as c:
+            self.assertTrue(m.hat_move(c))
+            c.move_bindung = m.sha(b"other-server")
+            with self.assertRaises(m.Stopp):
+                m.hat_move(c)
+        self.assertEqual(len(self.befehle()), 3)
+        self.sauber()
+
+    def test_testmail_ohne_flags_oder_mit_modseq_wechsel(self):
+        def aendern(b, rest, s, name, aktuell):
+            if rest.startswith("UID FETCH 31 ") and name == "Gefiltert":
+                aktuell["mails"][31][3] += 1
+        for kwargs in ({"ohne_flags":True},{"hook":aendern}):
+            with self.subTest(kw=kwargs):
+                self.einrichten(**kwargs)
+                self.assertEqual(self.probe(), 1)
+                self.assertEqual(len(self.befehle()), 1)
+                self.sauber()
+
+    def test_uidvalidity_nach_erfolg_geaendert(self):
+        self.einrichten()
+        self.assertEqual(self.probe(), 0, self.aus)
+        self.s.ordner["Gefiltert"]["val"] += 1
+        self.assertEqual(self.lauf("verbindung"), 1)
+        self.assertEqual(self.probe(), 1)
+        self.assertEqual(len(self.befehle()), 3)
+        self.sauber()
+
+    def test_kein_append_bei_offenem_transfer(self):
+        self.einrichten()
+        self.assertEqual(self.lauf("verbindung"), 0)
+        for datei in ("Verlauf.json", "Freigaben.json"):
+            p = self.z/datei
+            m.schreibe(p, {"e": {"status":"in_arbeit"}})
+            self.assertEqual(self.probe(), 1)
+            p.unlink()
+        self.assertFalse(self.befehle())
+
+    def test_kein_append_bei_ungeeignetem_ziel(self):
+        self.einrichten()
+        self.s.ordner["Gefiltert"]["attrs"] = [r"\Trash"]
+        self.assertEqual(self.probe(), 1)
+        self.s.ordner.pop("Gefiltert")
+        self.assertEqual(self.probe(), 1)
+        self.assertFalse(self.befehle())
+        self.assertFalse(any(b.startswith("CREATE") for b in self.s.befehle))
+
+    def test_fehlende_falsche_und_mehrdeutige_appenduid(self):
+        for response in ("", "[APPENDUID 99 30]", "[APPENDUID 99 31:32]", "[APPENDUID 99 4294967296]",
+                         "[APPENDUID 98 31]", "[APPENDUID 99 0]"):
+            with self.subTest(response=response):
+                self.einrichten()
+                self.s.append_response = response
+                self.assertEqual(self.probe(), 1, self.aus)
+                self.assertEqual(self.probe(), 1)
+                self.assertEqual(len(self.befehle()), 1)
+                self.sauber()
+
+    def test_fehler_nach_erstem_move_blockiert_folgeaktionen(self):
+        for kwargs in ({"copyuid_senden":False}, {"falsche_copyuid_src":True}, {"kopie_kaputt":True},
+                       {"move":False}):
+            with self.subTest(kw=kwargs):
+                self.einrichten(**kwargs)
+                self.assertEqual(self.probe(), 1)
+                self.assertEqual(self.probe(), 1)
+                self.assertEqual(len(self.befehle()), 2)
+                self.assertEqual(m.lade(self.protokoll, {})["phase"], "hinweg_gestartet")
+                self.sauber()
+
+    def test_keine_rueckbewegung_nach_markierung(self):
+        def markieren(b, rest, s, name, aktuell):
+            if rest.startswith("UID FETCH 2 ") and name == "INBOX":
+                aktuell["mails"][2][1].add(r"\Flagged")
+        self.einrichten(hook=markieren)
+        self.assertEqual(self.probe(), 1)
+        self.assertEqual(len(self.befehle()), 2)
+        self.sauber()
+
+    def test_nachweis_erst_nach_beiden_copyuids(self):
+        def rueckweg(b, rest, s, name, aktuell):
+            if rest.startswith("UID MOVE") and name == "INBOX":
+                s.copyuid_senden = False
+        self.einrichten(hook=rueckweg)
+        self.assertEqual(self.probe(), 1)
+        self.assertEqual(self.probe(), 1)
+        self.assertEqual(len(self.befehle()), 3)
+        self.assertEqual(m.lade(self.protokoll, {})["phase"], "vor_rueckweg")
+        self.sauber()
+
+    def test_abbruch_vor_jedem_schreibschritt(self):
+        for punkt in ("APPEND", 'UID MOVE 31 "INBOX"', 'UID MOVE 2 "Gefiltert"'):
+            def abbruch(b, rest, s, name, aktuell):
+                if rest.startswith(punkt):
+                    raise OSError("Abbruch")
+            with self.subTest(punkt=punkt):
+                self.einrichten(hook=abbruch)
+                self.s.handle_error = lambda *args: None
+                self.assertEqual(self.probe(), 1)
+                vorher = self.befehle()
+                self.assertEqual(self.probe(), 1)
+                self.assertEqual(self.befehle(), vorher)
+                self.sauber()
+
+    def test_fake_server_exakte_message_id_suche_gegenprobe(self):
+        self.einrichten()
+        self.altstand()
+        k = "abcd1234" * 6
+        self.s.neu("Gefiltert", f"From: A <a@x.test>\r\nSubject: Muse MOVE test {k}\r\nMessage-ID: <other@example.invalid>\r\n\r\nText\r\n".encode("ascii"))
+        self.s.neu("Gefiltert", f"From: A <a@x.test>\r\nSubject: Andere Domain\r\nMessage-ID: <{k}@other.invalid>\r\n\r\nText\r\n".encode("ascii"))
+        self.s.neu("Gefiltert", f"From: A <a@x.test>\r\nSubject: Nur Body\r\nMessage-ID: <body@example.invalid>\r\n\r\nMessage-ID: <{k}@example.invalid>\r\n".encode("ascii"))
+        self.s.neu("Gefiltert", f"From: A <a@x.test>\r\nSubject: Laenger\r\nMessage-ID: <{k}@example.invalid> extra\r\n\r\nText\r\n".encode("ascii"))
+        self.s.neu("Gefiltert", f"From: A <a@x.test>\r\nSubject: Laenger Domain\r\nMessage-ID: <{k}@example.invalid.other>\r\n\r\nText\r\n".encode("ascii"))
+        with m.sitzung(self.z) as c:
+            o = m.ordnerliste(c)
+            m.oeffne(c, o, "Gefiltert")
+            self.assertEqual(c.uid("SEARCH", "HEADER", "Message-ID", m.zitat(k.encode("ascii"))), ("OK", [b""]))
+            self.assertEqual(c.uid("SEARCH", "HEADER", "Message-ID", m.zitat(f"{k}@example.invalid".encode("ascii"))), ("OK", [b""]))
+            self.assertEqual(c.uid("SEARCH", "HEADER", "Message-ID", m.zitat(f"<{k}@example.invalid>".encode("ascii"))), ("OK", [b"31"]))
+
+    def test_altstand_fremde_mails_mit_kennung_stoeren_wiederaufnahme_nicht(self):
+        self.einrichten(kopiere_flags=True)
+        d = self.altstand()
+        k = "abcd1234" * 6
+        fremde = [
+            f"From: A <a@x.test>\r\nSubject: Muse MOVE test {k}\r\nMessage-ID: <subj@example.invalid>\r\n\r\nText\r\n",
+            f"From: A <a@x.test>\r\nSubject: Andere Domain\r\nMessage-ID: <{k}@other.invalid>\r\n\r\nText\r\n",
+            f"From: A <a@x.test>\r\nSubject: Nur Body\r\nMessage-ID: <body@example.invalid>\r\n\r\nMessage-ID: <{k}@example.invalid>\r\n",
+            f"From: A <a@x.test>\r\nSubject: Laenger 1\r\nMessage-ID: <{k}@example.invalid> extra\r\n\r\nText\r\n",
+            f"From: A <a@x.test>\r\nSubject: Laenger 2\r\nMessage-ID: <{k}@example.invalid.evil>\r\n\r\nText\r\n",
+            f"From: A <a@x.test>\r\nSubject: Prefix\r\nMessage-ID: <x{k}@example.invalid>\r\n\r\nText\r\n",
+        ]
+        for ordner in ("Gefiltert", "INBOX"):
+            for roh in fremde:
+                self.s.neu(ordner, roh.encode("ascii"))
+        erwartete_suche = f'UID SEARCH HEADER Message-ID "<{k}@example.invalid>"'
+        vorher = self.protokoll.read_bytes()
+        self.assertEqual(self.fortsetzen(), 0, self.aus)
+        self.assertIn("Wiederaufnahme geprüft", self.aus)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertFalse(any(b.startswith("SELECT") for b in self.s.befehle))
+        self.assertFalse(self.befehle())
+        self.assertEqual(self.header_suchen(), [("Gefiltert", erwartete_suche), ("INBOX", erwartete_suche)])
+        self.assertEqual(self.fortsetzen(True), 0, self.aus)
+        fertig = m.lade(self.protokoll, {})
+        self.assertEqual(fertig["sha256"], d["sha256"])
+        self.assertEqual(fertig["phase"], "bestaetigt")
+        self.assertEqual(self.befehle(), ['UID MOVE 31 "INBOX"', f'UID MOVE {fertig["inbox_uid"]} "Gefiltert"'])
+        self.assertEqual(self.header_suchen(), [("Gefiltert", erwartete_suche), ("INBOX", erwartete_suche)] * 2)
+        self.assertEqual(self.fortsetzen(True), 0, self.aus)
+        self.assertEqual(len(self.befehle()), 2)
+        self.sauber()
+
+    def test_altstand_exakte_message_id_duplikat_und_fehlende_uid_blockieren(self):
+        k = "abcd1234" * 6
+        duplikat = f"From: A <a@x.test>\r\nSubject: Zweite Mail\r\nMessage-ID: <{k}@example.invalid>\r\n\r\nAnders\r\n".encode("ascii")
+        for ordner in ("Gefiltert", "INBOX"):
+            with self.subTest(ordner=ordner):
+                self.einrichten()
+                self.altstand()
+                self.s.neu(ordner, duplikat, [r"\Deleted"])
+                self.bleibt_gesperrt()
+        self.einrichten()
+        self.altstand()
+        self.s.ordner["Gefiltert"]["mails"].pop(31)
+        self.bleibt_gesperrt()
+        for ordner, antwort in (("Gefiltert", ["31 32"]), ("Gefiltert", ["abc"]), ("Gefiltert", ["31", ""]),
+                                ("Gefiltert", [""]), ("INBOX", ["2"])):
+            with self.subTest(ordner=ordner, antwort=antwort):
+                self.einrichten()
+                self.altstand()
+                self.s.header_antwort = {ordner: antwort}
+                self.bleibt_gesperrt()
+        self.einrichten()
+        self.altstand()
+        vorher = self.protokoll.read_bytes()
+        self.assertEqual(self.fortsetzen(), 0, self.aus)
+        self.s.neu("Gefiltert", duplikat)
+        self.assertEqual(self.fortsetzen(True), 1)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertFalse(self.befehle())
+        self.sauber()
+
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

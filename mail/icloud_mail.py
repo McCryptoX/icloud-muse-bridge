@@ -1,0 +1,3412 @@
+#!/usr/bin/env python3
+"""iCloud Mail per IMAP für einen persönlichen KI-Assistenten (z. B. Muse): lesen, aussortieren, Newsletter-Abmeldungen überwachen.
+
+Nur iCloud. Kein Gmail, kein Versand. Nur Python-Standardbibliothek (Python 3.12).
+
+Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zustand):
+  --vorab                        Headerbeispiele lokal prüfen, ohne Konto oder Zustand
+  move-test [--ausfuehren]       neue synthetische Probe nur nach ausdrücklicher Freigabe
+  move-test --fortsetzen [--ausfuehren]   vorhandene Testmail prüfen, optional Hin- und Rückweg ausführen
+  bestand / bestand-hash         Connector-Seiten prüfen und Download-Hashes an eine Version binden
+  verbindung                     Anmeldung testen, Ordner, Anzahl und MOVE/UIDPLUS-Fähigkeit anzeigen (nur lesend)
+  pruefen [--max 60]             neue Mails aus INBOX und Junk vollständig lesen -> zustand/Pruefliste.json
+  lesen --ordner O --uid N [--anhaenge ORDNER]      eine Mail vollständig ausgeben (Text, HTML, Anhänge)
+  suchen [--ordner O] [--von X] [--betreff X] [--text X] [--seit JJJJ-MM-TT] [--max 50]  (--max 0 = alle)
+  entscheiden --datei D          Entscheidungen zur Prüfliste übernehmen
+  korrigieren --ordner O --uid N --entscheidung E --art A --grund G   Entscheidung nachträglich korrigieren
+  anhaenge-offen                 behaltene Mails, deren Anhänge noch nicht bearbeitet sind
+  anhaenge --ordner O --uid N [--bestand LISTE.json]   Anhänge einer Mail bereitlegen und auf Duplikate prüfen
+  dropbox-hash --datei DATEI     Größe und Dropbox-Hash eines frischen Downloads berechnen
+  anhang-fertig --datei D [--rueckdownload DATEI]   Ergebnis je Anhang festhalten; "abgelegt" nur bei passender Dropbox-Prüfsumme
+  verschieben [--nur-instanz ID] [--ausfuehren]  aussortierte Mails nach "Gefiltert" verschieben
+  zurueckholen --uid N [--ausfuehren --freigabe ID]  eine Mail von "Gefiltert" zurück in die INBOX
+  retten --uid N [--ausfuehren --freigabe ID]        eine Mail aus "Junk" in die INBOX retten
+  abmelden --ordner O --uid N [--ausfuehren --freigabe ID]  One-Click-Abmeldung (RFC 8058); nur auf ausdrücklichen Zuruf
+  abmeldung-eintragen --datei D  Abmeldung eintragen, die im Browser oder durch den Nutzer erfolgt ist
+  abmeldungen [--frist 14]       prüfen, ob trotz Abmeldung Werbung kommt -> zustand/Abmeldebericht.md/.json
+
+Sicherheit:
+- Gelesen wird ausschließlich mit BODY.PEEK; der Gelesen-Status bleibt unverändert.
+- Verschoben wird nur zwischen INBOX/Junk und "Gefiltert" (bzw. zurück in die INBOX) per UID MOVE.
+  Kein COPY, STORE, CLOSE oder EXPUNGE zum Verschieben.
+- Der Papierkorb wird nie geleert. Markierte (\\Flagged), gelöschte (\\Deleted) und auffällige Mails bleiben liegen.
+- Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
+  Es wird nie ausgegeben oder protokolliert.
+Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
+import argparse, base64, binascii, contextlib, datetime as dt, email, email.policy, email.utils, fcntl, hashlib, html, http.client
+import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, urllib.parse
+from html.parser import HTMLParser
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import bestand as inventar
+
+VERSION = "2026-12-17.9"
+AENDERUNGEN = """2026-12-17.9
+  Persönliche Werte nicht mehr im Code: Konto, Name, immer_behalten und dropbox_ausschluss
+  kommen aus zustand/einstellungen.json (Vorlage einstellungen.example.json) oder ICLOUD_KONTO.
+  Ohne eingerichtetes Konto keine Anmeldung. Verhalten sonst unverändert.
+2026-12-17.8
+  M1: Automatisches Zurücklegen beim Aussortieren journalisiert vor_ruecklegen/ruecklegen_bestaetigt und endet als zurueckgelegt ohne Transferrest.
+  M2/N2: retten und zurueckholen erlauben \\Flagged vorab und legen bei Markierung nicht zurück.
+  M4: One-Click-POST nutzt bei gesetztem https_proxy den CONNECT-Tunnel an die geprüfte IP und unterscheidet nicht_gesendet/unklar inkl. abmelden --klaeren.
+  R1–R3: \\Deleted-Übersprünge bleiben offen; geprüfte Nicht-Verschiebungen setzen Freigaben auf abgebrochen; Quellalarm behält wahren Zielstatus und verbraucht Freigabe.
+2026-12-17.7
+  N1: Vor jedem regulären MOVE und Zurücklegen Prüfung auf fremde \\Deleted-Mails im Quellordner.
+  Quellbestands-Nachkontrolle nach MOVE stoppt den laufenden Durchgang bei unerwartet fehlender UID.
+  verbindung zeigt \\Deleted-Anzahlen je überwachtem Ordner; verschieben meldet Übersprünge je Ordner.
+2026-12-17.6
+  abmeldungen lädt zuerst nur Kopfzeilen und die ganze Mail nur bei passendem Absender oder List-ID.
+2026-12-17.5
+  Leere UID SEARCH ohne SEARCH-Zeile (iCloud, imaplib [None]) gilt als „kein Treffer“.
+  Betrifft Wiederaufnahme, Quellprüfung nach jedem Test-MOVE, Sperre vor APPEND und Selbstprüfung.
+  Quellprüfung nach dem Test-MOVE zusätzlich per UID FETCH.
+2026-12-17.4
+  Gleiche COPYUID-, APPENDUID- und UIDVALIDITY-Angaben zählen als eine. Abweichende sperren weiterhin.
+  \\Recent gilt nicht mehr als Änderung einer Mail. Alle anderen Flags und MODSEQ bleiben Pflicht.
+  move-test --ausfuehren sucht vor jedem APPEND lesend in allen Ordnern nach einer früheren Testmail.
+  move-test --fortsetzen meldet lesend, ob diese Suche die vorhandene Testmail findet.
+  test_icloud_realistisch.py mitinstallieren.
+2026-12-17.3
+  move-test --fortsetzen sucht die Testmail über die vollständige Message-ID (<Kennung@example.invalid>).
+2026-12-17.2
+  Nur bei APPEND der Testmail ist ein zusätzliches CRLF am Ende zulässig.
+  move-test --fortsetzen prüft die vorhandene Testmail lesend. Nie ein zweites APPEND.
+  Nur mit zusätzlichem --ausfuehren werden beide Test-MOVEs versucht.
+2026-12-17.1
+  --vorab prüft sechs Headerfälle offline. header_fixtures.json und bestand.py mitinstallieren.
+  UID MOVE braucht CAPABILITY oder einen eigenen erfolgreichen move-test.
+  Keine Übernahme früherer Server-Ausnahmen. Bestehende Journale aufbewahren.
+  Bestandsformat v1 prüft ID und Revision für nachgeladene Hashes.
+  Bei einer Einzelaktion die instanz_id vor der Entscheidung aus der Prüfliste sichern.
+2026-12-16.7
+  Direkte iCloud-Zustellung mit eindeutiger DKIM-Zuordnung ohne header.s.
+"""
+# Persönliche Einstellungen kommen aus zustand/einstellungen.json (siehe
+# einstellungen.example.json) bzw. ICLOUD_KONTO. Die Werte hier sind neutrale Vorgaben.
+KONTO = "name@example.invalid"
+NUTZER = "Nutzer"  # Name in Meldungen, z. B. "wartet auf <Name>"
+HOST, PORT = "imap.mail.me.com", 993
+ZIEL = "Gefiltert"
+QUELLEN = ("INBOX", "Junk")
+UEBERWACHT = ("INBOX", "Junk", ZIEL, "Deleted Messages")
+MAX_VERSCHIEBEN = 20
+TEXT_LIMIT = 6000
+BERLIN = ZoneInfo("Europe/Berlin")
+WERBUNG = {"werbung", "newsletter", "umfrage", "gewinnspiel", "social"}
+BEHALTEN_ARTEN = {"persoenlich", "rechnung", "beleg", "bestellung", "vertrag", "frist",
+                  "behoerde", "sicherheit", "konto", "vorgang"}
+ARTEN = WERBUNG | BEHALTEN_ARTEN | {"code", "spam", "sonstiges"}
+PUBLIC_SUFFIX_2 = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp",
+    "com.br", "net.br", "org.br", "co.nz", "net.nz", "org.nz", "co.za", "org.za",
+    "co.at", "or.at", "gv.at", "ac.at", "com.tr", "net.tr", "org.tr", "com.mx",
+    "co.in", "net.in", "org.in", "com.cn", "net.cn", "org.cn", "co.kr", "or.kr",
+    "com.sg", "com.hk", "co.il", "org.il", "com.es", "nom.es", "org.es",
+    "com.pl", "net.pl", "org.pl", "com.ar", "com.tw", "org.tw", "net.tw", "idv.tw",
+    "com.ua", "co.th", "co.id", "web.id", "com.my", "com.ph", "com.vn", "com.eg", "com.sa",
+}
+_GENERIC_2LD = {
+    "co", "com", "org", "net", "gov", "edu", "ac", "mil", "sch", "gob", "gv",
+    "or", "ne", "go", "ed", "gr", "ad", "lg", "id", "nom", "ltd", "plc", "ind", "gen", "biz", "info", "web",
+}
+# Absender-Domains (Bestandteile), die nie aussortiert werden. Einstellbar über "immer_behalten".
+IMMER_BEHALTEN_STANDARD = ("elster", "finanzamt", "finanzverwaltung")
+
+
+def _behalten_muster(namen):
+    teile = "|".join(re.escape(str(n).strip().lower()) for n in namen if str(n).strip())
+    return re.compile(rf"(^|[.\-])({teile})([.\-]|$)") if teile else re.compile(r"(?!)")
+
+
+IMMER_BEHALTEN = _behalten_muster(IMMER_BEHALTEN_STANDARD)
+APPLE_AUTH_HOSTS = ("icloud.com", "me.com", "apple.com")
+_TEST_TRANSPORT = None  # Nur die lokale Testsuite setzt eine Testverbindung ein.
+imaplib._MAXLINE = max(imaplib._MAXLINE, 10_000_000)
+
+
+class Stopp(Exception):
+    pass
+
+
+# ---------- Dateien ----------
+def lade(pfad, ersatz):
+    if pfad.is_symlink():
+        raise Stopp("Symlink im Zustand nicht zulässig.")
+    return inventar.read(pfad) if pfad.exists() else ersatz
+
+
+def schreibe(pfad, inhalt):
+    """Atomar schreiben, damit ein Abbruch nie eine halbe Zustandsdatei hinterlässt."""
+    daten = inhalt if isinstance(inhalt, str) else json.dumps(inhalt, ensure_ascii=False, indent=1)
+    fd, tmp = tempfile.mkstemp(dir=pfad.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
+            f.write(daten)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, pfad)
+        # Auch den neuen Verzeichniseintrag vor dem nächsten IMAP-Schritt sichern.
+        parent = os.open(pfad.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+@contextlib.contextmanager
+def sperre(zustand):
+    with os.fdopen(os.open(zustand / "lauf.sperre", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stopp("Ein anderer Lauf ist bereits aktiv. Nichts geändert.")
+        yield
+
+
+def einstellungen_anwenden(daten):
+    """Übernimmt persönliche Einstellungen (Konto, Name, Schutzlisten)."""
+    global KONTO, NUTZER, IMMER_BEHALTEN, _DROPBOX
+    if not isinstance(daten, dict):
+        raise Stopp("einstellungen.json muss ein JSON-Objekt sein.")
+    if daten.get("konto"):
+        KONTO = str(daten["konto"]).strip()
+    if daten.get("name"):
+        NUTZER = str(daten["name"]).strip()
+    if "immer_behalten" in daten:
+        if not isinstance(daten["immer_behalten"], list):
+            raise Stopp("immer_behalten muss eine Liste sein.")
+        IMMER_BEHALTEN = _behalten_muster(daten["immer_behalten"])
+    if "dropbox_ausschluss" in daten:
+        liste = daten["dropbox_ausschluss"]
+        if not isinstance(liste, list) or not all(isinstance(x, list) for x in liste):
+            raise Stopp("dropbox_ausschluss muss eine Liste von Pfadlisten sein.")
+        _DROPBOX = _dropbox_spec(liste)
+
+
+def einstellungen_laden(zustand):
+    """zustand/einstellungen.json (optional) und ICLOUD_KONTO übernehmen."""
+    pfad = zustand / "einstellungen.json"
+    if pfad.is_symlink():
+        raise Stopp("einstellungen.json darf kein Symlink sein.")
+    if pfad.is_file():
+        try:
+            einstellungen_anwenden(json.loads(pfad.read_text(encoding="utf-8")))
+        except ValueError:
+            raise Stopp("einstellungen.json ist kein gültiges JSON.") from None
+    if os.environ.get("ICLOUD_KONTO"):
+        einstellungen_anwenden({"konto": os.environ["ICLOUD_KONTO"]})
+
+
+def passwort(zustand):
+    wert = os.environ.get("ICLOUD_APP_PASSWORT", "")
+    if not wert:
+        pfad = zustand / "zugang.json"
+        if pfad.is_symlink() or not pfad.is_file():
+            raise Stopp("Kein App-Passwort. ICLOUD_APP_PASSWORT setzen.")
+        with os.fdopen(os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            info = os.fstat(f.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 4096):
+                raise Stopp("Nur eine eigene reguläre zugang.json ohne weitere Links und mit Rechten 600 ist zulässig.")
+            wert = json.load(f).get("icloud_app_passwort")
+    if not isinstance(wert, str):
+        raise Stopp("Ungültiges App-Passwort.")
+    wert = re.sub(r"\s", "", wert)
+    if not re.fullmatch(r"[A-Za-z0-9-]{16,19}", wert):
+        raise Stopp("Erwartet wird ein app-spezifisches Passwort (16 bis 19 Zeichen), nicht das Apple-ID-Kennwort.")
+    return wert
+
+
+# ---------- Verlauf-Helfer (kompatibel zu Alt-Keys sha256 und neuen instanz_id-Keys) ----------
+def instanz_id(ordner, val, uid, h):
+    return f"{ordner}|{val}|{uid}|{h}"
+
+
+def verlauf_hash(key, eintrag=None):
+    if eintrag and isinstance(eintrag, dict) and eintrag.get("sha256"):
+        return eintrag["sha256"]
+    if "|" in key:
+        return key.rsplit("|", 1)[-1]
+    return key
+
+
+def verlauf_altbestand_hashes(verlauf):
+    """Nur echte Altbestand-/Legacy-Einträge (Schlüssel ohne '|'), keine neuen Instanz-Schlüssel."""
+    return {verlauf_hash(k, v) for k, v in verlauf.items() if "|" not in k}
+
+
+def verlauf_nach_instanz_oder_hash(verlauf, ordner, val, uid, h, allow_legacy_hash=True):
+    iid = instanz_id(ordner, val, uid, h)
+    if iid in verlauf:
+        return iid, verlauf[iid]
+    for k, v in verlauf.items():
+        if v.get("ordner") == ordner and v.get("uidvalidity") == val and v.get("uid") == uid and verlauf_hash(k, v) == h:
+            return k, v
+    if allow_legacy_hash and h in verlauf and not any(k in verlauf[h] for k in ("ordner", "uidvalidity", "uid")):
+        return h, verlauf[h]
+    return None, None
+
+
+# ---------- Verbindung ----------
+def _connect_ziel(host, port):
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+def _tunnel(host, port, timeout):
+    """In Muse ist IMAP nur über den HTTP-CONNECT-Tunnel des Egress-Proxys erreichbar, sonst direkt."""
+    proxy_raw = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or ""
+    if not proxy_raw:
+        return socket.create_connection((host, port), timeout=timeout)
+    proxy = urllib.parse.urlparse(proxy_raw)
+    if not proxy.hostname:
+        raise Stopp("Proxy-Adresse ist ungültig.")
+    scheme = (proxy.scheme or "http").lower()
+    if scheme not in ("http", "https"):
+        raise Stopp(f"Nicht unterstütztes Proxy-Schema: {scheme}")
+    default_port = 443 if scheme == "https" else 3128
+    s = socket.create_connection((proxy.hostname, proxy.port or default_port), timeout=timeout)
+    if scheme == "https":
+        s = ssl.create_default_context().wrap_socket(s, server_hostname=proxy.hostname)
+    auth = ""
+    if proxy.username:
+        roh = f"{urllib.parse.unquote(proxy.username)}:{urllib.parse.unquote(proxy.password or '')}"
+        auth = f"Proxy-Authorization: Basic {base64.b64encode(roh.encode()).decode()}\r\n"
+    ziel = _connect_ziel(host, port)
+    try:
+        s.sendall(f"CONNECT {ziel} HTTP/1.1\r\nHost: {ziel}\r\n{auth}\r\n".encode())
+        antwort = bytearray()
+        while not antwort.endswith(b"\r\n\r\n"):
+            teil = s.recv(1)
+            if not teil or len(antwort) >= 65536:
+                raise Stopp("Proxy-Antwort unvollständig oder zu lang.")
+            antwort.extend(teil)
+        status = antwort.split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or status[0] not in (b"HTTP/1.0", b"HTTP/1.1") or status[1] != b"200":
+            raise Stopp("Proxy-Tunnel abgelehnt. Freigabe „Direkte Netzwerkprotokolle“ in Muse prüfen.")
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
+class _TLSImTunnel:
+    """Inneres IMAP-TLS über einen bereits verschlüsselten CONNECT-Socket."""
+    def __init__(self, transport, ctx, host):
+        super().__init__()
+        self.transport = transport
+        self.ein, self.aus = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = ctx.wrap_bio(self.ein, self.aus, server_hostname=host)
+        self._aufruf(self.tls.do_handshake)
+
+    def _senden(self):
+        while self.aus.pending:
+            self.transport.sendall(self.aus.read())
+
+    def _aufruf(self, fn, *args):
+        while True:
+            try:
+                ergebnis = fn(*args)
+            except ssl.SSLWantReadError:
+                self._senden()
+                block = self.transport.recv(65536)
+                if not block:
+                    raise ssl.SSLEOFError("Proxy-Tunnel geschlossen")
+                self.ein.write(block)
+            except ssl.SSLWantWriteError:
+                self._senden()
+            else:
+                self._senden()
+                return ergebnis
+
+    def readinto(self, buf):
+        return self._aufruf(self.tls.read, len(buf), buf)
+
+    def makefile(self, mode, buffering=-1):
+        if mode != "rb":
+            raise ValueError(mode)
+        tunnel = self
+
+        class Leser(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, buf):
+                return tunnel.readinto(buf)
+        return io.BufferedReader(Leser())
+
+    def settimeout(self, timeout):
+        self.transport.settimeout(timeout)
+
+    def sendall(self, daten):
+        rest = memoryview(daten)
+        while rest:
+            rest = rest[self._aufruf(self.tls.write, rest):]
+
+    def shutdown(self, how):
+        self.transport.shutdown(how)
+
+    def close(self):
+        self.transport.close()
+
+
+class TunnelIMAP(imaplib.IMAP4_SSL):
+    def _create_socket(self, timeout):
+        sock = _tunnel(self.host, self.port, timeout)
+        try:
+            if isinstance(sock, ssl.SSLSocket):
+                return _TLSImTunnel(sock, self.ssl_context, self.host)
+            return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+def verbinde(zustand):
+    imaplib.Debug = 0
+    test = os.environ.get("ICLOUD_MAIL_TESTSERVER")
+    if not test and os.environ.get("ICLOUD_MAIL_TESTMODUS") == "1":
+        raise Stopp("Im Testmodus ist keine externe Anmeldung erlaubt.")
+    if test:
+        if os.environ.get("ICLOUD_MAIL_TESTMODUS") != "1":
+            raise Stopp("Testserver im Normalbetrieb gesperrt (ICLOUD_MAIL_TESTMODUS=1 erforderlich).")
+        h, p = test.split(":")
+        if h != "127.0.0.1":
+            raise Stopp("Testserver nur auf 127.0.0.1 erlaubt.")
+        if _TEST_TRANSPORT is None:
+            raise Stopp("Testserver nur innerhalb der Offline-Tests zulässig.")
+        geheim = passwort(zustand)
+        c = _TEST_TRANSPORT(h, int(p), timeout=30)
+    else:
+        if not KONTO or KONTO == "name@example.invalid":
+            raise Stopp("Kein Konto eingerichtet: ICLOUD_KONTO setzen oder zustand/einstellungen.json "
+                        "mit \"konto\" anlegen (siehe einstellungen.example.json).")
+        geheim = passwort(zustand)
+        c = TunnelIMAP(HOST, PORT, ssl_context=ssl.create_default_context(), timeout=180)
+    c.debug = 0
+    try:
+        c.login(KONTO, geheim)
+    except imaplib.IMAP4.abort:
+        with contextlib.suppress(Exception):
+            c.shutdown()
+        raise Stopp("Verbindung zu iCloud während der Anmeldung abgebrochen. Später erneut versuchen.") from None
+    except imaplib.IMAP4.error:
+        with contextlib.suppress(Exception):
+            c.shutdown()
+        raise Stopp(f"iCloud hat das App-Passwort für {KONTO} nicht angenommen. Konto und App-Passwort prüfen.") from None
+    finally:
+        del geheim
+    try:
+        c.capabilities = tuple(ok(c.capability(), "Serverfunktionen")[-1].decode("ascii", "replace").upper().split())
+        c.move_zustand = zustand
+        c.move_bindung = sha(json.dumps([KONTO.casefold(), c.host, c.port, bool(test),
+                                       "INBOX", ZIEL], ensure_ascii=True).encode())
+        c.move_endpoint_ok = ((c.host, c.port) == (("127.0.0.1", int(p)) if test else (HOST, PORT)))
+        return c
+    except Exception:
+        with contextlib.suppress(Exception):
+            c.shutdown()
+        raise
+
+
+def _uid_zahl(n):
+    return type(n) is int and 0 < n <= 0xffffffff
+
+
+def _move_protokoll(c, *, fortsetzen=False):
+    """Offene Nachweise sind nur zur gezielten Prüfung vor dem ersten MOVE lesbar."""
+    z = getattr(c, "move_zustand", None)
+    if z is None:
+        return None
+    p = z / "MoveNachweis.json"
+    try:
+        if p.is_symlink():
+            raise ValueError
+        if not p.exists():
+            return None
+        info = p.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 8192):
+            raise ValueError
+        d = lade(p, {})
+        if (not isinstance(d, dict) or type(d.get("format")) is not int or d["format"] != 1
+                or d.get("bindung") != c.move_bindung
+                or not re.fullmatch(r"[a-f0-9]{64}", d.get("sha256", ""))
+                or not all(_uid_zahl(d.get(k)) for k in ("inbox_val", "ziel_val", "append_uid"))):
+            raise ValueError
+        if d.get("phase") in ("vor_hinweg", "append_bestaetigt"):
+            if (set(d) != {"format", "phase", "bindung", "zeit_utc", "sha256", "ziel_val",
+                           "inbox_val", "append_uid"}
+                    or not isinstance(d["zeit_utc"], str) or not d["zeit_utc"].endswith("+00:00")
+                    or dt.datetime.fromisoformat(d["zeit_utc"]).isoformat() != d["zeit_utc"]):
+                raise ValueError
+            if fortsetzen:
+                return d
+            raise Stopp("Offener MOVE-Test. Nur mit move-test --fortsetzen lesend prüfen.")
+        if (d.get("phase") == "bestaetigt"
+                and re.fullmatch(r"[a-f0-9]{64}", d.get("server_sha256", d["sha256"]))
+                and all(_uid_zahl(d.get(k)) for k in ("inbox_uid", "ziel_uid"))
+                and d["ziel_uid"] > d["append_uid"]
+                and all(type(d.get(k)) is list and all(map(_uid_zahl, d[k])) for k in ("hin", "zurueck"))
+                and d.get("hin") == [d["inbox_val"], d["append_uid"], d["inbox_uid"]]
+                and d.get("zurueck") == [d["ziel_val"], d["inbox_uid"], d["ziel_uid"]]):
+            return d
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+    raise Stopp("MOVE-Test ungeklärt oder Nachweis ungültig. Beide Ordner und MoveNachweis.json prüfen. Nicht wiederholen.")
+
+
+def hat_move(c):
+    """Keine Heuristik und keine Schreibprobe im laufenden Betrieb."""
+    if getattr(c, "move_endpoint_ok", False) is not True:
+        return False
+    d = _move_protokoll(c)
+    if d is None:
+        return "MOVE" in getattr(c, "capabilities", ())
+    o = ordnerliste(c)
+    _testordner(o)
+    if oeffne(c, o, "INBOX") != d["inbox_val"] or oeffne(c, o, ZIEL) != d["ziel_val"]:
+        raise Stopp("UIDVALIDITY seit dem MOVE-Test geändert. Nachweis und Ordner manuell prüfen.")
+    return True
+
+
+def _testordner(o):
+    pruefe_ziel(o)
+    if "INBOX" not in o or ZIEL not in o or b"\\noselect" in o["INBOX"][1]:
+        raise Stopp("MOVE-Test erfordert einen vorhandenen Posteingang und Filterordner.")
+    if (ZIEL.casefold() == "inbox" or o["INBOX"][0] == o[ZIEL][0]
+            or o["INBOX"][1] & {b"\\junk", b"\\trash", b"\\sent", b"\\drafts"}):
+        raise Stopp("Testordner nicht eindeutig.")
+
+
+def _testmail(kennung, datum):
+    return (f"From: Mail check <check@example.invalid>\r\n"
+            f"Date: {datum}\r\n"
+            f"Message-ID: <{kennung}@example.invalid>\r\n"
+            f"Subject: Muse MOVE test {kennung}\r\n"
+            "Auto-Submitted: auto-generated\r\n\r\nIMAP MOVE test.\r\n").encode("ascii")
+
+
+def _teststand(c, hd):
+    if (not hd or not hd["flags_ok"] or {b"\\flagged", b"\\deleted"} & hd["flags"]
+            or ("CONDSTORE" in c.capabilities and hd["modseq"] is None)):
+        raise Stopp("Testmail nicht eindeutig oder geschützt. Keine weitere Aktion.")
+    return hd["flags"], hd["modseq"]
+
+
+def _uid_suche(c, was, *kriterien):
+    """UIDs einer UID SEARCH. iCloud sendet bei null Treffern keine SEARCH-Zeile (imaplib: [None]).
+
+    [None], [] und [b""] gelten nur dann als „kein Treffer“, wenn der Server auch keine
+    ESEARCH-Antwort geschickt hat. Alles andere muss genau eine Zeile mit gültigen UIDs sein.
+    """
+    c.response("ESEARCH")
+    daten = ok(c.uid("SEARCH", *kriterien), was)
+    if c.response("ESEARCH")[1] != [None]:
+        raise Stopp(f"{was}: Suchantwort in unerwartetem Format. Nichts verändert.")
+    if daten in ([None], [], [b""]):
+        return []
+    if len(daten) != 1 or not isinstance(daten[0], bytes):
+        raise Stopp(f"{was}: Suchantwort nicht eindeutig. Nichts verändert.")
+    teile = daten[0].split()
+    if any(not re.fullmatch(rb"[1-9]\d{0,9}", t) for t in teile) or len(set(teile)) != len(teile):
+        raise Stopp(f"{was}: Suchantwort nicht lesbar. Nichts verändert.")
+    return [int(t) for t in teile]
+
+
+def _test_append_pruefen(c, o, d, *, fortsetzen):
+    if oeffne(c, o, ZIEL) != d["ziel_val"]:
+        raise Stopp("UIDVALIDITY des Filterordners geändert. Test gestoppt.")
+    hd = hole_detail(c, d["append_uid"])
+    stand = _teststand(c, hd)
+    roh = hd["roh"]
+    # Auch beim Altstand muss die gesamte synthetische Vorlage zum gesendeten Hash passen.
+    treffer = re.search(rb"\r\nDate: ([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d \+0000)"
+                        rb"\r\nMessage-ID: <([a-f0-9]{48})@example\.invalid>\r\n", roh)
+    if not treffer:
+        raise Stopp("An der APPEND-UID liegt keine passende Testmail.")
+    kennung = treffer[2].decode("ascii")
+    vorlage = _testmail(kennung, treffer[1].decode("ascii"))
+    if sha(vorlage) != d["sha256"] or roh not in (vorlage, vorlage + b"\r\n"):
+        raise Stopp("APPEND-Inhalt weicht von der protokollierten Testmail ab. Keine weitere Aktion.")
+    # In 17.1 blieb diese Phase auch bei unklarem MOVE bestehen. Nur mit dem
+    # Extra-CRLF musste die alte Hash-Prüfung bereits vor dem ersten MOVE stoppen.
+    if d["phase"] == "vor_hinweg" and roh == vorlage:
+        raise Stopp("Altstand ohne CRLF-Abweichung. Früherer MOVE nicht auszuschließen.")
+    if fortsetzen:
+        message_id = b"<" + treffer[2] + b"@example.invalid>"
+        for name, val, erwartet in ((ZIEL, d["ziel_val"], [d["append_uid"]]), ("INBOX", d["inbox_val"], [])):
+            if oeffne(c, o, name) != val:
+                raise Stopp("UIDVALIDITY während der Wiederaufnahme geändert.")
+            if _uid_suche(c, "Testkennung prüfen", "HEADER", "Message-ID", zitat(message_id)) != erwartet:
+                raise Stopp("Testkennung in Filterordner und INBOX nicht eindeutig. Nichts verschieben.")
+    return sha(roh), stand
+
+
+def _test_quelle(c, o, quelle, uid, val, digest, *, schreiben, stand=None):
+    if oeffne(c, o, quelle, schreiben=schreiben) != val:
+        raise Stopp("MOVE-Test gestoppt. UIDVALIDITY der Quelle geändert.")
+    for _ in range(2):
+        hd = hole_detail(c, uid)
+        neu = _teststand(c, hd)
+        if sha(hd["roh"]) != digest or (stand is not None and stand != neu):
+            raise Stopp("Testmail geändert. Keine weitere Aktion.")
+        stand = neu
+
+
+def _test_schritt(c, o, quelle, ziel, uid, val, ziel_val, digest, *, stand=None, vor_move=None):
+    _test_quelle(c, o, quelle, uid, val, digest, schreiben=True, stand=stand)
+    c.response("COPYUID")
+    if vor_move is not None:
+        vor_move()
+    ok(c.uid("MOVE", str(uid), zitat(o[ziel][0])), "UID MOVE der Testmail")
+    cu = _parse_copyuid(c)
+    if not cu or cu[:2] != (ziel_val, uid):
+        raise Stopp("MOVE-Test ohne eindeutiges COPYUID. Beide Ordner prüfen, nicht wiederholen.")
+    if (oeffne(c, o, quelle) != val or _uid_suche(c, "Quellprüfung", "UID", str(uid)) != []
+            or hole_detail(c, uid) is not None):
+        raise Stopp("Quelle nach Test-MOVE unklar. Nicht wiederholen.")
+    hd = _finde_kopie_im_ziel(c, o, ziel, digest, ziel_val, cu[2])
+    if not hd or b"\\flagged" in hd["flags"]:
+        raise Stopp("Ziel nach Test-MOVE unklar oder markiert. Nicht wiederholen.")
+    return list(cu), _teststand(c, hd)
+
+
+_TESTMAIL_MERKMALE = (("FROM", b"check@example.invalid"), ("SUBJECT", b"Muse MOVE test"))
+
+
+def _keine_fruehere_testmail(c, o):
+    """Vor jedem APPEND lesend in allen Ordnern suchen. Der lokale Nachweis allein genügt nicht."""
+    for name in sorted(o, key=str.casefold):
+        if o[name][1] & {b"\\noselect", b"\\nonexistent"}:
+            continue
+        oeffne(c, o, name)
+        for feld, wert in _TESTMAIL_MERKMALE:
+            if _uid_suche(c, "Suche nach früherer Testmail", feld, zitat(wert)):
+                raise Stopp(f"Frühere Testmail in „{name}“ gefunden. Keine zweite Testmail. "
+                            "Nur mit dem ursprünglichen Nachweis und move-test --fortsetzen weiter.")
+
+
+def _suchsperre_selbstpruefung(c, o, d):
+    """Nur lesend: Findet iCloud die vorhandene Testmail über dieselben Merkmale wie die Sperre vor APPEND?
+
+    Das Ergebnis wird gemeldet und sperrt die Wiederaufnahme nicht. Die Sperre schützt nur vor
+    einem künftigen APPEND, die Wiederaufnahme legt keine Mail an.
+    """
+    if oeffne(c, o, ZIEL) != d["ziel_val"]:
+        raise Stopp("UIDVALIDITY während der Wiederaufnahme geändert.")
+    erwartet, befunde, weitere = d["append_uid"], [], set()
+    for feld, wert in _TESTMAIL_MERKMALE:
+        try:
+            teile = _uid_suche(c, "Selbstprüfung der Suchsperre", feld, zitat(wert))
+        except imaplib.IMAP4.abort:
+            raise
+        except imaplib.IMAP4.error:
+            befunde.append(f"{feld}: Suche abgelehnt")
+            continue
+        except Stopp as ex:
+            befunde.append(f"{feld}: " + ("Suche abgelehnt" if "fehlgeschlagen" in str(ex) else "Antwort unklar"))
+            continue
+        if erwartet not in teile:
+            befunde.append(f"{feld}: Testmail nicht gefunden")
+        else:
+            weitere.update(str(t) for t in teile if t != erwartet)
+    if befunde:
+        return ("Suchsperre gegen zweite Testmail: NICHT belegt (" + "; ".join(befunde) + "). "
+                "Eine neue Probe ist dann nur durch den lokalen Nachweis gesperrt.")
+    zusatz = f" Weitere passende Mails in „{ZIEL}“: UID {', '.join(sorted(weitere, key=int))}." if weitere else ""
+    return (f"Suchsperre gegen zweite Testmail: wirksam. FROM und SUBJECT finden in „{ZIEL}“ "
+            f"die Testmail an UID {d['append_uid']}.{zusatz}")
+
+
+def _test_anlegen(c, o, iv, zv, pfad):
+    daten = _testmail(secrets.token_hex(24), email.utils.format_datetime(dt.datetime.now(dt.timezone.utc)))
+    d = {"format": 1, "bindung": c.move_bindung, "zeit_utc": jetzt(),
+         "sha256": sha(daten), "ziel_val": zv, "inbox_val": iv, "phase": "vor_append"}
+    schreibe(pfad, d)
+    c.response("APPENDUID")
+    ok(c.append(zitat(o[ZIEL][0]), r"(\Seen)", None, daten), "APPEND der Testmail")
+    au = _uid_antwort(c, "APPENDUID", 2)
+    if not au or au[0] != zv:
+        raise Stopp("APPENDUID fehlt oder passt nicht. Testmail manuell prüfen, nicht wiederholen.")
+    d.update(phase="append_bestaetigt", append_uid=au[1])
+    schreibe(pfad, d)
+    return d
+
+
+def cmd_move_test(a, z):
+    """Eine synthetische Nachricht, zwei einzeln bestätigte UID MOVEs. Niemals aufräumen."""
+    if not a.ausfuehren and not a.fortsetzen:
+        print(f"Vorschau ohne Anmeldung. Eine Testmail per APPEND in „{ZIEL}“, "
+              f"UID MOVE nach INBOX und zurück. Sie bleibt in „{ZIEL}“. Keine Löschung.")
+        return
+    with sperre(z):
+        for name in ("Verlauf.json", "Freigaben.json"):
+            if any(v.get("status") in ("in_arbeit", "unklar") or v.get("transfer") is not None
+                   for v in lade(z / name, {}).values()):
+                raise Stopp("Offener Transfer oder laufende Freigabe. MOVE-Test gesperrt.")
+        pfad = z / "MoveNachweis.json"
+        with sitzung(z) as c:
+            if not c.move_endpoint_ok:
+                raise Stopp("Unerwarteter Server. Keine Testmail erstellt.")
+            d = _move_protokoll(c, fortsetzen=a.fortsetzen)
+            if d is not None and d["phase"] == "bestaetigt":
+                hat_move(c)
+                print("MOVE-Test bereits bestätigt. Keine weitere Testmail erstellt.")
+                return
+            o = ordnerliste(c)
+            _testordner(o)
+            iv, zv = oeffne(c, o, "INBOX"), oeffne(c, o, ZIEL)
+            if a.fortsetzen:
+                if d is None or (iv, zv) != (d["inbox_val"], d["ziel_val"]):
+                    raise Stopp("Nachweis fehlt oder UIDVALIDITY geändert. Keine Wiederaufnahme.")
+            else:
+                _keine_fruehere_testmail(c, o)
+                d = _test_anlegen(c, o, iv, zv, pfad)
+            digest, stand = _test_append_pruefen(c, o, d, fortsetzen=a.fortsetzen)
+            if a.fortsetzen:
+                print(_suchsperre_selbstpruefung(c, o, d))
+            uid = d["append_uid"]
+            if not a.ausfuehren:
+                _test_quelle(c, o, ZIEL, uid, zv, digest, schreiben=False, stand=stand)
+                print("Wiederaufnahme geprüft. Testmail eindeutig, kein APPEND, kein MOVE. Nachweis unverändert.")
+                return
+
+            def hinweg_beginnen():
+                # Vor dem Senden dauerhaft sperren. Ein unklarer MOVE darf nie wiederholt werden.
+                d.update(phase="hinweg_gestartet", server_sha256=digest)
+                schreibe(pfad, d)
+
+            hin, angekommen = _test_schritt(c, o, ZIEL, "INBOX", uid, zv, iv, digest,
+                                            stand=stand, vor_move=hinweg_beginnen)
+            d.update(phase="vor_rueckweg", hin=hin, inbox_uid=hin[2])
+            schreibe(pfad, d)
+            rueck, _ = _test_schritt(c, o, "INBOX", ZIEL, hin[2], iv, zv, digest, stand=angekommen)
+            if rueck[2] <= uid:
+                raise Stopp("Ziel-UID nach Rückweg unplausibel. Testmail prüfen.")
+            d.update(phase="bestaetigt", zurueck=rueck, ziel_uid=rueck[2])
+            schreibe(pfad, d)
+            print(f"MOVE bestätigt. Beide COPYUIDs und Inhalte geprüft. Die Testmail bleibt in „{ZIEL}“.")
+
+
+@contextlib.contextmanager
+def sitzung(zustand):
+    c = verbinde(zustand)
+    try:
+        yield c
+    finally:
+        # iCloud beendet die Abmeldung gelegentlich mit einem Abbruch. Das darf das Ergebnis nicht verwerfen.
+        with contextlib.suppress(Exception):
+            c.logout()
+        with contextlib.suppress(Exception):
+            c.shutdown()
+
+
+# ---------- IMAP-Helfer ----------
+def ok(antwort, was):
+    typ, daten = antwort
+    if typ != "OK":
+        raise Stopp(f"{was} fehlgeschlagen ({typ}).")
+    return daten
+
+
+def zitat(name):
+    if any(z in name for z in (b"\r", b"\n", b"\0")):
+        raise Stopp("Ungültiger Ordnername.")
+    return (b'"' + name.replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"').decode("ascii")
+
+
+def utf7_lesen(b):
+    def teil(m):
+        z = m[1].replace(",", "/")
+        return base64.b64decode(z + "=" * (-len(z) % 4)).decode("utf-16-be") if z else "&"
+    return re.sub(r"&([^\-]*)-", teil, b.decode("ascii"))
+
+
+LISTE = re.compile(rb'^\(([^)]*)\) (NIL|"(?:[^"\\]|\\.)*") (.+)$')
+
+
+def ordnerliste(c):
+    """{lesbarer Name: (Name auf der Leitung, Flags)}"""
+    erg = {}
+    for zeile in ok(c.list(), "Ordnerliste"):
+        if zeile is None or zeile == b"":
+            continue
+        if isinstance(zeile, tuple):
+            m, roh = re.match(rb'^\(([^)]*)\)', zeile[0]), zeile[1]
+        else:
+            m = LISTE.fullmatch(zeile)
+            roh = m[3] if m else b""
+            if roh.startswith(b'"'):
+                roh = re.sub(rb"\\(.)", rb"\1", roh[1:-1])
+        if not m:
+            raise Stopp("Ordnerliste nicht lesbar.")
+        if utf7_lesen(roh) in erg:
+            raise Stopp("Mehrdeutige Ordnerliste.")
+        erg[utf7_lesen(roh)] = (roh, set(m[1].lower().split()))
+    return erg
+
+
+def finde_ordner(ordner, name, attr=None):
+    if attr:
+        matches = [n for n, (_, fl) in ordner.items() if attr in fl]
+        if len(matches) > 1:
+            raise Stopp("Mehrere Systemordner mit demselben Merkmal.")
+        if matches:
+            return matches[0]
+    return name if name in ordner else None
+
+
+def quellen(o):
+    namensliste = []
+    for name in QUELLEN:
+        real = finde_ordner(o, name, b"\\junk" if name == "Junk" else None)
+        if not real or b"\\noselect" in o[real][1]:
+            raise Stopp(f"Quellordner „{name}“ fehlt oder ist nicht lesbar.")
+        if real in namensliste or real.casefold() == ZIEL.casefold():
+            raise Stopp("Quellordner doppelt oder identisch mit Filterziel.")
+        namensliste.append(real)
+    return namensliste
+
+
+def pruefe_ziel(o):
+    target = ZIEL
+    if any(n != target and n.casefold() == target.casefold() for n in o):
+        raise Stopp("Filterziel hat eine uneindeutige Schreibweise.")
+    if target in o:
+        flags = o[target][1]
+        if flags & {b"\\noselect", b"\\junk", b"\\trash", b"\\sent", b"\\drafts",
+                    b"\\archive", b"\\all", b"\\flagged", b"\\important"}:
+            raise Stopp("Ein Systemordner darf nicht als Filterziel verwendet werden.")
+
+
+def oeffne(c, ordner, name, schreiben=False):
+    if name not in ordner:
+        raise Stopp(f"Ordner „{name}“ gibt es nicht.")
+    ok(c.select(zitat(ordner[name][0]), readonly=not schreiben), f"Ordner {name} öffnen")
+    if c.response("UIDNOTSTICKY")[1] != [None]:
+        raise Stopp("Ordner ohne dauerhafte UIDs gesperrt.")
+    val = _uid_antwort(c, "UIDVALIDITY", 1)
+    if not val:
+        raise Stopp("UIDVALIDITY fehlt oder ist nicht eindeutig.")
+    return val[0]
+
+
+def uids(c, *kriterien):
+    daten = ok(c.uid("SEARCH", *kriterien), "Suche")
+    return [int(x) for x in b" ".join(x for x in daten if isinstance(x, bytes)).split()]
+
+
+def _parse_internaldate(meta):
+    m = re.search(rb'INTERNALDATE\s+"([^"]+)"', meta, re.I)
+    if not m:
+        return None
+    try:
+        t = email.utils.parsedate_to_datetime(m[1].decode("ascii", "replace"))
+        return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc).isoformat(timespec="seconds")
+    except Exception:
+        return None
+
+
+def hole_detail(c, uid, teil="BODY.PEEK[]"):
+    """Liefert dict {roh, flags, flags_ok, internal_utc, modseq} oder None. Prüft alle FETCH-Teile der UID."""
+    want_modseq = "CONDSTORE" in getattr(c, "capabilities", ())
+    felder = f"(UID FLAGS {'MODSEQ ' if want_modseq else ''}INTERNALDATE RFC822.SIZE {teil})"
+    daten = ok(c.uid("FETCH", str(uid), felder), "Mail lesen")
+    bodies = []
+    metas = []
+    idx = 0
+    uid_rx = re.compile(rb"\bUID\s+%d\b" % uid)
+    while idx < len(daten):
+        item = daten[idx]
+        if isinstance(item, tuple):
+            hdr, roh = item[0], item[1]
+            tail = b""
+            if idx + 1 < len(daten) and isinstance(daten[idx + 1], bytes) and b"FETCH" not in daten[idx + 1]:
+                tail = daten[idx + 1]
+                idx += 1
+            meta = hdr + b" " + tail
+            if uid_rx.search(meta):
+                bodies.append((meta, roh))
+                metas.append(meta)
+        elif isinstance(item, bytes) and uid_rx.search(item):
+            metas.append(item)
+        idx += 1
+    if not bodies:
+        if metas or any(isinstance(i, tuple) for i in daten):
+            raise Stopp("Unvollständige FETCH-Antwort. Mail nicht eindeutig lesbar.")
+        return None
+    if len(bodies) != 1:
+        raise Stopp("Die Mail wurde nicht eindeutig geliefert.")
+    body_meta, roh = bodies[0]
+    if teil == "BODY.PEEK[]":
+        gr = re.search(rb"RFC822\.SIZE\s+(\d+)", body_meta)
+        if not gr or int(gr[1]) != len(roh):
+            raise Stopp("Die Mail wurde nicht vollständig geliefert (Größe weicht ab).")
+    flags = set()
+    flag_staende = set()
+    modseq = None
+    for m_bytes in metas:
+        fl = re.search(rb"FLAGS\s+\(([^)]*)\)", m_bytes, re.I)
+        if fl:
+            # \Recent ist sitzungsbezogen (RFC 3501 2.3.2) und keine Änderung der Mail.
+            stand = frozenset(f.lower() for f in fl[1].split()) - {b"\\recent"}
+            flag_staende.add(stand)
+            flags.update(stand)
+        ms = re.search(rb"MODSEQ\s+\((\d+)\)", m_bytes, re.I)
+        if ms:
+            val_ms = int(ms[1])
+            modseq = val_ms if modseq is None else max(modseq, val_ms)
+    return {
+        "roh": roh,
+        "flags": flags,
+        "flags_ok": len(flag_staende) == 1,
+        "internal_utc": _parse_internaldate(body_meta),
+        "modseq": modseq,
+    }
+
+
+def hole(c, uid, teil="BODY.PEEK[]"):
+    """(Rohdaten, Flags, internaldate_utc) oder (None, set(), None)."""
+    d = hole_detail(c, uid, teil=teil)
+    if not d:
+        return None, set(), None
+    return d["roh"], d["flags"], d["internal_utc"]
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def kopf(mail, name):
+    """Kopfzeile als Text. Fehlerhaft gebaute Kopfzeilen dürfen den Lauf nicht abbrechen."""
+    try:
+        return str(mail.get(name, ""))
+    except Exception:
+        return " ".join(str(v) for k, v in mail.raw_items() if k.lower() == name.lower())
+
+
+def content_hash(b):
+    """Dropbox-Prüfsumme: SHA-256 über die aneinandergehängten SHA-256 der 4-MiB-Blöcke."""
+    return sha(b"".join(hashlib.sha256(b[i:i + 4194304]).digest() for i in range(0, len(b), 4194304)))
+
+
+def _download_pruefen(datei, original=None):
+    """Dropbox-Hash einer separaten regulären Datei mit beschränktem Speicherbedarf."""
+    pfad = Path(datei)
+    fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        start = os.fstat(fd)
+        if not stat.S_ISREG(start.st_mode) or start.st_nlink != 1:
+            raise Stopp("Nur eine separate reguläre Datei als Rückdownload verwenden.")
+        if original and original.exists() and os.path.samestat(start, original.stat()):
+            raise Stopp("Die Arbeitsdatei ist kein Rückdownload.")
+        gesamt, groesse = hashlib.sha256(), 0
+        while block := f.read(4 * 1024 * 1024):
+            gesamt.update(hashlib.sha256(block).digest())
+            groesse += len(block)
+        ende = os.fstat(fd)
+        if (groesse != start.st_size or ende.st_size != start.st_size
+                or ende.st_mtime_ns != start.st_mtime_ns or ende.st_ctime_ns != start.st_ctime_ns
+                or not os.path.samestat(ende, pfad.lstat())):
+            raise Stopp("Rückdownload wurde während der Prüfung verändert.")
+    return {"size": groesse, "content_hash": gesamt.hexdigest()}
+
+
+def cmd_dropbox_hash(a, z):
+    print(json.dumps(_download_pruefen(a.datei)))
+
+
+def mid_hash(mail):
+    mid = re.sub(r"\s", "", kopf(mail, "Message-ID"))
+    return sha(mid.encode("utf-8", "replace")) if mid else None
+
+
+# ---------- Einmalcodes maskieren (Fund 8, #15) ----------
+_CODE_KONTEXT = re.compile(
+    r"(?i)(\b[a-zäöüß-]*?(?:code|passcode|otp|2fa|tan|pin|token)\b"
+    r"(?:\s+(?:ist|lautet|wäre|waere|is))?\s*[:=\-]?\s*)"
+    r"(?!20\d\d[-.]\d\d[-.]\d\d\b)"
+    r"((?:\d{2,4}(?:[\s-]\d{2,4})+)|(?:(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]{4,12}(?:-[A-Za-z0-9]{2,6})*))\b"
+)
+_URL_TOKEN = re.compile(r"(?i)([?&](?:token|code|otp|auth|magic|session|ticket|key)=)([^&\s\"'<>]+)")
+_BETREFF_CODE = re.compile(r"(?i)\b(?:[a-zäöüß-]*code|otp|tan|pin|anmeld|bestätig|verifizier|sicherheit|login)\b")
+_GRUPPIERTE_ZIFFERN = re.compile(r"\b(?:\d{3}[\s-]?\d{3}|\d{4}[\s-]\d{4}|\d{2}[\s-]\d{2}[\s-]\d{2})\b")
+
+
+def maskiere_codes(text, betreff_hinweis=""):
+    if not text:
+        return text
+    out = _CODE_KONTEXT.sub(r"\1[CODE AUSGEBLENDET]", text)
+    out = _URL_TOKEN.sub(r"\1[CODE AUSGEBLENDET]", out)
+    if _BETREFF_CODE.search(text) or _BETREFF_CODE.search(betreff_hinweis or ""):
+        out = _GRUPPIERTE_ZIFFERN.sub("[CODE AUSGEBLENDET]", out)
+    return out
+
+
+# ---------- Mail lesen ----------
+class _Text(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.text, self.links, self._stumm, self._link = [], [], 0, None
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if tag in ("style", "script", "title"):
+            self._stumm += 1
+        elif tag == "a":
+            ziel = attr_map.get("href") or ""
+            self._link = [ziel, ""] if ziel.lower().startswith(("http://", "https://")) else None
+        elif tag == "img":
+            alt = " ".join(str(attr_map.get("alt") or "").split())
+            if alt and not self._stumm:
+                self.text.append(f" [Bild: {alt}] ")
+                if self._link:
+                    self._link[1] += f" {alt}"
+        elif tag in ("br", "p", "div", "tr", "li", "h1", "h2", "h3", "table"):
+            self.text.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script", "title"):
+            self._stumm = max(0, self._stumm - 1)
+        elif tag == "a" and self._link:
+            self.links.append((" ".join(self._link[1].split()), self._link[0]))
+            self._link = None
+
+    def handle_data(self, d):
+        if not self._stumm:
+            self.text.append(d)
+            if self._link:
+                self._link[1] += d
+
+
+ABMELDEWORT = re.compile(r"abmeld|abbestell|austrag|unsubscri|opt.?out|newsletter.{0,20}(kündig|beend)|e-?mail.?(einstellung|preferenc|präferenz)", re.I)
+
+
+def _teil_bytes(teil):
+    """Gibt (daten_bytes, defekt_bool) zurück; erkennt Base64- und MIME-Dekodierfehler."""
+    defekt = bool(getattr(teil, "defects", None))
+    if teil.get_content_type() == "message/rfc822":
+        pl = teil.get_payload()
+        if isinstance(pl, list) and pl:
+            try:
+                return pl[0].as_bytes(), defekt
+            except Exception:
+                return b"", True
+        try:
+            return teil.as_bytes(), defekt
+        except Exception:
+            return b"", True
+    cte = str(teil.get("Content-Transfer-Encoding") or "").strip().lower()
+    if cte == "base64":
+        roh_pl = teil.get_payload(decode=False)
+        if isinstance(roh_pl, str):
+            kompakt = re.sub(rb"\s+", b"", roh_pl.encode("ascii", "replace"))
+            try:
+                return base64.b64decode(kompakt, validate=True), defekt
+            except (binascii.Error, ValueError):
+                return (teil.get_payload(decode=True) or b""), True
+    try:
+        daten = teil.get_payload(decode=True)
+    except Exception:
+        return b"", True
+    if daten is None:
+        return b"", True
+    return daten, defekt
+
+
+def _mime_ersatzname(teil, nr):
+    typ = teil.get_content_type()
+    ext = mimetypes.guess_extension(typ) or ""
+    if typ == "message/rfc822":
+        ext = ".eml"
+    elif typ == "application/pdf":
+        ext = ".pdf"
+    praefix = "weitergeleitete_mail" if typ == "message/rfc822" else "inline"
+    return f"{praefix}_{nr}{ext}"
+
+
+def _durchlaufe_mime(mail):
+    """Durchläuft MIME-Teile rekursiv, erfasst message/rfc822 als eigenen Anhang ohne Vermischung."""
+    ergebnis = []
+    nr = [0]
+
+    def walk(teil):
+        typ = teil.get_content_type()
+        try:
+            fn = teil.get_filename()
+        except Exception:
+            fn = "(Name nicht lesbar)"
+        disp = teil.get_content_disposition()
+        if typ == "message/rfc822":
+            nr[0] += 1
+            daten, defekt = _teil_bytes(teil)
+            ergebnis.append(("anhang", teil, fn or _mime_ersatzname(teil, nr[0]), daten, defekt))
+            return
+        if teil.is_multipart():
+            for kind in teil.get_payload() or ():
+                walk(kind)
+            return
+        ist_text_koerper = (typ in ("text/plain", "text/html") and not fn and disp != "attachment")
+        if ist_text_koerper:
+            ergebnis.append(("text", teil, None, None, bool(getattr(teil, "defects", None))))
+        else:
+            nr[0] += 1
+            daten, defekt = _teil_bytes(teil)
+            ergebnis.append(("anhang", teil, fn or _mime_ersatzname(teil, nr[0]), daten, defekt))
+
+    walk(mail)
+    return ergebnis
+
+
+def zerlege(roh):
+    """Vollständiger Inhalt: Klartext, HTML als Text, alle Links, Anhänge, Abmeldelinks."""
+    mail = email.message_from_bytes(roh, policy=email.policy.default)
+    klar, htmltext, htmlroh, links, anhaenge, fehler = [], [], [], [], [], []
+    for art, teil, name, daten, defekt in _durchlaufe_mime(mail):
+        typ = teil.get_content_type()
+        if art == "anhang":
+            anhaenge.append({"name": name, "typ": typ, "bytes": len(daten), **({"defekt": True} if defekt else {})})
+            continue
+        try:
+            inhalt = teil.get_content()
+        except Exception:
+            inhalt = (teil.get_payload(decode=True) or b"").decode("utf-8", "replace")
+            fehler.append(f"{typ}: Zeichensatz unklar, ersatzweise gelesen")
+        if typ == "text/plain":
+            klar.append(inhalt)
+        else:
+            htmlroh.append(inhalt)
+            p = _Text()
+            p.feed(inhalt)
+            p.close()
+            htmltext.append("".join(p.text))
+            links += p.links
+
+    def sauber(t):
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(" ".join(z.split()) for z in "\n".join(t).splitlines())).strip()
+
+    betreff = kopf(mail, "Subject")
+    alle_links = [{"text": maskiere_codes(t[:120], betreff), "ziel": maskiere_codes(z, betreff)} for t, z in links]
+    abm = [x for x in alle_links if ABMELDEWORT.search(x["text"]) or ABMELDEWORT.search(x["ziel"])]
+    return mail, {
+        "text": maskiere_codes(sauber(klar), betreff),
+        "html_als_text": maskiere_codes(sauber(htmltext), betreff),
+        "html_roh": maskiere_codes("\n".join(htmlroh), betreff) if htmlroh else "",
+        "anhaenge": anhaenge,
+        "alle_links": alle_links[:30],
+        "abmeldelinks": abm[:5],
+        "lesehinweise": fehler,
+    }
+
+
+def domain(adresse):
+    a = (adresse or "").strip().strip("<>").lower()
+    return a.rsplit("@", 1)[-1] if "@" in a else ""
+
+
+def stamm(d):
+    t = [x for x in (d or "").lower().split(".") if x]
+    if len(t) >= 3 and (".".join(t[-2:]) in PUBLIC_SUFFIX_2 or (len(t[-1]) == 2 and t[-2] in _GENERIC_2LD)):
+        return ".".join(t[-3:])
+    return ".".join(t[-2:])
+
+
+def _ist_suffix_stamm(s):
+    t = [x for x in (s or "").lower().split(".") if x]
+    return (len(t) <= 2 and ".".join(t) in PUBLIC_SUFFIX_2) or (len(t) == 2 and len(t[-1]) == 2 and t[0] in _GENERIC_2LD)
+
+
+def passt(a, b):
+    return bool(a and b) and (a == b or a.endswith("." + b) or b.endswith("." + a))
+
+
+def _ist_apple_host(h):
+    h = (h or "").strip("[](). ").lower()
+    return any(h == d or h.endswith("." + d) for d in APPLE_AUTH_HOSTS)
+
+
+_APPLE_POD = re.compile(r"p[0-9]+-(icloudmta-smtpin|mailgateway-smtp)-[a-z0-9]+(?:-[a-z0-9]+)*")
+_PRUEFSTELLEN = {"dmarc.icloud.com": "dmarc", "spf.icloud.com": "spf",
+                 "dkim-verifier.icloud.com": "dkim", "arc.icloud.com": "arc", "bimi.icloud.com": "bimi"}
+
+
+def _ist_apple_server_host(h):
+    h = (h or "").lower().removesuffix(".")
+    return bool(_APPLE_POD.fullmatch(h) or (
+        re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", h) and _ist_apple_host(h)))
+
+
+def _ohne_kommentar(text):
+    # Keine Schlüsselwörter aus Kommentaren übernehmen, auch nicht aus verschachtelten.
+    aus, tiefe, escaped = [], 0, False
+    for ch in text:
+        if escaped:
+            escaped = False
+        elif tiefe and ch == "\\":
+            escaped = True
+        elif ch == "(":
+            tiefe += 1
+            if tiefe == 1:
+                aus.append(" ")
+        elif ch == ")":
+            if not tiefe:
+                return ""
+            tiefe -= 1
+        elif not tiefe:
+            aus.append(ch)
+    return "" if tiefe else " ".join("".join(aus).split())
+
+
+def _transport(wert):
+    text = _ohne_kommentar(wert).lower().split(";", 1)[0].strip()
+    m = re.match(r"^(?:from\s+([^\s;]+)\s+(?:\[[^\]]+\]\s+)?)?by\s+([^\s;]+)(?:\s|$)", text)
+    if not m or len(re.findall(r"(?:^|\s)by\s+", text)) != 1:
+        return "", ""
+    return (m[1] or "").removesuffix("."), m[2].removesuffix(".")
+
+
+def _auth_zeile(wert):
+    authserv, trenn, rest = wert.partition(";")
+    if not trenn or not re.fullmatch(r"[a-z0-9.-]+(?:\s+\d+)?", authserv.strip(), re.I):
+        return None
+    dienst = authserv.split()[0].lower()
+    rest = _ohne_kommentar(rest)
+    # Keine versteckten zweiten Methoden oder doppelten Identitäten in einer Klausel.
+    for klausel in rest.lower().split(";"):
+        methoden = re.findall(r"(?:^|\s)(dmarc|dkim|spf|arc|bimi)\s*=", klausel)
+        felder = re.findall(r"(?:^|\s)(header\.[dsib]|header\.from|smtp\.mailfrom)\s*=", klausel)
+        if len(methoden) > 1 or len(felder) != len(set(felder)):
+            return None
+    if not _ist_apple_host(dienst) or not rest:
+        return None
+    return dienst, rest
+
+
+def _signaturen(mail):
+    signaturen = []
+    for k, v in mail.raw_items():
+        if k.lower() != "dkim-signature":
+            continue
+        tags = {}
+        for feld in str(v).split(";"):
+            if not feld.strip():
+                continue
+            name, sep, wert = feld.partition("=")
+            name = name.strip().lower()
+            if not sep or name in tags:
+                return []
+            tags[name] = re.sub(r"\s+", "", wert)
+        if not all(tags.get(k) for k in ("d", "s", "b", "h")):
+            return []
+        signaturen.append(tags)
+    return signaturen
+
+
+def _dkim_treffer(e, signaturen, *, ohne_selektor_erlaubt=False):
+    """Signatur zum Prüfergebnis finden. Das s= der Signatur selbst bleibt Pflicht."""
+    if not e["d"]:
+        return []
+    if not e["s"]:
+        # Die Zulässigkeit prüft der Aufrufer. Zuordnung nach RFC 6008 Abschnitt 4.
+        # Der Anfang von b= muss die Signatur unabhängig von ihrer Domain
+        # eindeutig identifizieren. Groß-/Kleinschreibung ist relevant.
+        if (not ohne_selektor_erlaubt or len(e["b"]) < 8
+                or not re.fullmatch(r"[a-zA-Z0-9+/]+={0,2}", e["b"])):
+            return []
+        praefix = [sig for sig in signaturen if sig["b"].startswith(e["b"])]
+        if len(praefix) != 1 or praefix[0]["d"].lower() != e["d"]:
+            return []
+        return praefix
+    return [sig for sig in signaturen
+            if sig["d"].lower() == e["d"] and sig["s"].lower() == e["s"]
+            and (not e["b"] or sig["b"].startswith(e["b"]))]
+
+
+def _direkter_apple_block(mail, block, von, ref):
+    """Enger Nachweis für direkte Mails, wenn Apple header.s nicht ausgibt.
+
+    Der Eingang und die Prüfstellen wurden bereits geprüft. Die Reihenfolge
+    allein ist kein Beleg. DMARC und SPF müssen exakt zum sichtbaren From passen.
+    """
+    methoden = [_PRUEFSTELLEN.get(dienst) for dienst, _ in block]
+    if (len(methoden) < 5 or methoden[:3] != ["bimi", "arc", "dmarc"]
+            or methoden[-1] != "spf" or any(k != "dkim" for k in methoden[3:-1])):
+        return False
+    if (domain(von) != ref or ref == "privaterelay.appleid.com"
+            or (ref == "icloud.com" and "_at_" in von)):
+        return False
+    felder = mail.get_all("From", [])
+    if (len(felder) != 1 or getattr(felder[0], "defects", ())
+            or len(getattr(felder[0], "addresses", ())) != 1
+            or felder[0].addresses[0].addr_spec.lower() != von):
+        return False
+    if not re.fullmatch(r"dmarc\s*=\s*pass\s+header\.from\s*=\s*" + re.escape(ref), block[2][1], re.I):
+        return False
+    spf = re.fullmatch(r"spf\s*=\s*pass\s+smtp\.mailfrom\s*=\s*(?:[^@\s;<>]+@)?"
+                       + re.escape(ref), block[-1][1], re.I)
+    if not spf:
+        return False
+    # Nur eine positive DKIM-Klausel je Prüffeld. Keine unbekannten oder
+    # widersprüchlichen Methoden über diese Ausnahme akzeptieren.
+    for _, wert in block[3:-1]:
+        if not re.fullmatch(r"dkim\s*=\s*pass(?:\s+header\.[dbis]\s*=\s*[^;\s]+)+", wert, re.I):
+            return False
+        if not re.search(r"\sheader\.d\s*=\s*(?:[a-z0-9-]+\.)+[a-z0-9-]+(?=\s|$)", wert, re.I):
+            return False
+        if not re.search(r'\sheader\.b\s*=\s*("?)[a-z0-9+/]+={0,2}\1(?=\s|$)', wert, re.I):
+            return False
+    return True
+
+
+def _direkte_signatur_passt(zeile, sig):
+    """Der Selektor der Signatur selbst bleibt Pflicht. Auch header.i abgleichen."""
+    if not re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", sig["s"], re.I):
+        return False
+    ids = re.findall(r"(?:^|\s)header\.i\s*=\s*([^\s;]+)", zeile, re.I)
+    ident = sig.get("i", "@" + sig["d"])
+    lokal, trenner, dom = ident.rpartition("@")
+    if (len(ids) > 1 or not trenner or not dom or "@" in lokal
+            or not (dom.lower() == sig["d"].lower() or dom.lower().endswith("." + sig["d"].lower()))):
+        return False
+    if not ids:
+        return True
+    name, at, domain_id = ids[0].rpartition("@")
+    return bool(at and name == lokal and domain_id.lower() == dom.lower())
+
+
+def _apple_einzelblock(mail, block):
+    """Nur die benannten iCloud-Dienste direkt am erkannten Eingangsserver zulassen.
+
+    Das DKIM-Ergebnis stammt von iCloud. Die Zuordnung zur Signatur ist
+    eine zusätzliche Konsistenzprüfung, keine lokale Kryptoprüfung.
+    """
+    ergebnisse = {}
+    for dienst, rest in block:
+        methode = _PRUEFSTELLEN.get(dienst)
+        if not methode or (methode in ergebnisse and methode != "dkim"):
+            return []
+        klauseln = [k.strip() for k in rest.split(";") if k.strip()]
+        if not klauseln or any(not re.match(methode + r"\s*=", k, re.I) for k in klauseln):
+            return []
+        for klausel in klauseln:
+            felder = re.findall(r"\b(header\.[dsb]|header\.from|smtp\.mailfrom)\s*=", klausel.lower())
+            if len(felder) != len(set(felder)):
+                return []
+            # Eine explizite, aber leere Angabe ist kein ausgelassener Selektor.
+            if (methode == "dkim" and "header.s" in felder
+                    and not re.search(r"\bheader\.s\s*=\s*[a-z0-9_-]+(?:\.[a-z0-9_-]+)*(?=\s|$)", klausel, re.I)):
+                return []
+        if methode in ("dmarc", "spf") and len(klauseln) != 1:
+            return []
+        if methode == "dkim" and any(not re.match(
+                r"dkim\s*=\s*(pass|fail|neutral|none|temperror|permerror)\b", k, re.I) for k in klauseln):
+            return []
+        ergebnisse.setdefault(methode, []).append(dienst + "; " + rest)
+    if not {"dmarc", "dkim", "spf"} <= ergebnisse.keys():
+        return []
+    auth = [zeile for k in ("dmarc", "dkim", "spf") for zeile in ergebnisse[k]]
+    domains = re.findall(r"\bheader\.from\s*=\s*([^\s;]+)", ergebnisse["dmarc"][0], re.I)
+    if len(domains) != 1:
+        return []
+    dom = domains[0].lower().strip("<>")
+    ref = domain(dom) if "@" in dom else dom
+    von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
+    claim = _relay_claim(von)
+    if claim and (_ist_apple_host(ref) or ref == "privaterelay.appleid.com"):
+        ref = claim
+    if not ref or "." not in ref or _ist_suffix_stamm(ref):
+        return []
+    relay_ohne_selektor = bool(
+        claim and passt(ref, claim)
+        and re.match(r"dmarc\.icloud\.com;\s*dmarc\s*=\s*pass(?=\s|;|$)", ergebnisse["dmarc"][0], re.I)
+    )
+    signaturen = _signaturen(mail)
+    zugeordnet = False
+    verwendet = set()
+    dkim = _parse_dkim_auth_results(auth)
+    direkt = (not claim and any(e["status"] == "pass" and not e["s"] for e in dkim)
+              and _direkter_apple_block(mail, block, von, ref))
+    for nummer, e in enumerate(dkim):
+        if e["status"] != "pass":
+            continue
+        if not e["d"] or len(e["b"]) < 4:
+            return []
+        treffer = _dkim_treffer(e, signaturen, ohne_selektor_erlaubt=relay_ohne_selektor or direkt)
+        if len(treffer) != 1 or "from" not in treffer[0]["h"].lower().split(":"):
+            return []
+        if direkt and not _direkte_signatur_passt(ergebnisse["dkim"][nummer], treffer[0]):
+            return []
+        schluessel = (treffer[0]["d"].lower(), treffer[0]["s"].lower(), treffer[0]["b"])
+        if schluessel in verwendet:
+            return []
+        verwendet.add(schluessel)
+        if passt(e["d"], ref) and not _ist_suffix_stamm(e["d"]) and "." in e["d"]:
+            zugeordnet = True
+    return auth if zugeordnet else []
+
+
+# Übergang nach einem bestätigten Eingangs-Hop. Die kompakte Folge ohne
+# BIMI/ARC darf keine Lücken haben. Mehrere DKIM-Prüfergebnisse sind möglich.
+_FOLGE = {
+    "eingang": {"bimi": "bimi", "dmarc": "dmarc"},
+    "bimi": {"arc": "arc"},
+    "arc": {"dmarc": "dmarc"},
+    "dmarc": {"dkim": "dkim"},
+    "dkim": {"dkim": "dkim", "received-spf": "spur", "spf": "fertig"},
+    "spur": {"spf": "fertig"},
+    "fertig": {},
+}
+_BRIEFKOPF = {"from", "to", "subject", "date", "message-id", "mime-version"}
+
+
+def _ergebnisse_am_eingang(zeilen):
+    """Lese höchstens einen Dienstblock. Eine weitere Transportzeile beendet ihn."""
+    phase, block = "eingang", []
+    luecke = zusatz = False
+    for pos, (name, wert) in enumerate(zeilen):
+        if name in _BRIEFKOPF or name in ("received", "dkim-signature"):
+            break
+        if pos >= 32:
+            return []
+        if name == "authentication-results":
+            teil = _auth_zeile(wert)
+            if not teil:
+                return []
+            ereignis = _PRUEFSTELLEN.get(teil[0])
+            block.append(teil)
+        elif name == "received-spf":
+            ereignis = name
+            luecke = True
+        elif phase == "fertig":
+            # Keine zweite Prüffolge hinter einem beliebigen Zwischenfeld.
+            continue
+        elif name.startswith("x-"):
+            luecke = True
+            continue
+        elif (phase == "bimi" and not zusatz
+              and name not in ("return-path", "delivered-to", "sender", "reply-to")
+              and not name.startswith(("arc-", "resent-", "received-", "authentication-"))):
+            # Ein zusätzliches Metadatenfeld aus Variante A, ohne Beweiswert.
+            zusatz = luecke = True
+            continue
+        else:
+            return []
+        phase = _FOLGE[phase].get(ereignis)
+        if phase is None:
+            return []
+    if phase != "fertig" or (luecke and _PRUEFSTELLEN[block[0][0]] != "bimi"):
+        return []
+    return block
+
+
+def _vertrauenswuerdige_auth_header(mail):
+    """Verfolge die Apple-Kette nur von oben. Nach dem Eingang gibt es keinen Neustart."""
+    zeilen = ((k.lower(), str(v)) for k, v in mail.raw_items())
+    phase, erwartet, kombiniert = "kopf", "", None
+    for pos, (name, wert) in enumerate(zeilen):
+        if pos >= 64 or name in _BRIEFKOPF or name == "dkim-signature":
+            return []
+        if name == "authentication-results":
+            teil = _auth_zeile(wert)
+            if kombiniert or not teil:
+                return []
+            kombiniert = "; ".join(teil)
+            continue
+        if name != "received":
+            continue
+        sender, empfaenger = _transport(wert)
+        if not _ist_apple_server_host(empfaenger) or (erwartet and erwartet != empfaenger):
+            return []
+        pod = _APPLE_POD.fullmatch(empfaenger)
+        if pod and pod[1] == "icloudmta-smtpin":
+            # Der fremde Sender in "from ... by <Eingang>" ist normal. Der
+            # Empfänger muss mit dem zuvor gesehenen Apple-Hop verknüpft sein.
+            if kombiniert:
+                for k, _ in zeilen:
+                    if k in _BRIEFKOPF or k in ("received", "dkim-signature"):
+                        break
+                    if k == "authentication-results":
+                        return []
+                return [kombiniert]
+            if phase != "intern" or not sender:
+                return []
+            block = _ergebnisse_am_eingang(zeilen)
+            return _apple_einzelblock(mail, block) if block else []
+        if not _ist_apple_server_host(sender):
+            return [kombiniert] if kombiniert else []
+        phase, erwartet = "intern", sender
+    return []
+
+
+def _parse_dkim_auth_results(auth_list):
+    eintraege = []
+    for hdr in auth_list:
+        for klausel in hdr.split(";")[1:]:
+            m = re.match(r"\s*dkim\s*=\s*(pass|fail|neutral|none|temperror|permerror)\b", klausel, re.I)
+            if not m:
+                continue
+            md = re.search(r"\bheader\.d\s*=\s*([^\s;]+)", klausel, re.I)
+            ms = re.search(r"\bheader\.s\s*=\s*([^\s;]+)", klausel, re.I)
+            mb = re.search(r"\bheader\.b\s*=\s*([^\s;]+)", klausel, re.I)
+            eintraege.append({
+                "status": m[1].lower(),
+                "d": md[1].strip("<>").lower() if md else "",
+                "s": ms[1].strip("<>").lower() if ms else "",
+                "b": mb[1].strip('<>"') if mb else "",
+            })
+    return eintraege
+
+_RELAY_TLD = {"test", "de", "com", "net", "org", "eu", "at", "ch", "nl", "fr", "it", "es", "pl",
+              "uk", "us", "io", "info", "biz", "online", "shop", "email", "mail"}
+
+
+def _relay_claim(von):
+    """Erkenne eine oder zwei Apple-Kennungen hinter der Ursprungsdomain."""
+    m = re.search(r"_at_(.+)@(?:privaterelay\.appleid|icloud)\.com$", von or "")
+    if not m:
+        return ""
+    alt = re.search(r"_at_(.+?)(?:_[a-z0-9]{6,})?@(?:privaterelay\.appleid|icloud)\.com$", von or "")
+    legacy = alt[1].replace("_", ".") if alt else ""
+    teile = m[1].split("_")
+    treffer = None
+    for i in range(1, len(teile)):
+        if teile[i].lower() in _RELAY_TLD or (
+                i >= 2 and ".".join(x.lower() for x in teile[i - 1:i + 1]) in PUBLIC_SUFFIX_2):
+            rest = teile[i + 1:]
+            # Nur werten, wenn danach ausschließlich Apple-Kennungen folgen
+            # (oder nichts). So gewinnt shop.test gegen die TLD „shop" im Namen.
+            if all(re.fullmatch(r"[a-z0-9]{6,}", x) and any(z.isdigit() for z in x) for x in rest):
+                treffer = i
+    if treffer is not None:
+        return ".".join(teile[:treffer + 1]).lower()
+    return legacy
+
+
+def header_pruefung(mail):
+    """Echtheit nach den vertrauenswürdigen von iCloud eingetragenen Authentication-Results."""
+    von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
+    vd = domain(von)
+    auth_list = _vertrauenswuerdige_auth_header(mail)
+    auth = " ; ".join(auth_list).lower()
+    ist_relay_adr = (vd == "privaterelay.appleid.com") or (vd == "icloud.com" and "_at_" in von)
+    relay_claim = _relay_claim(von) if ist_relay_adr else ""
+
+    dmarc_hits = re.findall(r"(?:^|;)\s*dmarc\s*=\s*(pass|fail|softfail|neutral|none|bestguesspass|temperror|permerror)\b(?:[^;]*?\bheader\.from\s*=\s*([^\s;]+))?", auth)
+    spf_hits = re.findall(r"(?:^|;)\s*spf\s*=\s*(pass|fail|softfail|neutral|none|temperror|permerror)\b(?:[^;]*?\bsmtp\.mailfrom\s*=\s*([^\s;]+))?", auth)
+    dkim_eintraege = _parse_dkim_auth_results(auth_list)
+
+    dmarc_vals = [s for s, _ in dmarc_hits]
+    dmarc_froms = [domain(f) if "@" in f else f.strip("<>").lower() for _, f in dmarc_hits if f]
+    dmarc_mehrdeutig = len(set(dmarc_vals)) > 1
+    dmarc = "fail" if "fail" in dmarc_vals else ("pass" if (dmarc_vals and all(v == "pass" for v in dmarc_vals)) else (dmarc_vals[0] if dmarc_vals else None))
+
+    spf_vals = [s for s, _ in spf_hits]
+    spf = "fail" if "fail" in spf_vals else ("softfail" if "softfail" in spf_vals else ("pass" if (spf_vals and all(v == "pass" for v in spf_vals)) else (spf_vals[0] if spf_vals else None)))
+    spf_pass_doms = [domain(mf) if "@" in mf else mf.strip("<>").lower() for s, mf in spf_hits if s == "pass" and mf]
+
+    gut = [e["d"] for e in dkim_eintraege if e["status"] == "pass" and e["d"]]
+    schlecht = [e["d"] for e in dkim_eintraege if e["status"] == "fail" and e["d"]]
+
+    dmarc_from = dmarc_froms[0] if dmarc_froms else ""
+    warn = []
+    if not vd or sum(k.lower() == "from" for k, _ in mail.raw_items()) != 1:
+        warn.append("Absender fehlt oder ist nicht eindeutig")
+    if any(status == "pass" and not dom for status, dom in dmarc_hits):
+        warn.append("DMARC-pass ohne header.from")
+    if len(set(spf_vals)) > 1:
+        warn.append("Widersprüchliche SPF-Ergebnisse")
+    for e in dkim_eintraege:
+        if e["status"] == "pass" and any(
+                n["status"] == "fail" and e["d"] == n["d"]
+                and (not e["s"] or not n["s"] or e["s"] == n["s"])
+                and (not e["b"] or not n["b"] or e["b"].startswith(n["b"]) or n["b"].startswith(e["b"]))
+                for n in dkim_eintraege):
+            warn.append("Widersprüchliche DKIM-Ergebnisse für dieselbe Signatur")
+            break
+    if dmarc_mehrdeutig:
+        warn.append("Mehrdeutige DMARC-Ergebnisse in Authentication-Results")
+    if len(set(dmarc_froms)) > 1:
+        warn.append("Mehrdeutige header.from-Angaben in Authentication-Results")
+
+    if ist_relay_adr:
+        ref = relay_claim or dmarc_from or vd
+        if relay_claim and dmarc_from and not (passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from == "privaterelay.appleid.com"):
+            warn.append(f"Apple-Relay-Absender ({relay_claim}) weicht von DMARC header.from ({dmarc_from}) ab")
+        if relay_claim and not any(passt(d, relay_claim) for d in gut + spf_pass_doms
+                                   + ([dmarc_from] if dmarc == "pass" else [])):
+            warn.append("Ursprungsdomain der Relay-Adresse nicht bestätigt")
+        relay_dom_ok = (not relay_claim) or (not dmarc_from) or passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from == "privaterelay.appleid.com"
+        relay_belegt = bool(auth_list) and relay_dom_ok and (
+            (dmarc == "pass" and not dmarc_mehrdeutig)
+            or any(passt(d, ref) for d in gut)
+            or any(passt(d, ref) for d in spf_pass_doms)
+        )
+        relay = relay_belegt
+    else:
+        ref = vd
+        relay = False
+        if dmarc_from and vd and dmarc_from != vd:
+            warn.append(f"Absenderdomain ({vd}) weicht von DMARC-Header ({dmarc_from}) ab")
+
+    if not auth_list:
+        warn.append("Keine vertrauenswürdigen Apple-Authentication-Results")
+
+    ausger = any(passt(d, ref) for d in gut) or (relay and dmarc == "pass" and any(_ist_apple_host(d) or d == "privaterelay.appleid.com" for d in gut))
+    spf_ausger = any(passt(d, ref) for d in spf_pass_doms) or (relay and dmarc == "pass" and any(_ist_apple_host(d) or d == "privaterelay.appleid.com" for d in spf_pass_doms))
+    dmarc_gueltig = (dmarc == "pass") and (not dmarc_mehrdeutig) and (
+        (relay and (not relay_claim or not dmarc_from or passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from == "privaterelay.appleid.com"))
+        or ((not relay) and ((not dmarc_from) or passt(dmarc_from, ref)))
+    ) and not any("weicht von DMARC" in w for w in warn)
+
+    if dmarc == "fail":
+        warn.append("DMARC nicht bestanden")
+    elif not dmarc_gueltig:
+        if spf in ("fail", "softfail") and not ausger:
+            warn.append(f"SPF {spf} ohne passende DKIM-Signatur")
+        elif any(passt(d, ref) for d in schlecht) and not spf_ausger:
+            warn.append("DKIM nicht bestanden und kein passendes SPF-pass")
+        elif not spf_ausger and not ausger:
+            warn.append("Keine bestandene Echtheitsprüfung für Absenderdomain")
+    elif any(passt(d, ref) for d in schlecht) and not ausger:
+        warn.append("DKIM für Absenderdomain fehlgeschlagen")
+
+    return {
+        "absenderdomain": vd,
+        "originaldomain": ref,
+        "ueber_apple_relay": relay,
+        "spf": spf,
+        "dmarc": dmarc,
+        "dkim": "fail" if (schlecht and not gut) else ("pass" if gut else None),
+        "dkim_pass_domains": sorted(set(gut)),
+        "dkim_eintraege": dkim_eintraege,
+        "urteil": "auffaellig" if warn else "ok",
+        "warnungen": warn,
+    }
+
+
+def oneclick_dkim_ok(mail, echt=None):
+    """Prüft nach RFC 8058, ob genau die erfolgreiche DKIM-Signatur List-Unsubscribe und List-Unsubscribe-Post signiert."""
+    echt = echt or header_pruefung(mail)
+    if echt.get("urteil") != "ok":
+        return False
+    if any(sum(k.lower() == name for k, _ in mail.raw_items()) != 1
+           for name in ("list-unsubscribe", "list-unsubscribe-post")):
+        return False
+    signaturen = _signaturen(mail)
+    for pe in echt.get("dkim_eintraege", ()):
+        if pe["status"] != "pass" or not pe["d"] or not (pe["b"] or pe["s"]):
+            continue
+        # Die Signatur eines zweiten Versanddienstes allein gibt keine Abmeldung frei.
+        if ("." not in pe["d"] or _ist_suffix_stamm(pe["d"])
+                or not passt(pe["d"], echt.get("originaldomain", ""))):
+            continue
+        treffer = _dkim_treffer(
+            pe, signaturen,
+            # Kein zusätzlicher One-Click-Weg durch die Ausnahme für direkte Mails.
+            ohne_selektor_erlaubt=bool(echt.get("ueber_apple_relay") and echt.get("dmarc") == "pass"),
+        )
+        if len(treffer) != 1:
+            continue
+        if any(other["status"] != "pass" and other["d"] == pe["d"]
+               and (not other["s"] or other["s"] == treffer[0]["s"].lower())
+               and (not other["b"] or treffer[0]["b"].startswith(other["b"]))
+               for other in echt.get("dkim_eintraege", ())):
+            continue
+        signed = set(treffer[0]["h"].lower().split(":"))
+        if {"from", "list-unsubscribe", "list-unsubscribe-post"} <= signed:
+            return True
+    return False
+
+
+def absender_domains(mail):
+    """Alle Domains, unter denen ein Abmelde-Eintrag diese Mail wiedererkennt (inkl. Apple Relay)."""
+    von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
+    h = header_pruefung(mail)
+    d = {h["absenderdomain"], h["originaldomain"]} - {"", "privaterelay.appleid.com", "icloud.com"}
+    claim = _relay_claim(von)
+    return d, ("." + claim if claim else "")
+
+
+def oneclick(mail):
+    """HTTPS-Ziel der One-Click-Abmeldung, falls der Absender sie nach RFC 8058 anbietet."""
+    if "list-unsubscribe=one-click" != re.sub(r"\s", "", kopf(mail, "List-Unsubscribe-Post")).lower():
+        return None
+    for z in re.findall(r"<([^>]+)>", kopf(mail, "List-Unsubscribe")):
+        z = re.sub(r"\s", "", z)
+        if z.lower().startswith("https://"):
+            return z
+    return None
+
+
+def zeitpunkt(mail):
+    try:
+        t = email.utils.parsedate_to_datetime(kopf(mail, "Date"))
+        return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc).isoformat(timespec="seconds")
+    except Exception:
+        return None
+
+
+def jetzt():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------- Befehle ----------
+def cmd_verbindung(a, z):
+    with sitzung(z) as c:
+        o = ordnerliste(c)
+        has_move = hat_move(c)
+        has_uidplus = "UIDPLUS" in c.capabilities
+        has_condstore = "CONDSTORE" in c.capabilities
+        print(f"Serverfunktionen: MOVE={'ja' if has_move else 'nein'}, UIDPLUS={'ja' if has_uidplus else 'nein'}, CONDSTORE={'ja' if has_condstore else 'nein'}")
+        if has_move:
+            print("MOVE-Befund: " + ("Selbsttest mit zwei COPYUIDs" if _move_protokoll(c)
+                                       else "CAPABILITY") + ". COPYUID bleibt je Transfer Pflicht.")
+        else:
+            print("WARNUNG: Kein MOVE-Nachweis. Verschieben gesperrt. Selbsttest nur nach Freigabe.")
+        print(f"Anmeldung in Ordnung. {len(o)} Ordner:")
+        for name in sorted(o, key=str.casefold):
+            if b"\\noselect" in o[name][1]:
+                continue
+            oeffne(c, o, name)
+            print(f"  {name}: {len(uids(c, 'ALL'))}")
+        quellen(o)
+        pruefe_ziel(o)
+        ueberwacht_del = []
+        for kand in ("INBOX", finde_ordner(o, "Junk", b"\\junk"), ZIEL):
+            if kand and kand in o and b"\\noselect" not in o[kand][1] and kand not in ueberwacht_del:
+                ueberwacht_del.append(kand)
+        print("Als gelöscht markiert (\\Deleted):")
+        for name in ueberwacht_del:
+            oeffne(c, o, name)
+            n_del = len(_uid_suche(c, f"Prüfung auf \\Deleted in {name}", "DELETED"))
+            hinweis = " (sperrt MOVE)" if n_del else ""
+            print(f"  {name}: {n_del} \\Deleted{hinweis}")
+        if ZIEL not in o:
+            print(f"Filterziel „{ZIEL}“ fehlt. Selbsttest erst nach Einrichtung möglich.")
+        bereit = ZIEL in o and has_move
+        print("Schreibsimulation: " + ("Voraussetzungen erfüllt." if bereit else "Voraussetzungen fehlen.")
+              + " Nur lesend geprüft. Schreibrechte bleiben ungetestet.")
+
+
+def cmd_pruefen(a, z):
+    with sperre(z), sitzung(z) as c:
+        verlauf, index = lade(z / "Verlauf.json", {}), lade(z / "UidIndex.json", {})
+        bekannt_alt = set(lade(z / "Altbestand.json", {}).get("sha256", []))
+        bekannt_legacy = bekannt_alt | verlauf_altbestand_hashes(verlauf)
+        abm = lade(z / "Abmeldungen.json", {"eintraege": []})["eintraege"]
+        o, liste, junk_hinweise, neuer_index, offen, gesamt = ordnerliste(c), [], [], {}, 0, 0
+        for name in QUELLEN:
+            ordner_name = finde_ordner(o, name, b"\\junk" if name == "Junk" else None)
+            if not ordner_name:
+                continue
+            ist_junk = ordner_name.casefold() == "junk" or b"\\junk" in o[ordner_name][1]
+            val = oeffne(c, o, ordner_name)
+            for uid in uids(c, "ALL"):
+                gesamt += 1
+                key = f"{ordner_name}|{val}|{uid}"
+                h = index.get(key)
+                # Prüfen, ob ein bekannter Eintrag ein offenes Problem / Junk-Rettungsfall hat
+                vk, ve = verlauf_nach_instanz_oder_hash(verlauf, ordner_name, val, uid, h, allow_legacy_hash=False) if h else (None, None)
+                hat_klaerung = bool(ve and (
+                    ve.get("status") in ("fehler", "uebersprungen", "in_arbeit")
+                    or (ve.get("status") == "offen" and (ve.get("ordner") != ordner_name or ve.get("uidvalidity") != val))
+                ))
+                ist_junk_offen = bool(ist_junk and (
+                    (ve and ve.get("status") not in ("verschoben", "zurueckgeholt", "gerettet"))
+                    or (not ve and h in bekannt_legacy)
+                ))
+                ist_bekannt_inst = bool(ve or (h and h in bekannt_legacy))
+                if h and ist_bekannt_inst and not hat_klaerung and not ist_junk_offen:
+                    neuer_index[key] = h
+                    continue
+                if len(liste) >= a.max and not ist_junk_offen:
+                    offen += 1
+                    continue
+                hd = hole_detail(c, uid)
+                if hd is None:
+                    continue
+                roh, flags, internal_utc = hd["roh"], hd["flags"], hd["internal_utc"]
+                h = sha(roh)
+                neuer_index[key] = h
+                vk, ve = verlauf_nach_instanz_oder_hash(verlauf, ordner_name, val, uid, h, allow_legacy_hash=False)
+                hat_klaerung = bool(ve and (
+                    ve.get("status") in ("fehler", "uebersprungen", "in_arbeit")
+                    or (ve.get("status") == "offen" and (ve.get("ordner") != ordner_name or ve.get("uidvalidity") != val))
+                ))
+                ist_junk_offen = bool(ist_junk and (
+                    (ve and ve.get("status") not in ("verschoben", "zurueckgeholt", "gerettet"))
+                    or (not ve and h in bekannt_legacy)
+                ))
+                ist_bekannt_inst = bool(ve or (h in bekannt_legacy))
+                if ist_bekannt_inst and not hat_klaerung and not ist_junk_offen:
+                    continue
+                mail, inhalt = zerlege(roh)
+                inhalt.pop("html_roh", None)
+                for feld in ("text", "html_als_text"):
+                    if len(inhalt[feld]) > TEXT_LIMIT:
+                        inhalt[feld] = inhalt[feld][:TEXT_LIMIT] + " […]"
+                        inhalt["gekuerzt"] = f"Ganze Mail: lesen --ordner {ordner_name} --uid {uid}"
+                treffer = [e["id"] for e in abm if e["status"] in ("abgemeldet", "angenommen") and zuordnung(e, mail)]
+                betreff_maskiert = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+                eintrag = {
+                    "instanz_id": instanz_id(ordner_name, val, uid, h),
+                    "sha256": h,
+                    "ordner": ordner_name,
+                    "uid": uid,
+                    "uidvalidity": val,
+                    "message_id_sha256": mid_hash(mail),
+                    "datum_utc": internal_utc or zeitpunkt(mail),
+                    "empfang_utc": internal_utc,
+                    "von": kopf(mail, "From"),
+                    "an": kopf(mail, "To"),
+                    "betreff": betreff_maskiert,
+                    "markiert": b"\\flagged" in flags,
+                    "echtheit": header_pruefung(mail),
+                    "one_click_abmeldung": bool(oneclick(mail)),
+                    "bereits_abgemeldet": treffer,
+                    **inhalt,
+                }
+                if hat_klaerung:
+                    eintrag["klaerungsfall"] = True
+                    eintrag["klaerungsgrund"] = ve.get("status_grund") or f"Status={ve.get('status')} (ggf. Ordnerkennung geändert)"
+                if ist_junk_offen:
+                    eintrag["junk_offen"] = True
+                    eintrag["junk_hinweis"] = "Liegt noch in Junk (Apple löscht Spam nach 30 Tagen). Nach Ja per 'retten' in INBOX holen."
+                    junk_hinweise.append(eintrag)
+                if len(liste) < a.max or ist_junk_offen:
+                    liste.append(eintrag)
+        schreibe(z / "UidIndex.json", neuer_index)
+        schreibe(z / "Pruefliste.json", {
+            "erstellt_utc": jetzt(),
+            "in_inbox_und_junk": gesamt,
+            "neu": len(liste),
+            "noch_offen": offen,
+            "junk_offen": len(junk_hinweise),
+            "eintraege": liste,
+        })
+    print(f"{gesamt} Mails in INBOX und Junk, {len(liste)} neu/offen"
+          + (f", {offen} weitere im nächsten Lauf" if offen else "")
+          + (f", {len(junk_hinweise)} ungeklärte/behaltene in Junk (30-Tage-Löschung beachten)" if junk_hinweise else "") + ".")
+    for e in liste:
+        print(f"  {e['ordner']} UID {e['uid']} | {e['von'][:60]} | {e['betreff'][:80]}"
+              + (" | AUFFÄLLIG" if e["echtheit"]["urteil"] != "ok" else "")
+              + (" | JUNK-OFFEN (retten?)" if e.get("junk_offen") else "")
+              + (" | KLÄRUNG" if e.get("klaerungsfall") else "")
+              + (" | trotz Abmeldung?" if e["bereits_abgemeldet"] else ""))
+
+
+# ---------- Sichere lokale Dateiablage (Fund 9) ----------
+def _sicherer_ordner(pfad):
+    if pfad.exists() and pfad.is_symlink():
+        raise Stopp(f"Zielordner {pfad} ist ein Symlink – abgelehnt.")
+    pfad.mkdir(parents=True, exist_ok=True)
+    if pfad.is_symlink():
+        raise Stopp(f"Zielordner {pfad} ist ein Symlink – abgelehnt.")
+    os.chmod(pfad, 0o700)
+
+
+def _sicher_kuerzen(name, max_bytes=120):
+    b = name.encode("utf-8", "replace")
+    if len(b) <= max_bytes:
+        return name
+    p = Path(name)
+    suf = p.suffix
+    suf_b = suf.encode("utf-8", "replace")
+    if len(suf_b) >= max_bytes - 4:
+        suf = ""
+        suf_b = b""
+    rest = max_bytes - len(suf_b)
+    stem_b = p.stem.encode("utf-8", "replace")[:rest]
+    stem = stem_b.decode("utf-8", "ignore") or "anhang"
+    return stem + suf
+
+
+def _sicherer_name(roh_name):
+    base = re.split(r"[/\\]", str(roh_name or "anhang"))[-1]
+    clean = re.sub(r"[\x00-\x1f/\\:]", "_", base).lstrip(". ")
+    if not clean or clean in (".", ".."):
+        clean = "anhang"
+    return _sicher_kuerzen(clean, 120)
+
+
+def dateiname(teil):
+    return _sicherer_name(teil.get_filename())
+
+
+def _sicher_kuerzen_mit_zusatz(name, zusatz="", max_bytes=120):
+    p = Path(name)
+    suf = p.suffix
+    zusatz_b = zusatz.encode("utf-8", "replace")
+    suf_b = suf.encode("utf-8", "replace")
+    if len(suf_b) + len(zusatz_b) >= max_bytes - 4:
+        suf = ""
+        suf_b = b""
+    rest = max_bytes - len(suf_b) - len(zusatz_b)
+    stem_b = p.stem.encode("utf-8", "replace")[:max(1, rest)]
+    stem = stem_b.decode("utf-8", "ignore") or "anhang"
+    return f"{stem}{zusatz}{suf}"
+
+
+def _schreibe_exklusiv(ordner, name, daten):
+    _sicherer_ordner(ordner)
+    for n in range(0, 1000):
+        kandidat = _sicher_kuerzen_mit_zusatz(name, "" if n == 0 else f" ({n})", 120)
+        p = ordner / kandidat
+        if p.is_symlink():
+            raise Stopp(f"Zieldatei {p} ist ein Symlink – abgelehnt.")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(p, flags, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as f:
+            f.write(daten)
+        return p, kandidat
+    raise Stopp("Kein freier Dateiname im Arbeitsverzeichnis.")
+
+
+def cmd_lesen(a, z):
+    with sitzung(z) as c:
+        val_lesen = oeffne(c, ordnerliste(c), a.ordner)
+        roh, _, internal_utc = hole(c, a.uid)
+    if roh is None:
+        raise Stopp("Diese UID gibt es in dem Ordner nicht.")
+    mail, inhalt = zerlege(roh)
+    betreff = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+    print(json.dumps({
+        "von": kopf(mail, "From"),
+        "an": kopf(mail, "To"),
+        "kopie": kopf(mail, "Cc"),
+        "betreff": betreff,
+        "datum_utc": internal_utc or zeitpunkt(mail),
+        "sha256": sha(roh),
+        "echtheit": header_pruefung(mail),
+        "one_click_abmeldung": bool(oneclick(mail)),
+        **inhalt,
+    }, ensure_ascii=False, indent=1))
+    if a.anhaenge:
+        echt = header_pruefung(mail)
+        if echt["urteil"] != "ok":
+            raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + ". Anhänge nicht exportiert.")
+        verlauf = lade(z / "Verlauf.json", {})
+        _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val_lesen, a.uid, sha(roh))
+        if v and (v.get("entscheidung") != "behalten" or v.get("anhaenge_status") == "gesperrt"):
+            raise Stopp("Anhänge dieser Mail sind gesperrt oder nicht zum Behalten entschieden.")
+        ziel = Path(a.anhaenge)
+        _sicherer_ordner(ziel)
+        for art, teil, name, daten, defekt in _durchlaufe_mime(mail):
+            if art != "anhang":
+                continue
+            if defekt:
+                raise Stopp("Beschädigter Anhang wird nicht exportiert.")
+            p, _ = _schreibe_exklusiv(ziel, _sicherer_name(name), daten)
+            print(f"Anhang gespeichert: {p} ({len(daten)} Bytes, SHA-256 {sha(daten)})")
+
+
+MONATE = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def imap_datum(iso):
+    d = dt.date.fromisoformat(iso)
+    return f"{d.day:02d}-{MONATE[d.month - 1]}-{d.year}"
+
+
+def cmd_suchen(a, z):
+    """Vorauswahl über das Datum auf dem Server, Textvergleich hier (Umlaute sicher, unabhängig vom Server)."""
+    with sitzung(z) as c:
+        o, treffer, stop = ordnerliste(c), 0, False
+        namen = [a.ordner] if a.ordner else [n for n in o if b"\\noselect" not in o[n][1]]
+        for name in namen:
+            oeffne(c, o, name)
+            for uid in reversed(uids(c, "SINCE", imap_datum(a.seit)) if a.seit else uids(c, "ALL")):
+                roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]" if a.text else "BODY.PEEK[HEADER]")
+                if roh is None:
+                    continue
+                mail = email.message_from_bytes(roh, policy=email.policy.default)
+                if a.von and a.von.casefold() not in kopf(mail, "From").casefold():
+                    continue
+                if a.betreff and a.betreff.casefold() not in kopf(mail, "Subject").casefold():
+                    continue
+                if a.text:
+                    i = zerlege(roh)[1]
+                    if a.text.casefold() not in (i["text"] + " " + i["html_als_text"] + " " + kopf(mail, "Subject")).casefold():
+                        continue
+                betr = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+                print(f"{name} | UID {uid} | {(internal_utc or zeitpunkt(mail) or '?')[:16]} | {kopf(mail, 'From')} | {betr}")
+                treffer += 1
+                if a.max > 0 and treffer >= a.max:
+                    stop = True
+                    break
+            if stop:
+                break
+    if stop:
+        print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: Trefferlimit erreicht – mit --max 0 vollständig suchen.")
+    else:
+        print(f"{treffer} Treffer (vollständig durchsucht).")
+
+
+def cmd_entscheiden(a, z):
+    neu = json.loads(Path(a.datei).read_text(encoding="utf-8"))
+    with sperre(z):
+        eintraege = lade(z / "Pruefliste.json", {"eintraege": []})["eintraege"]
+        by_inst = {e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"]): e for e in eintraege}
+        verlauf, lern = lade(z / "Verlauf.json", {}), lade(z / "Lernregeln.json", {})
+        index = lade(z / "UidIndex.json", {})
+        fertig, probleme = [], []
+        gesehene_iids_stapel = {}
+        for n in neu:
+            iid = n.get("instanz_id")
+            e = by_inst.get(iid) if isinstance(iid, str) else None
+            if e is None:
+                probleme.append("instanz_id steht nicht in der Prüfliste oder fehlt")
+                continue
+            if "sha256" in n and n["sha256"] != e["sha256"]:
+                probleme.append("sha256 stimmt nicht mit der instanz_id überein")
+                continue
+            kurz = f"{e['betreff'][:50]}"
+            # Veralteten Stand prüfen
+            if (n.get("ordner") and n["ordner"] != e["ordner"]) or (n.get("uidvalidity") and n["uidvalidity"] != e["uidvalidity"]) or (n.get("uid") and n["uid"] != e["uid"]):
+                probleme.append(f"{kurz}: Entscheidung bezieht sich auf einen veralteten Stand")
+                continue
+            idx_key = f"{e['ordner']}|{e['uidvalidity']}|{e['uid']}"
+            if idx_key in index and index[idx_key] != e["sha256"]:
+                probleme.append(f"{kurz}: Mail unter dieser UID hat sich geändert (veralteter Stand)")
+                continue
+            # Bestehende 'behalten'-Entscheidung darf nicht überschrieben werden
+            e_iid = e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"])
+            if e_iid in gesehene_iids_stapel:
+                probleme.append(f"{kurz}: doppelte oder widersprüchliche Entscheidung im selben Stapel")
+                gesehene_iids_stapel[e_iid] = "KONFLIKT"
+                continue
+            gesehene_iids_stapel[e_iid] = True
+            _, alt_v = verlauf_nach_instanz_oder_hash(verlauf, e["ordner"], e["uidvalidity"], e["uid"], e["sha256"], allow_legacy_hash=False)
+            if alt_v and alt_v.get("transfer") is not None:
+                probleme.append(f"{kurz}: Transfer ungeklärt, beide Ordner prüfen")
+                continue
+            if alt_v and alt_v.get("entscheidung") == "behalten" and n.get("entscheidung") == "aussortieren":
+                probleme.append(f"{kurz}: bereits mit 'behalten' entschieden – zum Ändern sperrt entsch.")
+                continue
+            if n.get("entscheidung") not in ("behalten", "aussortieren") or n.get("art") not in ARTEN or not n.get("grund"):
+                probleme.append(f"{kurz}: entscheidung (behalten/aussortieren), art ({', '.join(sorted(ARTEN))}) und grund sind Pflicht")
+                continue
+            if n["entscheidung"] == "aussortieren":
+                d = e["echtheit"]["originaldomain"]
+                if e["echtheit"]["urteil"] != "ok":
+                    probleme.append(f"{kurz}: Echtheit auffällig, bleibt liegen und wird gemeldet")
+                    continue
+                if IMMER_BEHALTEN.search(d):
+                    probleme.append(f"{kurz}: {d} wird immer behalten")
+                    continue
+                if e["markiert"]:
+                    probleme.append(f"{kurz}: von {NUTZER} markiert, bleibt liegen")
+                    continue
+                if n["art"] in BEHALTEN_ARTEN:
+                    probleme.append(f"{kurz}: Widerspruch – Art „{n['art']}“ darf nicht aussortiert werden")
+                    continue
+            fertig.append((n, e, e_iid))
+        fertig = [(n, e, e_iid) for n, e, e_iid in fertig if gesehene_iids_stapel.get(e_iid) is True]
+        for n, e, e_iid in fertig:
+            betr_safe = "(Anmeldecode, Betreff ausgeblendet)" if n["art"] == "code" else maskiere_codes(e["betreff"], e["betreff"])
+            verlauf[e_iid] = {
+                "sha256": e["sha256"],
+                "entscheidung": n["entscheidung"],
+                "art": n["art"],
+                "grund": n["grund"],
+                "von": e["von"],
+                "betreff": betr_safe,
+                "ordner": e["ordner"],
+                "uid": e["uid"],
+                "uidvalidity": e["uidvalidity"],
+                "datum_utc": e["datum_utc"],
+                "message_id_sha256": e["message_id_sha256"],
+                "entschieden_utc": jetzt(),
+                "status": "offen" if n["entscheidung"] == "aussortieren" else "bleibt",
+            }
+            if n["entscheidung"] == "behalten" and e["anhaenge"]:
+                # Auffällige Mails: Anhänge nicht anfassen, nur melden
+                verlauf[e_iid]["anhaenge_status"] = "offen" if e["echtheit"]["urteil"] == "ok" else "gesperrt"
+            if e["echtheit"]["urteil"] == "ok" and e["echtheit"]["originaldomain"]:
+                r = lern.setdefault(e["echtheit"]["originaldomain"], {"behalten": 0, "aussortieren": 0, "arten": {}})
+                r[n["entscheidung"]] += 1
+                r["arten"][n["art"]] = r["arten"].get(n["art"], 0) + 1
+        schreibe(z / "Verlauf.json", verlauf)
+        schreibe(z / "Lernregeln.json", lern)
+    print(f"{len(fertig)} Entscheidungen übernommen: {sum(n['entscheidung'] == 'behalten' for n, _, _ in fertig)} behalten, "
+          f"{sum(n['entscheidung'] == 'aussortieren' for n, _, _ in fertig)} aussortieren.")
+    for p in probleme:
+        print("NICHT übernommen –", p)
+    alt_hashes = verlauf_altbestand_hashes(verlauf)
+    fehlt = [e for e in eintraege if (e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"])) not in verlauf and e["sha256"] not in alt_hashes]
+    if fehlt:
+        print(f"Noch ohne Entscheidung: {len(fehlt)}")
+    return 1 if probleme else 0
+
+
+def _lernregel_anpassen(lern, dom, neu_ent, neu_art, alt_ent=None, alt_art=None, grund=None):
+    if not dom:
+        return
+    r = lern.setdefault(dom, {"behalten": 0, "aussortieren": 0, "arten": {}})
+    if alt_ent and r.get(alt_ent, 0) > 0:
+        r[alt_ent] -= 1
+    if alt_art and r.get("arten", {}).get(alt_art, 0) > 0:
+        r["arten"][alt_art] -= 1
+        if r["arten"][alt_art] == 0:
+            del r["arten"][alt_art]
+    r[neu_ent] = r.get(neu_ent, 0) + 1
+    r.setdefault("arten", {})[neu_art] = r["arten"].get(neu_art, 0) + 1
+    if alt_ent is not None or grund:
+        r.setdefault("korrekturen", []).append({
+            "am_utc": jetzt(),
+            "von_entscheidung": alt_ent,
+            "zu_entscheidung": neu_ent,
+            "von_art": alt_art,
+            "zu_art": neu_art,
+            "grund": grund or "",
+        })
+
+
+def cmd_korrigieren(a, z):
+    if a.entscheidung not in ("behalten", "aussortieren") or a.art not in ARTEN or not a.grund:
+        raise Stopp(f"entscheidung (behalten/aussortieren), art ({', '.join(sorted(ARTEN))}) und grund sind Pflicht.")
+    with sperre(z), sitzung(z) as c:
+        o = ordnerliste(c)
+        val = oeffne(c, o, a.ordner)
+        hd = hole_detail(c, a.uid)
+        if hd is None:
+            raise Stopp(f"UID {a.uid} gibt es in „{a.ordner}“ nicht.")
+        roh, flags, flags_ok, internal_utc = hd["roh"], hd["flags"], hd["flags_ok"], hd["internal_utc"]
+        mail, inhalt = zerlege(roh)
+        echt = header_pruefung(mail)
+        if a.entscheidung == "aussortieren":
+            if echt["urteil"] != "ok":
+                raise Stopp("Echtheit auffällig, darf nicht aussortiert werden.")
+            if IMMER_BEHALTEN.search(echt["originaldomain"]):
+                raise Stopp(f"{echt['originaldomain']} wird immer behalten.")
+            if not flags_ok:
+                raise Stopp("Server lieferte keine FLAGS – Aussortieren gesperrt.")
+            if b"\\flagged" in flags:
+                raise Stopp(f"Von {NUTZER} markierte Mail darf nicht aussortiert werden.")
+            if a.art in BEHALTEN_ARTEN:
+                raise Stopp(f"Widerspruch: Art „{a.art}“ darf nicht aussortiert werden.")
+        h = sha(roh)
+        iid = instanz_id(a.ordner, val, a.uid, h)
+        verlauf, lern = lade(z / "Verlauf.json", {}), lade(z / "Lernregeln.json", {})
+        alt_k, alt_v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h)
+        if alt_v and alt_v.get("transfer") is not None:
+            raise Stopp("Ungeklärter Transfer. Beide Ordner prüfen, keine erneute Bewegung auslösen.")
+        alt_ent = alt_v.get("entscheidung") if alt_v else None
+        alt_art = alt_v.get("art") if alt_v else None
+        betr = "(Anmeldecode, Betreff ausgeblendet)" if a.art == "code" else maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+        neu_v = {
+            **(alt_v or {}),
+            "sha256": h,
+            "entscheidung": a.entscheidung,
+            "art": a.art,
+            "grund": a.grund,
+            "von": kopf(mail, "From"),
+            "betreff": betr,
+            "ordner": a.ordner,
+            "uid": a.uid,
+            "uidvalidity": val,
+            "datum_utc": internal_utc or zeitpunkt(mail),
+            "message_id_sha256": mid_hash(mail),
+            "entschieden_utc": jetzt(),
+            "korrigiert_utc": jetzt(),
+            "status": "offen" if a.entscheidung == "aussortieren" else "bleibt",
+        }
+        if a.entscheidung == "behalten" and inhalt["anhaenge"]:
+            neu_v["anhaenge_status"] = "offen" if echt["urteil"] == "ok" else "gesperrt"
+        elif a.entscheidung == "aussortieren":
+            neu_v.pop("anhaenge_status", None)
+        if alt_k and alt_k != iid and alt_k in verlauf:
+            del verlauf[alt_k]
+        verlauf[iid] = neu_v
+        if echt["urteil"] == "ok" and echt["originaldomain"]:
+            _lernregel_anpassen(lern, echt["originaldomain"], a.entscheidung, a.art, alt_ent, alt_art, a.grund)
+        schreibe(z / "Verlauf.json", verlauf)
+        schreibe(z / "Lernregeln.json", lern)
+        print(f"Korrigiert: {a.ordner} UID {a.uid} -> {a.entscheidung} ({a.art})")
+
+
+# ---------- Anhänge ----------
+ENDGUELTIG = ("abgelegt", "schon_in_dropbox", "nicht_noetig")
+
+
+def ist_anhang(teil):
+    typ = teil.get_content_type()
+    if typ == "message/rfc822":
+        return True
+    if teil.is_multipart():
+        return False
+    return not (typ in ("text/plain", "text/html") and not teil.get_filename() and teil.get_content_disposition() != "attachment")
+
+
+def anhaenge_nachziehen(verlauf, journal):
+    for v in verlauf.values():
+        if v.get("anhaenge_status") in ("offen", "fertig") and "anhaenge" in v:
+            alle_fertig = all(journal.get(h, {}).get("status") in ENDGUELTIG for h in v["anhaenge"])
+            v["anhaenge_status"] = "fertig" if alle_fertig else "offen"
+
+
+def cmd_anhaenge_offen(a, z):
+    offen = [v for v in lade(z / "Verlauf.json", {}).values() if v.get("anhaenge_status") == "offen"]
+    journal = lade(z / "AnhangJournal.json", {})
+    for v in offen:
+        anhaenge = [journal[h] for h in v.get("anhaenge", []) if h in journal]
+        unklar = [j["name"] for j in anhaenge if j.get("status") == "unklar" and not _dublette_offen(j)]
+        hinweis = (f" | wartet auf {NUTZER}: {', '.join(unklar)}" if unklar else "")
+        if any(_dublette_offen(j) for j in anhaenge):
+            hinweis += " | Dropbox-Vergleich ausstehend"
+        print(f"{v['ordner']} UID {v['uid']} | {v['von'][:60]} | {v['betreff'][:80]}" + hinweis)
+    print(f"{len(offen)} Mails mit offenen Anhängen.")
+
+
+_DROPBOX = inventar.Spec("dropbox", "/", exclude=(), path="path_display")
+
+
+def _dropbox_spec(ausschluss):
+    """Dropbox-Ordner, in die nie abgelegt wird, z. B. [["archiv", "sicherungen"]]."""
+    return inventar.Spec("dropbox", "/", exclude=tuple(
+        tuple(str(teil).strip().lower() for teil in pfad if str(teil).strip())
+        for pfad in ausschluss if pfad), path="path_display")
+
+
+def _ablage_erlaubt(pfad):
+    try:
+        return not _DROPBOX.blocked(pfad)
+    except inventar.Fehler:
+        return False
+
+
+def _lade_bestand(pfad):
+    try:
+        return inventar.inventory(inventar.read(pfad), _DROPBOX)
+    except inventar.Fehler as ex:
+        raise Stopp(str(ex)) from None
+
+
+def _dublette_offen(j):
+    # Auch vor diesem Update zurückgestellte Fälle der v2-Fassung erkennen.
+    return j.get("status") == "unklar" and (
+        "dropbox_pruefung" in j or str(j.get("grund", "")).startswith("Mögliches Duplikat in Dropbox: "))
+
+
+def _abgleich_anhang(j, bestand, groesse):
+    """Ein gültiger Treffer genügt. Sonst alle gleich großen Dateien ohne Hash prüfen."""
+    wartend = _dublette_offen(j)
+    if bestand is None:
+        if wartend:
+            raise Stopp("Dropbox-Vergleich offen. Vollständigen Bestand mit --bestand angeben.")
+        return [], None
+    if j["status"] not in ("offen", "unklar", "abgelegt", "schon_in_dropbox"):
+        return [], None
+    key = j["content_hash"], groesse
+    if key in bestand:
+        for feld in ("dropbox_pruefung", "grund", "dropbox_id", "id", "rev"):
+            j.pop(feld, None)
+        j.update(status="schon_in_dropbox", dropbox_pfad=bestand[key], am_utc=jetzt())
+        version = bestand.versionen[bestand[key]]
+        if version["id"] and version["rev"]:
+            j.update(id=version["id"], rev=version["rev"])
+        return [], None
+    # Dropbox-Dateien werden bei der Ablage umbenannt. Der ursprüngliche Name
+    # darf deshalb keinen gleich großen Kandidaten aus dem Vergleich entfernen.
+    kandidaten = [pfad for sz, _, pfad in bestand.ohne_hash if sz == groesse]
+    if kandidaten:
+        if not wartend:
+            j["dropbox_pruefung"] = {"status": j["status"], "grund": j.get("grund")}
+        else:
+            j.setdefault("dropbox_pruefung", {"status": "offen"})
+        j.update(status="unklar", grund="Gleiche Größe ohne Dropbox-Hash. Vor einer Ablage per Download prüfen.")
+        return kandidaten, None
+    if wartend:
+        alt = j.pop("dropbox_pruefung", {})
+        j["status"] = alt.get("status", "offen")
+        j.pop("grund", None)
+        if alt.get("grund"):
+            j["grund"] = alt["grund"]
+    if j["status"] in ("abgelegt", "schon_in_dropbox"):
+        for feld in ("dropbox_pfad", "dropbox_id", "id", "rev"):
+            j.pop(feld, None)
+        j.update(status="offen")
+        return [], "Frühere Ablage im vollständigen Bestand nicht gefunden, erneut offen"
+    return [], None
+
+
+def cmd_anhaenge(a, z):
+    """Legt die Anhänge unter zustand/anhaenge/ bereit. Schreibt nichts nach Dropbox."""
+    with sperre(z):
+        with sitzung(z) as c:
+            val = oeffne(c, ordnerliste(c), a.ordner)
+            roh, _, _ = hole(c, a.uid)
+        if roh is None:
+            raise Stopp("Diese UID gibt es in dem Ordner nicht. Mail verschoben? Mit suchen finden.")
+        h_mail = sha(roh)
+        mail = email.message_from_bytes(roh, policy=email.policy.default)
+        echt = header_pruefung(mail)
+        if echt["urteil"] != "ok":
+            raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + f". Anhänge nicht anfassen, {NUTZER} melden.")
+        verlauf, journal = lade(z / "Verlauf.json", {}), lade(z / "AnhangJournal.json", {})
+        _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h_mail)
+        if not v or v.get("entscheidung") != "behalten":
+            raise Stopp("Anhänge nur für entschiedene Mails („behalten“) bereitlegen. Aktueller Stand/UID weicht ab.")
+        if v.get("ordner") and v.get("uid") is not None and (v["ordner"] != a.ordner or v["uid"] != a.uid or v.get("uidvalidity") != val):
+            raise Stopp("Ordner, UIDVALIDITY oder UID stimmt nicht mit dem Verlauf überein.")
+        if v.get("anhaenge_status") == "gesperrt":
+            raise Stopp("Anhänge dieser Mail sind gesperrt.")
+        bestand = _lade_bestand(a.bestand) if a.bestand else None
+        ablage = z / "anhaenge"
+        _sicherer_ordner(ablage)
+        liste, erg = [], []
+        for art, teil, raw_name, daten, defekt in _durchlaufe_mime(mail):
+            if art != "anhang":
+                continue
+            h, name = sha(daten), _sicherer_name(raw_name)
+            if defekt:
+                # Eine beschädigte Nutzlast darf weder leere noch intakte Anhänge
+                # mit demselben dekodierten Inhalt im gemeinsamen Journal überschreiben.
+                h = sha(f"defekt|{h_mail}|{len(liste)}|{h}".encode())
+            if h in liste:
+                continue
+            liste.append(h)
+            j = journal.setdefault(h, {
+                "name": name,
+                "bytes": len(daten),
+                "status": "offen",
+                "mail": {"von": kopf(mail, "From"), "betreff": maskiere_codes(kopf(mail, "Subject")), "datum_utc": zeitpunkt(mail)},
+            })
+            j["content_hash"] = content_hash(daten)
+            hinweis_bestand, kandidaten = None, []
+            if defekt:
+                j.update(status="unklar", defekt=True, grund="Anhang/MIME beschädigt (Dekodierfehler)")
+            elif not daten:
+                j.update(status="nicht_noetig", grund="leerer Anhang")
+            else:
+                kandidaten, hinweis_bestand = _abgleich_anhang(j, bestand, len(daten))
+            e = {"sha256": h, "name": name, "bytes": len(daten), "typ": teil.get_content_type(),
+                 "content_hash": j["content_hash"], "status": j["status"]}
+            if teil.get_content_maintype() == "image" and teil.get("Content-ID"):
+                e["eingebettet_cid"] = True
+            if defekt or kandidaten:
+                e["hinweis"] = j["grund"]
+                if defekt:
+                    e["defekt"] = True
+                if kandidaten:
+                    e["duplikat_verdacht"] = kandidaten[0]
+                    e["duplikat_kandidaten"] = kandidaten
+                    e["duplikat_versionen"] = [bestand.versionen[p] for p in kandidaten]
+            elif j["status"] in ENDGUELTIG:
+                e["hinweis"] = j.get("dropbox_pfad") or j.get("grund", "")
+            else:
+                arbeits_dir = ablage / h[:16]
+                _sicherer_ordner(arbeits_dir)
+                vorher = j.get("arbeitsdatei")
+                if vorher and _sicherer_name(vorher) != vorher:
+                    raise Stopp("Ungültiger Arbeitsdateiname im Journal.")
+                if vorher and (arbeits_dir / vorher).exists() and not (arbeits_dir / vorher).is_symlink() and (arbeits_dir / vorher).read_bytes() == daten:
+                    p, real_name = arbeits_dir / vorher, vorher
+                else:
+                    p, real_name = _schreibe_exklusiv(arbeits_dir, name, daten)
+                    j["arbeitsdatei"] = real_name
+                e["datei"] = str(p)
+                if hinweis_bestand:
+                    e["hinweis"] = hinweis_bestand
+            erg.append(e)
+        v["anhaenge"] = liste
+        anhaenge_nachziehen(verlauf, journal)
+        schreibe(z / "AnhangJournal.json", journal)
+        schreibe(z / "Verlauf.json", verlauf)
+    print(json.dumps(erg, ensure_ascii=False, indent=1))
+    if bestand is None:
+        print("Hinweis: ohne --bestand wurde nur gegen das eigene Journal geprüft, nicht gegen ganz Dropbox.")
+
+
+def _loesche_eigene_arbeitsdatei(basis_dir, sub_name, datei_name, soll_sha, soll_bytes):
+    """Löscht ausschließlich die eigene unveränderte Arbeitsdatei über kontrollierte Verzeichnis-FDs."""
+    if not re.fullmatch(r"[a-f0-9]{64}", soll_sha) or sub_name != soll_sha[:16]:
+        raise Stopp("Ungültige Anhangkennung.")
+    if not basis_dir.exists() or not datei_name:
+        return
+    fname = Path(datei_name).name
+    if not fname or fname != datei_name or fname in (".", ".."):
+        raise Stopp("Ungültiger Arbeitsdateiname.")
+    o_dir = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        base_fd = os.open(basis_dir, o_dir)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            sub_fd = os.open(sub_name, o_dir, dir_fd=base_fd)
+        except FileNotFoundError:
+            return
+        try:
+            try:
+                f_fd = os.open(fname, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=sub_fd)
+            except FileNotFoundError:
+                return
+            try:
+                st_info = os.fstat(f_fd)
+                if not stat.S_ISREG(st_info.st_mode):
+                    raise Stopp("Arbeitsdatei ist keine reguläre Datei – nicht gelöscht.")
+                with os.fdopen(os.dup(f_fd), "rb") as f:
+                    daten = f.read(soll_bytes + 1)
+            finally:
+                os.close(f_fd)
+            if len(daten) != soll_bytes or sha(daten) != soll_sha:
+                raise Stopp(f"Arbeitsdatei {fname} wurde verändert – aus Sicherheit nicht gelöscht.")
+            # Erst in ein eigenes privates Verzeichnis verschieben, dann Identität
+            # erneut prüfen. Keine ersetzte Datei über den ursprünglichen Pfad löschen.
+            isoliert = ".pruefung-" + secrets.token_hex(12)
+            os.mkdir(isoliert, mode=0o700, dir_fd=sub_fd)
+            tmp_fd = os.open(isoliert, o_dir, dir_fd=sub_fd)
+            try:
+                os.rename(fname, "inhalt", src_dir_fd=sub_fd, dst_dir_fd=tmp_fd)
+                akt = os.stat("inhalt", dir_fd=tmp_fd, follow_symlinks=False)
+                if not os.path.samestat(akt, st_info) or akt.st_size != soll_bytes or akt.st_mtime_ns != st_info.st_mtime_ns:
+                    raise Stopp(f"Arbeitsdatei ausgetauscht. Inhalt in {isoliert}/inhalt gesichert.")
+                os.unlink("inhalt", dir_fd=tmp_fd)
+            finally:
+                os.close(tmp_fd)
+                with contextlib.suppress(OSError):
+                    os.rmdir(isoliert, dir_fd=sub_fd)
+        finally:
+            os.close(sub_fd)
+        with contextlib.suppress(OSError):
+            os.rmdir(sub_name, dir_fd=base_fd)
+    finally:
+        os.close(base_fd)
+
+
+def cmd_anhang_fertig(a, z):
+    """Datei: Liste von {"sha256","status","grund"} und bei "abgelegt"/"schon_in_dropbox" zusätzlich
+    "dropbox_pfad","size" und ("dropbox_id" oder "rev") aus der Dropbox-Antwort NACH dem Upload.
+    "content_hash" muss vom Connector stammen. Falls er fehlt, separat zurückladen und --rueckdownload nutzen."""
+    neu = json.loads(Path(a.datei).read_text(encoding="utf-8"))
+    neu = neu if isinstance(neu, list) else [neu]
+    if not neu or any(not isinstance(n, dict) or not isinstance(n.get("sha256"), str) for n in neu):
+        raise Stopp("Ungültige Anhangbelege.")
+    if len({n["sha256"] for n in neu}) != len(neu):
+        raise Stopp("Widersprüchliche oder doppelte Anhangbelege.")
+    download = getattr(a, "rueckdownload", None)
+    if download and (len(neu) != 1 or neu[0].get("status") not in ("abgelegt", "schon_in_dropbox")):
+        raise Stopp("Rückdownload nur für genau einen Ablagebeleg.")
+    probleme = 0
+    with sperre(z):
+        verlauf, journal = lade(z / "Verlauf.json", {}), lade(z / "AnhangJournal.json", {})
+        for n in neu:
+            j, st = journal.get(n["sha256"]), n.get("status")
+            fehlt = None
+            pfad_db = n.get("dropbox_pfad")
+            if not j:
+                fehlt = "unbekannter Anhang, erst mit anhaenge bereitlegen"
+            elif _dublette_offen(j):
+                fehlt = "Dropbox-Vergleich offen. Erst anhaenge mit aktuellem Bestand wiederholen"
+            elif j.get("defekt") and st in ENDGUELTIG:
+                fehlt = "beschädigter Anhang kann nicht als erledigt gelten"
+            elif st not in ENDGUELTIG + ("unklar",):
+                fehlt = "status fehlt oder ist unbekannt"
+            elif st in ("nicht_noetig", "unklar") and not str(n.get("grund") or "").strip():
+                fehlt = "grund fehlt"
+            elif st in ("abgelegt", "schon_in_dropbox"):
+                ch = n.get("content_hash")
+                if not _ablage_erlaubt(pfad_db):
+                    fehlt = "unzulässiges Dropbox-Ziel"
+                elif type(n.get("size")) is not int or n["size"] != j["bytes"]:
+                    fehlt = "Größe stimmt nicht mit der Datei überein"
+                elif not any(isinstance(n.get(k), str) and n[k].strip() for k in ("dropbox_id", "rev", "id")):
+                    fehlt = "frischer Dropbox-Beleg (dropbox_id oder rev) fehlt"
+                elif ch is not None and (not isinstance(ch, str) or ch.lower() != j.get("content_hash")):
+                    fehlt = "content_hash stimmt nicht mit der Datei überein"
+                elif download:
+                    name = j.get("arbeitsdatei")
+                    if not name or Path(name).name != name or not re.fullmatch(r"[a-f0-9]{64}", n["sha256"]):
+                        raise Stopp("Anhang hat keine eindeutige Arbeitsdatei.")
+                    original = z / "anhaenge" / n["sha256"][:16] / name
+                    nachweis = _download_pruefen(download, original)
+                    if nachweis["size"] != n["size"] or nachweis["content_hash"] != j.get("content_hash"):
+                        fehlt = "Rückdownload weicht vom Anhang ab"
+                elif ch is None:
+                    fehlt = "content_hash der Dropbox-Antwort oder separater --rueckdownload fehlt"
+            if fehlt:
+                print(f"NICHT übernommen – {j['name'] if j else str(n.get('sha256'))[:12]}: {fehlt}")
+                probleme += 1
+                continue
+            for k in ("grund", "dropbox_pfad", "dropbox_id", "rev", "id"):
+                j.pop(k, None)
+            j.update(status=st, am_utc=jetzt(),
+                     **{k: n[k] for k in ("grund", "dropbox_pfad", "dropbox_id", "rev", "id")
+                        if isinstance(n.get(k), str) and n[k].strip()})
+            print(f"{st}: {j['name']}" + (f" -> {pfad_db}" if pfad_db else f" ({n.get('grund')})"))
+            if st in ENDGUELTIG:
+                _loesche_eigene_arbeitsdatei(z / "anhaenge", n["sha256"][:16], j.get("arbeitsdatei"), n["sha256"], j["bytes"])
+        anhaenge_nachziehen(verlauf, journal)
+        schreibe(z / "AnhangJournal.json", journal)
+        schreibe(z / "Verlauf.json", verlauf)
+    return 1 if probleme else 0
+
+
+# ---------- Sicheres Verschieben (Funde 1, 2, 3, 10) ----------
+def _uid_antwort(c, code, anzahl):
+    werte = c.response(code)[1]
+    if not werte or any(not isinstance(w, bytes) for w in werte):
+        return None
+    # Ein Server darf denselben Code untagged und im tagged OK melden.
+    # Nur exakt gleiche Angaben zusammenfassen. Abweichende bleiben gesperrt.
+    varianten = {tuple(w.split()) for w in werte}
+    if len(varianten) != 1:
+        return None
+    teile = next(iter(varianten))
+    if len(teile) != anzahl or any(not re.fullmatch(rb"[1-9]\d{0,9}", t) for t in teile):
+        return None
+    zahlen = tuple(map(int, teile))
+    return zahlen if all(map(_uid_zahl, zahlen)) else None
+
+
+def _parse_copyuid(c):
+    return _uid_antwort(c, "COPYUID", 3)
+
+
+def _speichere_transfer(zustand, verlauf, h_key, **felder):
+    if zustand is None or verlauf is None or h_key is None:
+        return
+    v = verlauf[h_key]
+    v.setdefault("transfer", {}).update(felder)
+    v["status"] = "in_arbeit"
+    schreibe(zustand / "Verlauf.json", verlauf)
+
+
+def _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid, schreiben=False):
+    if not ziel_val or not ziel_uid or oeffne(c, o, ziel, schreiben=schreiben) != ziel_val:
+        return None
+    hd = hole_detail(c, ziel_uid)
+    if not hd or not hd["flags_ok"] or b"\\deleted" in hd["flags"] or sha(hd["roh"]) != soll_sha:
+        return None
+    return hd
+
+
+_QUELL_ALARM_PRAEFIX = "Quellkontrolle nach MOVE:"
+
+
+def _pruefe_keine_deleted(c, ordner):
+    try:
+        geloescht = _uid_suche(c, f"Prüfung auf \\Deleted in {ordner}", "DELETED")
+    except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+        return False, (f"Prüfung auf als gelöscht markierte Mails (\\Deleted) im Ordner {ordner} "
+                       f"fehlgeschlagen ({ex}). Nichts verschoben.")
+    if geloescht:
+        n = len(geloescht)
+        verb = "ist 1 Mail" if n == 1 else f"sind {n} Mails"
+        return False, (f"Im Ordner {ordner} {verb} als gelöscht markiert (\\Deleted). "
+                       "MOVE könnte sie mit entfernen. Nichts verschoben.")
+    return True, ""
+
+
+def _pruefe_quellbestand_nach_move(c, o, quelle, val, bewegte_uid, uids_vorher):
+    try:
+        if oeffne(c, o, quelle) != val:
+            return f"{_QUELL_ALARM_PRAEFIX} UIDVALIDITY von {quelle} nach MOVE geändert. Quellbestand nicht prüfbar.", []
+        uids_nachher = set(_uid_suche(c, f"Quellbestand nach MOVE in {quelle}", "ALL"))
+    except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+        return f"{_QUELL_ALARM_PRAEFIX} Quellbestand nach MOVE in {quelle} nicht lesbar ({ex}).", []
+    erwartet = uids_vorher - {bewegte_uid}
+    max_vorher = max(uids_vorher)
+    fehlend = sorted(erwartet - uids_nachher)
+    if fehlend:
+        return (f"{_QUELL_ALARM_PRAEFIX} Im Ordner {quelle} fehlen unerwartet andere UIDs: "
+                f"{', '.join(map(str, fehlend))}. Keine weiteren Verschiebungen in diesem Lauf."), fehlend
+    unerwartet_neu = sorted(u for u in (uids_nachher - erwartet) if u <= max_vorher)
+    if unerwartet_neu:
+        return (f"{_QUELL_ALARM_PRAEFIX} Im Ordner {quelle} unerwarteter Quellbestand "
+                f"(UIDs <= Maximum: {', '.join(map(str, unerwartet_neu))}). Keine weiteren Verschiebungen in diesem Lauf."), []
+    return "", []
+
+
+def _bestaetige_move(c, o, quelle, ziel, soll_sha, ziel_val, ziel_uid, zustand=None, verlauf=None, h_key=None):
+    hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid)
+    if not hd:
+        return "fehler", "MOVE im Ziel nicht eindeutig bestätigt. Beide Ordner prüfen.", None
+    if ziel == ZIEL and b"\\flagged" in hd["flags"]:
+        # Ein anderer Client kann zwischen der letzten Prüfung und MOVE markieren.
+        # Vor dem Zurücklegen dieselbe Zielinstanz nochmals schreibend prüfen.
+        aktuell = _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid, schreiben=True)
+        if not aktuell or b"\\flagged" not in aktuell["flags"]:
+            return "fehler", "Markierung oder Zielinstanz geändert. Beide Ordner prüfen.", None
+        ok_del, grund_del = _pruefe_keine_deleted(c, ziel)
+        if not ok_del:
+            return "fehler", f"Zurücklegen gesperrt: {grund_del}", None
+        _speichere_transfer(zustand, verlauf, h_key, phase="vor_ruecklegen")
+        c.response("COPYUID")
+        ok(c.uid("MOVE", str(ziel_uid), zitat(o[quelle][0])), "Markierte Mail zurücklegen")
+        cu = _parse_copyuid(c)
+        if not cu or cu[1] != ziel_uid:
+            return "fehler", "Rückbewegung ohne eindeutiges COPYUID. Beide Ordner prüfen.", None
+        _speichere_transfer(zustand, verlauf, h_key, phase="ruecklegen_bestaetigt", rueck_val=cu[0], rueck_uid=cu[2])
+        if not _finde_kopie_im_ziel(c, o, quelle, soll_sha, cu[0], cu[2]):
+            return "fehler", "Rückbewegung nicht eindeutig bestätigt. Beide Ordner prüfen.", None
+        return "zurueckgelegt", "Während MOVE markiert und zurückgelegt", (cu[0], cu[2])
+    return "verschoben", "", (ziel_val, ziel_uid)
+
+
+def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=None, h_key=None, status_info=None):
+    """Nur serverseitiges UID MOVE. Ein unklarer Transfer darf keine weitere Aktion auslösen."""
+    if not hat_move(c):
+        return "fehler", "Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Original bleibt liegen.", None
+    bindung = dict(quelle=quelle, ziel=ziel, quell_val=val, quell_uid=uid)
+    transfer = (verlauf.get(h_key) or {}).get("transfer") if (verlauf and h_key) else None
+    if transfer is not None:
+        if any(transfer.get(k) != v for k, v in bindung.items()) or transfer.get("sha256") != soll_sha:
+            return "fehler", "Transfer nach Abbruch unklar. Keine Wiederholung. Beide Ordner prüfen.", None
+        phase = transfer.get("phase")
+        zv, zu = transfer.get("ziel_val"), transfer.get("ziel_uid")
+        if phase == "move_bestaetigt":
+            # Der Server hat MOVE bestätigt. Nur lesend abgleichen, keine erneute Bewegung.
+            if oeffne(c, o, quelle) != val or hole_detail(c, uid) is not None:
+                return "fehler", "Quelle nach MOVE nicht eindeutig. Beide Ordner prüfen.", None
+            hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, zv, zu)
+            if not hd or (ziel == ZIEL and b"\\flagged" in hd["flags"]):
+                return "fehler", "Ziel nach Abbruch unklar oder markiert. Beide Ordner prüfen.", None
+            return "verschoben", "nach Abbruch im Ziel bestätigt", (zv, zu)
+        if phase == "vor_ruecklegen":
+            if oeffne(c, o, quelle) != val or hole_detail(c, uid) is not None:
+                return "fehler", "Quelle nach Zurücklegen unklar. Keine Wiederholung. Beide Ordner prüfen.", None
+            hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, zv, zu)
+            if not hd or (ziel == ZIEL and b"\\flagged" in hd["flags"]):
+                return "fehler", "Rückbewegung nach Abbruch unklar oder Mail im Ziel markiert. Beide Ordner prüfen.", None
+            return "verschoben", "nach Abbruch im Ziel bestätigt", (zv, zu)
+        if phase == "ruecklegen_bestaetigt":
+            rv, ru = transfer.get("rueck_val"), transfer.get("rueck_uid")
+            hd_quelle = _finde_kopie_im_ziel(c, o, quelle, soll_sha, rv, ru)
+            ziel_weg = zv and zu and oeffne(c, o, ziel) == zv and hole_detail(c, zu) is None
+            if not hd_quelle or not ziel_weg:
+                return "fehler", "Rückbewegung in der Quelle nicht eindeutig bestätigt. Beide Ordner prüfen.", None
+            return "zurueckgelegt", "nach Abbruch in Quelle bestätigt", (rv, ru)
+        return "fehler", "Transfer nach Abbruch unklar. Keine Wiederholung. Beide Ordner prüfen.", None
+
+    if oeffne(c, o, quelle, schreiben=True) != val:
+        return "uebersprungen", "Ordnerkennung (UIDVALIDITY) hat sich geändert", None
+    vorher = None
+    for _ in range(2):
+        hd = hole_detail(c, uid)
+        if not hd or sha(hd["roh"]) != soll_sha:
+            return "uebersprungen", "Mail fehlt oder Inhalt weicht ab, nicht angefasst", None
+        if not hd["flags_ok"]:
+            return "fehler", "Server lieferte keine FLAGS oder uneindeutige FLAGS. Verschieben gesperrt.", None
+        if b"\\deleted" in hd["flags"]:
+            return "uebersprungen", "Als gelöscht markiert, bleibt liegen", None
+        if ziel == ZIEL and b"\\flagged" in hd["flags"]:
+            return "uebersprungen", "Als markiert (\\Flagged) geschützt, bleibt liegen", None
+        if "CONDSTORE" in c.capabilities and hd["modseq"] is None:
+            return "fehler", "CONDSTORE ohne MODSEQ. Verschieben gesperrt.", None
+        stand = hd["modseq"], hd["flags"]
+        if vorher is not None and vorher != stand:
+            return "fehler", "Flags oder MODSEQ vor MOVE geändert. Original bleibt liegen.", None
+        vorher = stand
+
+    if ziel == ZIEL:
+        echt = header_pruefung(email.message_from_bytes(hd["roh"], policy=email.policy.default))
+        if echt["urteil"] != "ok" or IMMER_BEHALTEN.search(echt["originaldomain"]):
+            return "fehler", "Schutzregel oder Echtheitsprüfung sperrt das Verschieben.", None
+    ok_del, grund_del = _pruefe_keine_deleted(c, quelle)
+    if not ok_del:
+        return "uebersprungen", grund_del, None
+    try:
+        uids_vorher = set(_uid_suche(c, f"Quellbestand vor MOVE in {quelle}", "ALL"))
+    except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+        return "uebersprungen", f"Quellbestand vor MOVE in {quelle} nicht lesbar ({ex}). Nichts verschoben.", None
+    if uid not in uids_vorher:
+        return "uebersprungen", "Mail vor MOVE nicht mehr im Quellordner, nicht angefasst", None
+    _speichere_transfer(zustand, verlauf, h_key, phase="vor_move", sha256=soll_sha, **bindung)
+    if status_info is not None:
+        status_info["move_gesendet"] = True
+    c.response("COPYUID")
+    ok(c.uid("MOVE", str(uid), zitat(o[ziel][0])), "Verschieben nach " + ziel)
+    cu = _parse_copyuid(c)
+    if not cu or cu[1] != uid:
+        return "fehler", "COPYUID fehlt oder passt nicht. MOVE nicht wiederholen, beide Ordner prüfen.", None
+    _speichere_transfer(zustand, verlauf, h_key, phase="move_bestaetigt", ziel_val=cu[0], ziel_uid=cu[2])
+    status, grund, z_info = _bestaetige_move(
+        c, o, quelle, ziel, soll_sha, cu[0], cu[2], zustand=zustand, verlauf=verlauf, h_key=h_key,
+    )
+    if status in ("verschoben", "zurueckgelegt"):
+        quell_fehler, fehlend = _pruefe_quellbestand_nach_move(c, o, quelle, val, uid, uids_vorher)
+        if quell_fehler:
+            alarm = {"ordner": quelle, "fehlende_uids": fehlend, "meldung": quell_fehler, "zeit_utc": jetzt()}
+            if status_info is not None:
+                status_info["quellalarm"] = alarm
+            grund = f"{grund}; {quell_fehler}" if grund else quell_fehler
+    return status, grund, z_info
+
+
+def ziel_anlegen(c, o):
+    pruefe_ziel(o)
+    if ZIEL not in o:
+        ok(c.create(zitat(ZIEL.encode())), f"Ordner {ZIEL} anlegen")
+        o = ordnerliste(c)
+        pruefe_ziel(o)
+    return o
+
+
+def cmd_verschieben(a, z):
+    with sperre(z):
+        verlauf = lade(z / "Verlauf.json", {})
+        offen = sorted(
+            ((h, v) for h, v in verlauf.items()
+             if v.get("entscheidung") == "aussortieren"
+             and (v.get("status") in ("offen", "in_arbeit")
+                  or (v.get("status") == "fehler" and v.get("transfer") is not None))
+             and v.get("ordner") and v["ordner"] != ZIEL),
+            key=lambda x: (x[1].get("transfer") is None, x[1].get("datum_utc") or ""),
+        )
+        auswahl = getattr(a, "nur_instanz", None)
+        if auswahl is not None:
+            # Prüfung und Auswahl erfolgen unter derselben Sperre wie der Transfer.
+            # Eine Einzelaktion darf eine bestehende Transfersperre nie umgehen.
+            if any(v.get("transfer") is not None or v.get("status") == "in_arbeit"
+                   for v in verlauf.values()):
+                raise Stopp("Transfer ungeklärt. Einzelverschiebung gesperrt.")
+            if len(auswahl) != 1:
+                raise Stopp("Nur eine instanz_id pro Einzelverschiebung zulässig.")
+            auswahl = auswahl[0]
+            offen = [(k, v) for k, v in offen if k == auswahl]
+            if len(offen) != 1:
+                raise Stopp("Die angeforderte Instanz ist nicht eindeutig offen.")
+            _, v = offen[0]
+            if (v.get("status") != "offen" or not isinstance(v.get("sha256"), str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", v["sha256"])
+                    or type(v.get("uid")) is not int or v["uid"] <= 0
+                    or type(v.get("uidvalidity")) is not int or v["uidvalidity"] <= 0
+                    or instanz_id(v["ordner"], v["uidvalidity"], v["uid"], v["sha256"]) != auswahl):
+                raise Stopp("Instanz und gespeicherte Entscheidung stimmen nicht überein.")
+        if any(v.get("status") == "in_arbeit" and v.get("transfer") is None for _, v in offen):
+            raise Stopp("Transfer unklar. Kein neuer Versuch ohne überprüfbaren Transfernachweis.")
+        if not a.ausfuehren or not offen:
+            if len(offen) == 1:
+                print(f"1 Mail würde nach „{ZIEL}“ verschoben.")
+            else:
+                print(f"{len(offen)} Mails würden nach „{ZIEL}“ verschoben." if offen else "Nichts zu verschieben.")
+            for _, v in offen:
+                print(f"  {v['ordner']} | {v['von'][:60]} | {v['betreff'][:80]}")
+            return 0
+        fehler = 0
+        deleted_uebersprungen = {}
+        with sitzung(z) as c:
+            if not hat_move(c):
+                raise Stopp("Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Nichts verschoben.")
+            o = ordnerliste(c)
+            erlaubt = {"INBOX", finde_ordner(o, "Junk", b"\\junk")}
+            if any(v["ordner"] not in erlaubt for _, v in offen):
+                raise Stopp("Quellordner ist weder INBOX noch der aktuelle Spamordner. Nichts verschoben.")
+            if ZIEL not in o and any(v.get("transfer") is not None for _, v in offen):
+                raise Stopp("Zielordner nach Transfer nicht gefunden. Beide Ordner prüfen.")
+            o = ziel_anlegen(c, o)
+            for h_key, v in offen[:MAX_VERSCHIEBEN]:
+                soll_sha = verlauf_hash(h_key, v)
+                info_move = {}
+                try:
+                    status, grund, z_info = verschiebe(
+                        c, o, v["ordner"], ZIEL, v["uid"], v["uidvalidity"], soll_sha,
+                        zustand=z, verlauf=verlauf, h_key=h_key, status_info=info_move,
+                    )
+                except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+                    status = "in_arbeit" if v.get("transfer") else "fehler"
+                    grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
+                    z_info = None
+                if status == "fehler" and v.get("transfer") is not None:
+                    status = "in_arbeit"
+                ist_deleted_skip = status == "uebersprungen" and "(\\Deleted)" in grund
+                alarm = info_move.get("quellalarm")
+                if ist_deleted_skip:
+                    deleted_uebersprungen[v["ordner"]] = deleted_uebersprungen.get(v["ordner"], 0) + 1
+                    v.update(status="offen", status_grund=grund, status_utc=jetzt())
+                else:
+                    v.update(status=status, status_grund=grund, status_utc=jetzt())
+                if status == "verschoben":
+                    v.pop("transfer", None)
+                    if z_info:
+                        v["ziel_ordner"], v["ziel_uidvalidity"], v["ziel_uid"] = ZIEL, z_info[0], z_info[1]
+                elif status == "zurueckgelegt":
+                    v.pop("transfer", None)
+                    if z_info:
+                        v["uidvalidity"], v["uid"] = z_info[0], z_info[1]
+                        v["rueck_uidvalidity"], v["rueck_uid"] = z_info[0], z_info[1]
+                if alarm:
+                    v["quellalarm"] = alarm
+                schreibe(z / "Verlauf.json", verlauf)
+                fehler += (status in ("fehler", "in_arbeit")) or bool(alarm)
+                print(f"  {status}: {v['von'][:60]} | {v['betreff'][:80]}" + (f" ({grund})" if grund else ""))
+                if status == "in_arbeit":
+                    print("Transfer unklar. Keine weiteren Mails verschoben. Beide Ordner prüfen.")
+                    return 1
+                if alarm:
+                    print("Quellordner nach MOVE unerwartet verändert. Keine weiteren Mails in diesem Lauf verschoben.")
+                    break
+        if deleted_uebersprungen:
+            teile = ", ".join(f"{ordner}: {anz}" for ordner, anz in sorted(deleted_uebersprungen.items()))
+            gesamt_del = sum(deleted_uebersprungen.values())
+            wort = "1 Mail" if gesamt_del == 1 else f"{gesamt_del} Mails"
+            print(f"Wegen markierter \\Deleted-Mails übersprungen: {wort} ({teile}).")
+        rest = len(offen) - MAX_VERSCHIEBEN
+        if rest > 0:
+            print(f"{rest} weitere folgen im nächsten Lauf (höchstens {MAX_VERSCHIEBEN} je Lauf).")
+    return 1 if fehler else 0
+
+
+# ---------- Gebundene Freigaben (Fund 4) ----------
+def _erstelle_freigabe(z, aktion, ordner, val, uid, mail_sha, ziel):
+    reg = lade(z / "Freigaben.json", {})
+    for key, alt in list(reg.items()):
+        if (alt.get("konto"), alt.get("aktion"), alt.get("ordner"), alt.get("uidvalidity"),
+                alt.get("uid"), alt.get("mail_sha256")) != (KONTO, aktion, ordner, val, uid, mail_sha):
+            continue
+        if alt.get("status") == "in_arbeit":
+            raise Stopp("Letzter Versuch ungeklärt (in_arbeit). Erst Ergebnis prüfen.")
+        if alt.get("status") == "unklar":
+            raise Stopp(f"Letzter Versuch ungeklärt (status=unklar, Freigabe-ID {key}). "
+                        f"Erst Ergebnis prüfen und mit 'abmelden --klaeren --freigabe {key} "
+                        "--als nicht_gesendet|angenommen' klären.")
+        del reg[key]
+    fid = secrets.token_hex(16)
+    reg[fid] = {
+        "konto": KONTO,
+        "aktion": aktion,
+        "ordner": ordner,
+        "uidvalidity": val,
+        "uid": uid,
+        "mail_sha256": mail_sha,
+        "ziel": ziel,
+        "status": "offen",
+        "erstellt_utc": jetzt(),
+    }
+    schreibe(z / "Freigaben.json", reg)
+    return fid
+
+
+def _pruefe_freigabe(z, fid, aktion, ordner, val, uid, mail_sha, ziel):
+    if not fid:
+        raise Stopp("Für --ausfuehren ist eine gültige --freigabe aus dem Probelauf erforderlich.")
+    reg = lade(z / "Freigaben.json", {})
+    f = reg.get(fid)
+    if not f:
+        raise Stopp(f"Freigabe {fid} existiert nicht oder wurde bereits verwendet.")
+    if f.get("status", "offen") != "offen":
+        raise Stopp(f"Freigabe {fid} ist bereits in Bearbeitung oder abgeschlossen (status={f.get('status')}). Bitte Zustand prüfen und ggf. neu freigeben.")
+    soll = {"konto": KONTO, "aktion": aktion, "ordner": ordner, "uidvalidity": val, "uid": uid, "mail_sha256": mail_sha, "ziel": ziel}
+    for k, v in soll.items():
+        if f.get(k) != v:
+            raise Stopp(f"Freigabe {fid} stimmt nicht mit aktuellem Stand überein ({k} geändert). Bitte neuen Probelauf ausführen.")
+    return reg
+
+
+def _markiere_freigabe_in_arbeit(z, fid):
+    reg = lade(z / "Freigaben.json", {})
+    if fid in reg:
+        reg[fid]["status"] = "in_arbeit"
+        reg[fid]["gestartet_utc"] = jetzt()
+        schreibe(z / "Freigaben.json", reg)
+
+
+def _setze_freigabe_status(z, fid, status, **zusatz):
+    reg = lade(z / "Freigaben.json", {})
+    if fid in reg:
+        reg[fid]["status"] = status
+        reg[fid]["beendet_utc"] = jetzt()
+        reg[fid].update(zusatz)
+        schreibe(z / "Freigaben.json", reg)
+
+
+def _verbrauche_freigabe(z, fid):
+    reg = lade(z / "Freigaben.json", {})
+    if fid in reg:
+        del reg[fid]
+        schreibe(z / "Freigaben.json", reg)
+
+
+def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, grund_text, quell_attr=None):
+    with sperre(z), sitzung(z) as c:
+        o = ordnerliste(c)
+        quell_real = finde_ordner(o, quell_ordner, quell_attr) or quell_ordner
+        val = oeffne(c, o, quell_real)
+        roh, _, _ = hole(c, a.uid)
+        if roh is None:
+            raise Stopp(f"UID {a.uid} gibt es in „{quell_real}“ nicht.")
+        mail, h = email.message_from_bytes(roh, policy=email.policy.default), sha(roh)
+        print(f"{kopf(mail, 'From')} | {maskiere_codes(kopf(mail, 'Subject'), kopf(mail, 'Subject'))}")
+        if not a.ausfuehren:
+            fid = _erstelle_freigabe(z, aktion, quell_real, val, a.uid, h, "INBOX")
+            print(f"Probelauf, nichts verschoben. Freigabe-ID: {fid} (Konto {KONTO}, {quell_real} UIDVALIDITY={val} UID={a.uid}, Ziel INBOX)")
+            return 0
+        if not hat_move(c):
+            raise Stopp("Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Nichts verschoben.")
+        _pruefe_freigabe(z, a.freigabe, aktion, quell_real, val, a.uid, h, "INBOX")
+        _markiere_freigabe_in_arbeit(z, a.freigabe)
+        info_move = {}
+        try:
+            status, grund, z_info = verschiebe(c, o, quell_real, "INBOX", a.uid, val, h, status_info=info_move)
+        except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+            if not info_move.get("move_gesendet"):
+                _setze_freigabe_status(z, a.freigabe, "abgebrochen", grund=str(ex) if isinstance(ex, Stopp) else type(ex).__name__)
+            raise
+        print(f"{status} {grund}".strip())
+        if status == "verschoben":
+            verlauf = lade(z / "Verlauf.json", {})
+            alt_k, alt = verlauf_nach_instanz_oder_hash(verlauf, quell_real, val, a.uid, h)
+            alt = alt or {"sha256": h, "von": kopf(mail, "From"), "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")), "art": "sonstiges"}
+            neu_val = z_info[0] if z_info else val
+            neu_uid = z_info[1] if z_info else a.uid
+            neu_iid = instanz_id("INBOX", neu_val, neu_uid, h)
+            echt_ret = header_pruefung(mail)
+            inhalt_ret = zerlege(roh)[1]
+            alarm = info_move.get("quellalarm")
+            neu_e = {**alt, "sha256": h, "ordner": "INBOX", "uidvalidity": neu_val, "uid": neu_uid,
+                     "entscheidung": "behalten", "status": ziel_status, "grund": grund_text, "status_utc": jetzt()}
+            if alarm:
+                neu_e["quellalarm"] = alarm
+                neu_e["status_grund"] = alarm["meldung"]
+            if inhalt_ret["anhaenge"]:
+                neu_e["anhaenge_status"] = "offen" if echt_ret["urteil"] == "ok" else "gesperrt"
+            if alt_k and alt_k != neu_iid and alt_k in verlauf:
+                del verlauf[alt_k]
+            verlauf[neu_iid] = neu_e
+            schreibe(z / "Verlauf.json", verlauf)
+            _verbrauche_freigabe(z, a.freigabe)
+            if echt_ret["urteil"] == "ok" and echt_ret["originaldomain"]:
+                lern = lade(z / "Lernregeln.json", {})
+                _lernregel_anpassen(lern, echt_ret["originaldomain"], "behalten", neu_e.get("art", "sonstiges"),
+                                   alt.get("entscheidung"), alt.get("art"), grund_text)
+                schreibe(z / "Lernregeln.json", lern)
+            if alarm:
+                print(f"ALARM: Quellordner nach MOVE unerwartet verändert. {NUTZER} melden.")
+                return 1
+            return 0
+        if not info_move.get("move_gesendet"):
+            _setze_freigabe_status(z, a.freigabe, "abgebrochen", grund=grund)
+        return 1
+
+
+def cmd_zurueckholen(a, z):
+    return _in_inbox_retten_oder_zurueckholen(a, z, ZIEL, "zurueckholen", "zurueckgeholt", f"auf Wunsch von {NUTZER} zurückgeholt")
+
+
+def cmd_retten(a, z):
+    return _in_inbox_retten_oder_zurueckholen(a, z, "Junk", "retten", "gerettet", f"auf Wunsch von {NUTZER} aus Junk in INBOX gerettet", quell_attr=b"\\junk")
+
+
+# ---------- Newsletter (Funde 4, 5, 12) ----------
+def zuordnung(eintrag, mail):
+    """'genau' = derselbe Absender / List-ID / bestätigter Alias, 'verwandt' = andere Unterdomain desselben Anbieters."""
+    feld = kopf(mail, "List-ID")
+    ident = re.search(r"<([^<>]+)>", feld)
+    list_id = re.sub(r"\s", "", ident[1] if ident else feld).lower()
+    if list_id and any(lid.strip("<>").lower() == list_id for lid in (eintrag.get("list_ids") or [])):
+        return "genau"
+    d, relay = absender_domains(mail)
+    alle_soll = [x.lower() for x in (list(eintrag.get("domains") or []) + list(eintrag.get("alias_domains") or []))]
+    for soll in alle_soll:
+        if soll in d or (relay and "." + soll + "." in relay + "."):
+            return "genau"
+    for x in d:
+        sx = stamm(x)
+        if not sx or _ist_suffix_stamm(sx):
+            continue
+        for s in alle_soll:
+            ss = stamm(s)
+            if ss and not _ist_suffix_stamm(ss) and sx == ss:
+                return "verwandt"
+    return None
+
+
+def _ist_globale_ip(ip_str):
+    ip = ipaddress.ip_address(ip_str)
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved and not ip.is_unspecified
+
+
+def abmelde_ziel_pruefen(url):
+    u = urllib.parse.urlsplit(url)
+    try:
+        ipaddress.ip_address(u.hostname or "")
+        ist_ip = True
+    except ValueError:
+        ist_ip = False
+    if u.scheme != "https" or not u.hostname or ist_ip or u.port not in (None, 443) or u.username or "." not in u.hostname:
+        raise Stopp("Abmeldeziel ist keine normale HTTPS-Adresse. Nicht aufgerufen.")
+    try:
+        infos = socket.getaddrinfo(u.hostname, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise Stopp("Abmeldeziel konnte nicht aufgelöst werden. Nicht aufgerufen.") from None
+    ips = []
+    for _, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0].split("%")[0]
+        if not _ist_globale_ip(ip_str):
+            raise Stopp("Abmeldeziel löst auf eine interne oder gesperrte IP-Adresse auf. Nicht aufgerufen.")
+        if ip_str not in ips:
+            ips.append(ip_str)
+    if not ips:
+        raise Stopp("Abmeldeziel liefert keine gültige IP-Adresse.")
+    return u, ips
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    def __init__(self, host, pinned_ip, timeout=60, context=None):
+        super().__init__(host, port=443, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        sock = _tunnel(self._pinned_ip, self.port, self.timeout)
+        try:
+            if isinstance(sock, ssl.SSLSocket):
+                self.sock = _TLSImTunnel(sock, self._context, self.host)
+            else:
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+def abmelde_post(url):
+    u, ips = abmelde_ziel_pruefen(url)
+    pfad = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    ctx = ssl.create_default_context()
+    conn = _PinnedHTTPS(u.hostname, ips[0], timeout=60, context=ctx)
+    try:
+        try:
+            conn.connect()
+        except Exception as ex:
+            grund = str(ex) if isinstance(ex, Stopp) else type(ex).__name__
+            return None, grund, "nicht_gesendet"
+        conn.request("POST", pfad, body=b"List-Unsubscribe=One-Click",
+                     headers={"Host": u.hostname, "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0"})
+        resp = conn.getresponse()
+        info = "Weiterleitung" if 300 <= resp.status < 400 else ("" if 200 <= resp.status < 300 else str(resp.reason or ""))
+        return resp.status, info, "antwort"
+    except Exception as ex:
+        return None, type(ex).__name__, "unklar"
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+
+def _abmelden_klaeren(a, z):
+    if a.ausfuehren:
+        raise Stopp("--klaeren darf nicht mit --ausfuehren kombiniert werden.")
+    if not a.freigabe or a.als not in ("nicht_gesendet", "angenommen"):
+        raise Stopp("Für --klaeren sind --freigabe ID und --als nicht_gesendet|angenommen erforderlich.")
+    wer = (getattr(a, "wer", None) or NUTZER).strip() or NUTZER
+    with sperre(z):
+        reg = lade(z / "Freigaben.json", {})
+        f = reg.get(a.freigabe)
+        if not f or f.get("aktion") != "abmelden":
+            raise Stopp(f"Keine passende Abmelde-Freigabe {a.freigabe} gefunden.")
+        if f.get("status") not in ("unklar", "in_arbeit"):
+            raise Stopp(f"Freigabe {a.freigabe} hat Status {f.get('status')}; nur 'unklar' oder 'in_arbeit' sind klärbar.")
+        jetzt_utc = jetzt()
+        ziel_host = urllib.parse.urlsplit(f.get("ziel") or "").hostname or ""
+        abm = lade(z / "Abmeldungen.json", {"eintraege": []})
+        d = (f.get("domain") or ziel_host).lower()
+        vorhanden = next((e for e in abm["eintraege"] if d and d in [x.lower() for x in e.get("domains", [])]), None)
+        if vorhanden is None and ziel_host:
+            vorhanden = next((e for e in abm["eintraege"] if any(ziel_host.endswith("." + x.lower()) or ziel_host.lower() == x.lower() for x in e.get("domains", []))), None)
+        if vorhanden is not None or d:
+            e = vorhanden or {"id": d, "name": f.get("name") or d, "domains": [d]}
+            if vorhanden is None:
+                abm["eintraege"].append(e)
+            notiz = f"{jetzt_utc}: geklärt durch {wer} als {a.als} (Freigabe {a.freigabe})"
+            if a.als == "angenommen":
+                e.update(
+                    status="angenommen",
+                    datum=dt.datetime.now(BERLIN).date().isoformat(),
+                    weg="One-Click-POST (RFC 8058)",
+                    versandende_bestaetigt=False,
+                    angenommen_utc=jetzt_utc,
+                )
+            elif e.get("status") not in ("abgemeldet", "angenommen"):
+                e.update(
+                    status="offen",
+                    datum=dt.datetime.now(BERLIN).date().isoformat(),
+                    weg="One-Click-POST (RFC 8058)",
+                    versandende_bestaetigt=False,
+                )
+            e["beleg"] = notiz
+            e["geklaert_von"] = wer
+            e["geklaert_utc"] = jetzt_utc
+            e["geklaert_als"] = a.als
+            schreibe(z / "Abmeldungen.json", abm)
+        f["status"] = "nicht_gesendet" if a.als == "nicht_gesendet" else "geklaert_angenommen"
+        f["geklaert_von"] = wer
+        f["geklaert_utc"] = jetzt_utc
+        f["geklaert_als"] = a.als
+        schreibe(z / "Freigaben.json", reg)
+        print(f"Freigabe {a.freigabe} geklärt durch {wer} als {a.als} ({jetzt_utc}). Nichts gesendet.")
+        return 0
+
+
+def cmd_abmelden(a, z):
+    if getattr(a, "klaeren", False):
+        return _abmelden_klaeren(a, z)
+    if not a.ordner or a.uid is None:
+        raise Stopp("Für abmelden sind --ordner und --uid erforderlich.")
+    if getattr(a, "als", None):
+        raise Stopp("--als ist nur zusammen mit --klaeren zulässig.")
+    with sperre(z):
+        reg = lade(z / "Abmeldungen.json", {"eintraege": []})
+        with sitzung(z) as c:
+            o = ordnerliste(c)
+            if a.ordner.casefold() == "junk" or (a.ordner in o and b"\\junk" in o[a.ordner][1]):
+                raise Stopp("Abmeldung aus dem Spamordner (Junk) ist nicht erlaubt.")
+            val = oeffne(c, o, a.ordner)
+            roh, _, _ = hole(c, a.uid, "BODY.PEEK[]")
+        if roh is None:
+            raise Stopp("Diese UID gibt es in dem Ordner nicht.")
+        mail, h = email.message_from_bytes(roh, policy=email.policy.default), sha(roh)
+        echt, ziel = header_pruefung(mail), oneclick(mail)
+        d = echt["originaldomain"]
+        print(f"{kopf(mail, 'From')} | {maskiere_codes(kopf(mail, 'Subject'), kopf(mail, 'Subject'))}")
+        for e in reg["eintraege"]:
+            if e["status"] == "ausgenommen" and zuordnung(e, mail):
+                raise Stopp(f"{e['name']} ist von {NUTZER} ausgenommen. Keine Abmeldung.")
+        if echt["urteil"] != "ok":
+            raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + ". Keine Abmeldung, keine Links öffnen.")
+        if not ziel:
+            raise Stopp("Der Absender bietet keine One-Click-Abmeldung an. Abmeldelink der Mail im Browser nutzen, "
+                        "danach mit abmeldung-eintragen festhalten.")
+        if not oneclick_dkim_ok(mail, echt):
+            raise Stopp("List-Unsubscribe-Header sind nicht durch eine gültige DKIM-Signatur geschützt. Keine automatische Abmeldung.")
+        abmelde_ziel_pruefen(ziel)
+        print("Ziel der Abmeldung:", urllib.parse.urlsplit(ziel).hostname)
+        if not a.ausfuehren:
+            fid = _erstelle_freigabe(z, "abmelden", a.ordner, val, a.uid, h, ziel)
+            print(f"Probelauf, nichts gesendet. Freigabe-ID: {fid} (Konto {KONTO}, {a.ordner} UIDVALIDITY={val} UID={a.uid})")
+            return 0
+        _pruefe_freigabe(z, a.freigabe, "abmelden", a.ordner, val, a.uid, h, ziel)
+        _markiere_freigabe_in_arbeit(z, a.freigabe)
+        erg = abmelde_post(ziel)
+        if len(erg) == 3:
+            code, info, post_status = erg
+        else:
+            code, info = erg
+            post_status = "antwort" if code is not None else "unklar"
+        gut = code is not None and 200 <= code < 300
+        vorhanden = next((e for e in reg["eintraege"] if d in e["domains"]), None)
+        e = vorhanden or {"id": d, "name": email.utils.parseaddr(kopf(mail, "From"))[0] or d, "domains": [d]}
+        if vorhanden is None:
+            reg["eintraege"].append(e)
+        jetzt_utc = jetzt()
+        if gut or e.get("status") not in ("abgemeldet", "angenommen"):
+            e.update(
+                status="angenommen" if gut else "offen",
+                datum=dt.datetime.now(BERLIN).date().isoformat(),
+                weg="One-Click-POST (RFC 8058)",
+                versandende_bestaetigt=False,
+            )
+            if gut:
+                e["angenommen_utc"] = jetzt_utc
+                e["http_status"] = code
+        e["beleg"] = f"{jetzt_utc}: " + (f"HTTP {code}" if code else "keine Antwort") + (f", {info}" if info else "")
+        schreibe(z / "Abmeldungen.json", reg)
+        if code is not None:
+            _verbrauche_freigabe(z, a.freigabe)
+        else:
+            neuer_status = "nicht_gesendet" if post_status == "nicht_gesendet" else "unklar"
+            _setze_freigabe_status(z, a.freigabe, neuer_status, grund=info, domain=d, name=e["name"])
+        print("Abmeldung angenommen (Versandende unbestätigt)." if gut else "NICHT bestätigt.", e["beleg"])
+        return 0 if gut else 1
+
+
+def cmd_abmeldung_eintragen(a, z):
+    """Datei: {"name","domains":[...],"datum","status":"abgemeldet|angenommen|offen|ausgenommen","weg","beleg"} oder Liste davon."""
+    neu = json.loads(Path(a.datei).read_text(encoding="utf-8"))
+    with sperre(z):
+        reg = lade(z / "Abmeldungen.json", {"eintraege": []})
+        for n in neu if isinstance(neu, list) else [neu]:
+            if not n.get("name") or not n.get("domains") or n.get("status") not in ("abgemeldet", "angenommen", "offen", "ausgenommen") or not n.get("beleg"):
+                raise Stopp("Pflichtfelder: name, domains, datum, status, weg, beleg.")
+            dt.date.fromisoformat(n["datum"])
+            n["domains"] = [x.lower() for x in n["domains"]]
+            alt = next((e for e in reg["eintraege"] if set(e["domains"]) & set(n["domains"])), None)
+            if alt:
+                alt.update(n)
+            else:
+                reg["eintraege"].append({"id": n["domains"][0], **n})
+            print(f"Eingetragen: {n['name']} ({n['status']}, {n['datum']})")
+        schreibe(z / "Abmeldungen.json", reg)
+
+
+def cmd_abmeldungen(a, z):
+    with sperre(z):
+        reg = lade(z / "Abmeldungen.json", {"eintraege": []})["eintraege"]
+        verlauf = lade(z / "Verlauf.json", {})
+        art_sha = {}
+        for key, v in verlauf.items():
+            h = verlauf_hash(key, v)
+            art_sha[h] = v.get("art") if h not in art_sha or art_sha[h] == v.get("art") else None
+        aktiv = [e for e in reg if e["status"] in ("abgemeldet", "angenommen")]
+        funde, gesehen_sha, geprueft, fehlende_ordner, ohne_zeit = {e["id"]: [] for e in reg}, set(), {}, [], []
+        attr_map = {"Junk": b"\\junk", "Deleted Messages": b"\\trash"}
+        if aktiv:
+            ab_tag = dt.date.fromisoformat(min(e["datum"] for e in aktiv)) - dt.timedelta(days=1)
+            ab = ab_tag.isoformat()
+            with sitzung(z) as c:
+                o = ordnerliste(c)
+                for soll_name in UEBERWACHT:
+                    name = finde_ordner(o, soll_name, attr_map.get(soll_name))
+                    if not name:
+                        fehlende_ordner.append(soll_name)
+                        continue
+                    val = oeffne(c, o, name)
+                    nummern = uids(c, "SINCE", imap_datum(ab))
+                    geprueft[name] = len(nummern)
+                    for uid in nummern:
+                        # Zuordnung braucht nur Kopfzeilen. Die ganze Mail wird nur bei einem
+                        # Kandidaten geladen (Prüfsumme, Verlauf, Empfangszeit).
+                        kopf_roh, _, _ = hole(c, uid, "BODY.PEEK[HEADER]")
+                        if kopf_roh is None:
+                            continue
+                        kopf_mail = email.message_from_bytes(kopf_roh, policy=email.policy.default)
+                        if not any(zuordnung(e, kopf_mail) for e in aktiv):
+                            continue
+                        roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]")
+                        if roh is None:
+                            continue
+                        h_roh = sha(roh)
+                        if (h_roh, internal_utc) in gesehen_sha:
+                            continue
+                        mail = email.message_from_bytes(roh, policy=email.policy.default)
+                        wann_utc = internal_utc
+                        for e in aktiv:
+                            nah = zuordnung(e, mail)
+                            if not nah:
+                                continue
+                            if not wann_utc:
+                                eintrag_f = {
+                                    "datum_utc": None,
+                                    "datum_berlin": None,
+                                    "tage_danach": None,
+                                    "ordner": name,
+                                    "uid": uid,
+                                    "treffer": nah,
+                                    "klasse": "zu_pruefen",
+                                    "hinweis": "Empfangszeit fehlt",
+                                    "von": kopf(mail, "From"),
+                                    "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")),
+                                }
+                                funde[e["id"]].append(eintrag_f)
+                                ohne_zeit.append(f"{name} UID {uid}")
+                                gesehen_sha.add((h_roh, internal_utc))
+                                break
+                            wann_berlin = dt.datetime.fromisoformat(wann_utc).astimezone(BERLIN)
+                            tage = (wann_berlin.date() - dt.date.fromisoformat(e["datum"])).days
+                            if tage < 0:
+                                continue
+                            if tage == 0:
+                                ab_ts = e.get("angenommen_utc") or e.get("abgemeldet_utc")
+                                if ab_ts:
+                                    if dt.datetime.fromisoformat(wann_utc) <= dt.datetime.fromisoformat(ab_ts):
+                                        continue
+                            inst = verlauf.get(instanz_id(name, val, uid, h_roh))
+                            k = inst.get("art") if inst else art_sha.get(h_roh)
+                            if tage == 0 and not ab_ts:
+                                k = None
+                            klasse = "werbung" if k in WERBUNG else ("keine_werbung" if k and k != "unklar" else "zu_pruefen")
+                            funde[e["id"]].append({
+                                "datum_utc": wann_utc,
+                                "datum_berlin": wann_berlin.isoformat(timespec="seconds"),
+                                "tage_danach": tage,
+                                "ordner": name,
+                                "uid": uid,
+                                "treffer": nah,
+                                "klasse": klasse,
+                                "hinweis": "gleicher Tag ohne exakte Abmeldezeit" if (tage == 0 and not (e.get("angenommen_utc") or e.get("abgemeldet_utc")) and klasse == "zu_pruefen") else "",
+                                "von": kopf(mail, "From"),
+                                "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")),
+                            })
+                            gesehen_sha.add((h_roh, internal_utc))
+                            break
+        zeilen = []
+        for e in reg:
+            f = sorted(funde[e["id"]], key=lambda x: x["datum_utc"] or "")
+            wer = [x for x in f if x["klasse"] == "werbung"]
+            spaet = [x for x in wer if x["tage_danach"] is not None and x["tage_danach"] > a.frist]
+            unkl = [x for x in f if x["klasse"] == "zu_pruefen"]
+            if e["status"] not in ("abgemeldet", "angenommen"):
+                stand = "Abmeldung offen" if e["status"] == "offen" else "ausgenommen"
+            elif spaet:
+                stand = "TROTZ ABMELDUNG WERBUNG"
+            elif unkl:
+                stand = "neue Mail, noch zu prüfen"
+            elif wer:
+                stand = f"Nachzügler innerhalb {a.frist} Tagen"
+            elif e["status"] == "angenommen" and not e.get("versandende_bestaetigt"):
+                stand = "angenommen (Versandende unbestätigt)" if (dt.datetime.now(BERLIN).date() - dt.date.fromisoformat(e["datum"])).days <= a.frist else "ruhig"
+            else:
+                stand = "ruhig"
+            zeilen.append({
+                "id": e["id"],
+                "name": e["name"],
+                "datum": e["datum"],
+                "status": e["status"],
+                "stand": stand,
+                "werbung_danach": len(wer),
+                "davon_nach_frist": len(spaet),
+                "zu_pruefen": len(unkl),
+                "letzte": (wer[-1]["datum_berlin"] or wer[-1]["datum_utc"] or "")[:10] if wer else None,
+                "mails": [x for x in f if x["klasse"] != "keine_werbung"],
+            })
+        rang = {"TROTZ": 0, "neue ": 1, "Abmel": 2, "angen": 3, "Nachz": 4, "ruhig": 5, "ausge": 6}
+        zeilen.sort(key=lambda x: (rang.get(x["stand"][:5], 9), x["name"].casefold()))
+        zahl = lambda s: sum(x["stand"].startswith(s) for x in zeilen)
+        md = [
+            f"# Newsletter-Abmeldungen, Stand {dt.datetime.now(BERLIN).strftime('%d.%m.%Y')}",
+            "",
+            f"{len(aktiv)} abgemeldet/angenommen: {zahl('ruhig')} ruhig, {zahl('angen')} angenommen (Frist läuft), "
+            f"{zahl('Nachz')} mit Nachzüglern, {zahl('TROTZ')} werben trotz Abmeldung weiter, "
+            f"{zahl('neue')} zu prüfen. {zahl('Abmel')} Abmeldungen offen.",
+            "",
+            "| Absender | abgemeldet am | Stand | Werbung danach | letzte |",
+            "|---|---|---|---|---|",
+        ]
+        md += [f"| {x['name']} | {x['datum']} | {x['stand']} | {x['werbung_danach']} | {x['letzte'] or '–'} |" for x in zeilen]
+        for x in zeilen:
+            if x["stand"].startswith(("TROTZ", "neue")):
+                md += ["", f"**{x['name']}**"] + [
+                    f"- {(m['datum_berlin'] or m['datum_utc'] or 'Zeit fehlt')[:16]} ({m['tage_danach'] if m['tage_danach'] is not None else '?'} Tage danach), {m['ordner']} UID {m['uid']}: {m['betreff']}"
+                    + (f" [{m['hinweis']}]" if m.get("hinweis") else "")
+                    for m in x["mails"]
+                ]
+        if fehlende_ordner:
+            md += ["", "WARNUNG fehlende überwachte Ordner: " + ", ".join(fehlende_ordner)]
+        if ohne_zeit:
+            md += ["", "WARNUNG Mails ohne Empfangszeit: " + ", ".join(ohne_zeit)]
+        md += ["", "Durchsucht: " + (", ".join(f"{k} {v}" for k, v in geprueft.items()) or "nichts") + " Mails seit der ersten Abmeldung."]
+        schreibe(z / "Abmeldebericht.json", {
+            "erstellt_utc": jetzt(),
+            "frist_tage": a.frist,
+            "durchsucht": geprueft,
+            "fehlende_ordner": fehlende_ordner,
+            "eintraege": zeilen,
+        })
+        schreibe(z / "Abmeldebericht.md", "\n".join(md) + "\n")
+        print("\n".join(md))
+
+
+_FIXTURES = Path(__file__).resolve().with_name("header_fixtures.json")
+_FIXTURES_SHA = "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2"
+
+
+def vorab():
+    """Prüfe dieselben Parser wie im Betrieb ohne Anmeldung, Konfiguration oder Journal."""
+    try:
+        if _FIXTURES.is_symlink() or not _FIXTURES.is_file() or _FIXTURES.stat().st_size > 65536:
+            raise ValueError
+        daten = _FIXTURES.read_bytes().replace(b"\r\n", b"\n")
+        if sha(daten) != _FIXTURES_SHA:
+            raise ValueError
+        faelle = json.loads(daten)
+        for name, zeilen in faelle.items():
+            mail = email.message_from_bytes("\r\n".join(zeilen).encode("ascii"), policy=email.policy.default)
+            echt = header_pruefung(mail)
+            relay = name in ("relay-a", "relay-b")
+            gut = relay or name == "direkt"
+            if (echt["urteil"] != ("ok" if gut else "auffaellig")
+                    or echt["ueber_apple_relay"] is not relay or oneclick_dkim_ok(mail, echt)
+                    or (gut and (echt["originaldomain"] != ("shop.test" if relay else "brief.example.test")
+                                or any(echt[k] != "pass" for k in ("dkim", "dmarc", "spf"))
+                                or len(echt["dkim_eintraege"]) != (2 if relay else 1)))):
+                print(f"GESTOPPT: Headervergleich fehlgeschlagen ({name}).", file=sys.stderr)
+                return 1
+        print(f"{VERSION} · Headervergleich {len(faelle)}/{len(faelle)} OK (offline)")
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        print("GESTOPPT: Header-Fixtures fehlen, sind verändert oder nicht lesbar.", file=sys.stderr)
+        return 1
+
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--zustand", default=str(Path(__file__).resolve().parent / "zustand"))
+    p.add_argument("--version", action="version", version=VERSION)
+    p.add_argument("--aenderungen", action="version", version=AENDERUNGEN)
+    p.add_argument("--vorab", action="store_true", help="Allein aufrufen, Header-Fixtures offline vergleichen")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv == ["--vorab"]:
+        return vorab()
+    if "--vorab" in argv:
+        p.error("--vorab nur allein aufrufen")
+    s = p.add_subparsers(dest="befehl", required=True)
+    inventar.parsers(s)
+    x = s.add_parser("move-test", help="Einmalige synthetische MOVE-Probe. Ohne Schalter nur Vorschau.")
+    x.add_argument("--ausfuehren", action="store_true", help="Test nach Freigabe wirklich ausführen")
+    x.add_argument("--fortsetzen", action="store_true",
+                   help="Nur vorhandene Testmail prüfen. Ohne --ausfuehren rein lesend. Nie ein neues APPEND.")
+    s.add_parser("verbindung")
+    x = s.add_parser("pruefen"); x.add_argument("--max", type=int, default=60)
+    x = s.add_parser("lesen"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True); x.add_argument("--anhaenge")
+    x = s.add_parser("suchen"); x.add_argument("--max", type=int, default=50)
+    for n in ("--ordner", "--von", "--betreff", "--text", "--seit"):
+        x.add_argument(n)
+    x = s.add_parser("entscheiden"); x.add_argument("--datei", required=True)
+    x = s.add_parser("korrigieren"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True)
+    x.add_argument("--entscheidung", required=True); x.add_argument("--art", required=True); x.add_argument("--grund", required=True)
+    s.add_parser("anhaenge-offen")
+    x = s.add_parser("anhaenge"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True); x.add_argument("--bestand")
+    x = s.add_parser("anhang-fertig"); x.add_argument("--datei", required=True)
+    x.add_argument("--rueckdownload", help="Frischer Rückdownload für genau einen Beleg ohne Upload-Hash")
+    x = s.add_parser("dropbox-hash"); x.add_argument("--datei", required=True)
+    x = s.add_parser("verschieben"); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
+    x.add_argument("--nur-instanz", metavar="ID", action="append", help="Nur die exakt angegebene offene instanz_id zulassen")
+    x = s.add_parser("zurueckholen"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
+    x = s.add_parser("retten"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
+    x = s.add_parser("abmelden"); x.add_argument("--ordner"); x.add_argument("--uid", type=int); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe")
+    x.add_argument("--klaeren", action="store_true", help="Unklare Abmelde-Freigabe nach Prüfung durch den Nutzer abschließen")
+    x.add_argument("--als", choices=("nicht_gesendet", "angenommen"), help="Klärungsergebnis für --klaeren")
+    x.add_argument("--wer", default=None, help="Name der klärenden Person (Standard: name aus einstellungen.json)")
+    x = s.add_parser("abmeldung-eintragen"); x.add_argument("--datei", required=True)
+    x = s.add_parser("abmeldungen"); x.add_argument("--frist", type=int, default=14)
+    for parser in s.choices.values():
+        parser.allow_abbrev = False
+    a = p.parse_args(argv)
+    if a.befehl == "move-test" and not a.ausfuehren and not a.fortsetzen:
+        cmd_move_test(a, None)
+        return 0
+    if getattr(a, "erlaube_uidplus", False):
+        print("GESTOPPT: Der frühere UIDPLUS-Ersatzweg ist deaktiviert. Nur UID MOVE ist zulässig.", file=sys.stderr)
+        return 1
+    os.umask(0o077)
+    for strom in (sys.stdout, sys.stderr):
+        if hasattr(strom, "reconfigure"):
+            strom.reconfigure(encoding="utf-8", errors="replace")
+    z = Path(a.zustand)
+    try:
+        if a.befehl in ("bestand", "bestand-hash"):
+            return inventar.run(a, _DROPBOX, _download_pruefen, z)
+        if a.befehl != "dropbox-hash":
+            if z.is_symlink():
+                raise Stopp("Zustand darf kein Symlink sein.")
+            if a.befehl == "move-test" and a.fortsetzen:
+                p_nachweis = z / "MoveNachweis.json"
+                if p_nachweis.is_symlink() or not p_nachweis.is_file():
+                    raise Stopp("Kein regulärer MOVE-Nachweis zur Wiederaufnahme. Kein APPEND.")
+            z.mkdir(parents=True, mode=0o700, exist_ok=True)
+            einstellungen_laden(z)
+        return globals()["cmd_" + a.befehl.replace("-", "_")](a, z) or 0
+    except (Stopp, inventar.Fehler) as ex:
+        print("GESTOPPT:", ex, file=sys.stderr)
+    except (imaplib.IMAP4.error, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as ex:
+        # Nur der Fehlertyp: Servertexte könnten Inhalte enthalten.
+        print(f"GESTOPPT: technischer Fehler ({type(ex).__name__})", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

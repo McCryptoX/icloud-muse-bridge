@@ -1,0 +1,62 @@
+name: Offline-Tests
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  mail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: mail
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -B icloud_mail.py --version
+      - run: python -B icloud_mail.py --vorab
+      - run: python -B -m unittest -q
+
+  kalender:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.12", "3.13"]
+    defaults:
+      run:
+        working-directory: kalender
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -B -W error::SyntaxWarning icloud_kalender.py --version
+      - run: python -B -m unittest -q
+
+  paket:
+    runs-on: ubuntu-24.04
+    needs: [mail, kalender]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -B build_release.py
+      - name: Pakete entpacken und erneut testen
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          for z in icloud-*.zip; do
+            d="${z%.zip}"; mkdir "$d"; unzip -q "$z" -d "$d"
+            (cd "$d" && python -B -m unittest -q)
+          done

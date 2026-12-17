@@ -1,0 +1,1299 @@
+#!/usr/bin/env python3
+"""iCloud-Kalender per CalDAV: lesen, anlegen, aendern/verschieben, loeschen.
+
+Erlaubte HTTP-Methoden: PROPFIND, REPORT, PUT und DELETE (kein POST/MOVE/
+MKCALENDAR). Schreibzugriffe sind abgesichert:
+  - PUT nur mit If-None-Match: * (neu anlegen) oder If-Match: <ETag>
+    (aendern genau der gelesenen Fassung), DELETE nur mit If-Match.
+    Hat jemand den Termin zwischenzeitlich geaendert, bricht das Script mit
+    fehlerart "konflikt" ab, statt fremde Aenderungen zu ueberschreiben.
+  - Serientermine und Einladungen (ORGANIZER/ATTENDEE) werden nie geaendert
+    oder geloescht, damit iCloud keine Nachrichten an Teilnehmer verschickt.
+  - Jede Schreibaktion kann mit --probe vorab angezeigt werden.
+Gelesen werden nur "Privat", "Familie", "Arbeit" und "Abfallkalender",
+geschrieben nur in "Privat", "Familie" und "Arbeit". Alle anderen Kalender
+werden ignoriert. Beide Listen lassen sich in zustand/einstellungen.json
+mit "lesen" und "schreiben" anpassen (siehe einstellungen.example.json);
+"schreiben" muss eine Teilmenge von "lesen" sein.
+
+Zugangsdaten kommen aus zustand/zugang.json (Rechte 600) mit den Schluesseln
+"benutzername" und "app_kennwort" (app-spezifisches Passwort). Der Wert wird
+nie ausgegeben oder protokolliert.
+
+Die Adressen der Kalender werden in zustand/cache.json (Rechte 600, ohne
+Zugangsdaten) bis zu 7 Tage zwischengespeichert und bei Bedarf automatisch
+neu ermittelt.
+
+Ausgabe: immer genau ein JSON-Objekt auf stdout. Im Fehlerfall
+{"ok": false, "fehlerart": "...", "fehler": "..."} mit fehlerart
+  anmeldung      Zugang abgelehnt -> NICHT erneut versuchen, Nutzer informieren
+  netzwerk       Verbindung gestoert -> spaeter erneut versuchen
+  server         iCloud hat unerwartet geantwortet -> spaeter erneut versuchen
+  konfiguration  Einrichtung fehlerhaft (zugang.json, Kalender, Zeitzone)
+  aufruf         Parameter falsch
+  nicht_gefunden Termin mit dieser id existiert (dort) nicht -> neu suchen
+  nicht_erlaubt  Termin darf nicht geaendert werden (Serie, Einladung)
+  konflikt       Termin wurde zwischenzeitlich geaendert -> neu lesen
+  intern         unerwarteter Fehler im Script
+Exit-Code 0 = ok, 1 = Fehler, 2 = Aufruf falsch.
+Benoetigt Python >= 3.9 und Zeitzonendaten (System oder Paket "tzdata").
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from xml.sax.saxutils import escape as xml_escape
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from time import sleep
+from urllib.parse import quote, urljoin, urlparse
+
+try:
+    from zoneinfo import ZoneInfo
+    BERLIN = ZoneInfo("Europe/Berlin")
+except Exception:  # Python < 3.9 oder keine Zeitzonendaten installiert
+    ZoneInfo = None  # type: ignore[assignment]
+    BERLIN = None
+
+BASIS = Path(__file__).resolve().parent
+ZUGANG = BASIS / "zustand" / "zugang.json"
+EINSTELLUNGEN = BASIS / "zustand" / "einstellungen.json"
+CACHE = BASIS / "zustand" / "cache.json"
+CACHE_MAX_ALTER = timedelta(days=7)
+# Fehlt ein Kalender, wird die Liste neu geholt, wenn der Cache aelter ist als:
+CACHE_NEU_PRUEFEN_AB = timedelta(hours=1)
+# Merkt sich, unter welcher Adresse ein Termin (id) liegt:
+IDS = BASIS / "zustand" / "ids.json"
+IDS_MAX = 2000
+# Letzte Suchstufe fuer eine id: Zeitraum heute -365 bis +730 Tage
+SUCHE_TAGE_ZURUECK = 365
+SUCHE_TAGE_VOR = 730
+START_HOST = "caldav.icloud.com"
+ERLAUBTE_METHODEN = {"PROPFIND", "REPORT", "PUT", "DELETE"}
+ERLAUBTE_KALENDER = {"Privat", "Familie", "Arbeit", "Abfallkalender"}
+SCHREIB_KALENDER = {"Privat", "Familie", "Arbeit"}
+NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
+VERSION = "1.4.0"
+USER_AGENT = f"icloud-kalender/{VERSION}"
+PRODID = "-//icloud-kalender//Muse//DE"
+TIMEOUT_S = 20
+WIEDERHOLEN_NACH_S = 2
+WOCHENTAGE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag",
+              "Freitag", "Samstag", "Sonntag"]
+RELATIVE_TAGE = {"gestern": -1, "heute": 0, "morgen": 1,
+                 "uebermorgen": 2, "übermorgen": 2}
+
+
+class Fehler(Exception):
+    def __init__(self, text: str, art: str = "intern", code: int | None = None):
+        super().__init__(text)
+        self.art = art
+        self.code = code
+
+
+def host_erlaubt(host: str) -> bool:
+    if host == START_HOST:
+        return True
+    return re.fullmatch(r"p\d+-caldav\.icloud\.com", host or "") is not None
+
+
+def _url_erlaubt(url: str) -> bool:
+    teil = urlparse(url)
+    return teil.scheme == "https" and host_erlaubt(teil.hostname or "")
+
+
+def einstellungen_laden() -> None:
+    """Optionale Kalenderlisten aus zustand/einstellungen.json uebernehmen."""
+    global ERLAUBTE_KALENDER, SCHREIB_KALENDER
+    if EINSTELLUNGEN.is_symlink():
+        raise Fehler("einstellungen.json darf kein Symlink sein.", "konfiguration")
+    if not EINSTELLUNGEN.is_file():
+        return
+    try:
+        daten = json.loads(EINSTELLUNGEN.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        raise Fehler("einstellungen.json ist kein gueltiges JSON.", "konfiguration") from None
+    if not isinstance(daten, dict):
+        raise Fehler("einstellungen.json muss ein JSON-Objekt sein.", "konfiguration")
+
+    def liste(schluessel: str, vorgabe: set[str]) -> set[str]:
+        wert = daten.get(schluessel)
+        if wert is None:
+            return vorgabe
+        if not isinstance(wert, list) or not all(isinstance(x, str) and x.strip() for x in wert):
+            raise Fehler(f'"{schluessel}" muss eine Liste von Kalendernamen sein.',
+                         "konfiguration")
+        return {x.strip() for x in wert}
+
+    lesen = liste("lesen", ERLAUBTE_KALENDER)
+    schreiben = liste("schreiben", SCHREIB_KALENDER & lesen)
+    if not schreiben <= lesen:
+        raise Fehler('"schreiben" darf nur Kalender aus "lesen" enthalten.', "konfiguration")
+    ERLAUBTE_KALENDER, SCHREIB_KALENDER = lesen, schreiben
+
+
+def zugang_laden() -> tuple[str, str]:
+    if not ZUGANG.exists():
+        raise Fehler("Keine Zugangsdaten hinterlegt (zustand/zugang.json fehlt).",
+                     "konfiguration")
+    modus = ZUGANG.stat().st_mode & 0o777
+    if modus & 0o077:
+        raise Fehler(f"zugang.json hat zu offene Rechte ({oct(modus)}), erwartet 600.",
+                     "konfiguration")
+    try:
+        daten = json.loads(ZUGANG.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        raise Fehler("zugang.json ist kein gueltiges JSON oder nicht lesbar.",
+                     "konfiguration") from None
+    if not isinstance(daten, dict):
+        raise Fehler("zugang.json muss ein JSON-Objekt sein.", "konfiguration")
+    benutzer = str(daten.get("benutzername", "")).strip()
+    kennwort = str(daten.get("app_kennwort", "")).strip()
+    if not benutzer or not kennwort:
+        raise Fehler("zugang.json unvollstaendig (benutzername/app_kennwort).",
+                     "konfiguration")
+    return benutzer, kennwort
+
+
+class Sitzung:
+    def __init__(self, benutzer: str, kennwort: str):
+        self._auth = "Basic " + base64.b64encode(
+            f"{benutzer}:{kennwort}".encode("utf-8")).decode("ascii")
+
+    def anfrage(self, methode: str, url: str, koerper: bytes | None = None,
+                tiefe: str | None = None,
+                kopf: dict[str, str] | None = None) -> tuple[int, str, bytes]:
+        if methode not in ERLAUBTE_METHODEN:
+            raise Fehler(f"Methode {methode} ist nicht erlaubt.")
+        kopf = dict(kopf or {})
+        if methode in ("PUT", "DELETE"):
+            # Harte Sperre: Schreiben nur auf einzelne Termine und nur bedingt
+            # (neu anlegen oder genau die gelesene Fassung aendern/loeschen).
+            neu = methode == "PUT" and kopf.get("If-None-Match") == "*"
+            gezielt = bool(kopf.get("If-Match", "").strip())
+            if not urlparse(url).path.endswith(".ics") or not (neu or gezielt):
+                raise Fehler(f"{methode} ohne Absicherung ist nicht erlaubt.")
+        kopf.setdefault("Content-Type", "application/xml; charset=utf-8")
+        weiterleitungen = 0
+        wiederholung_frei = True  # genau ein zweiter Versuch bei kurzen Stoerungen
+
+        while True:
+            if not _url_erlaubt(url):
+                teil = urlparse(url)
+                raise Fehler(f"Ziel nicht erlaubt: {teil.scheme}://{teil.hostname}",
+                             "server")
+            req = urllib.request.Request(url, data=koerper, method=methode)
+            req.add_header("Authorization", self._auth)
+            req.add_header("User-Agent", USER_AGENT)
+            for name, wert in kopf.items():
+                req.add_header(name, wert)
+            if tiefe is not None:
+                req.add_header("Depth", tiefe)
+
+            stoerung: Fehler
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT_S) as ant:
+                    return ant.status, ant.headers.get("Location", ""), ant.read()
+            except urllib.error.HTTPError as e:
+                e.close()
+                if e.code in (301, 302, 307, 308):
+                    ort = e.headers.get("Location", "")
+                    if not ort:
+                        raise Fehler(f"HTTP {e.code} ohne Weiterleitungsziel.",
+                                     "server", e.code)
+                    weiterleitungen += 1
+                    if weiterleitungen > 3:
+                        raise Fehler("Zu viele Weiterleitungen.", "server", e.code)
+                    url = urljoin(url, ort)  # Location darf relativ sein
+                    continue
+                if e.code == 401:
+                    raise Fehler("Anmeldung abgelehnt (HTTP 401). Nicht erneut versuchen.",
+                                 "anmeldung", 401)
+                if (e.code in (404, 412) and methode in ("PUT", "DELETE")
+                        and not wiederholung_frei):
+                    # Zweiter Versuch: Der erste kam doch an, nur die Antwort
+                    # ging verloren -> Aufrufer wertet das als Erfolg.
+                    return e.code, "", b""
+                if e.code == 429 or e.code >= 500:
+                    stoerung = Fehler(f"iCloud voruebergehend nicht verfuegbar "
+                                      f"(HTTP {e.code}).", "server", e.code)
+                else:
+                    raise Fehler(f"HTTP-Fehler {e.code} bei {methode}.", "server", e.code)
+            except urllib.error.URLError as e:
+                stoerung = Fehler(f"Verbindungsfehler: {e.reason}", "netzwerk")
+            except (OSError, http.client.HTTPException) as e:
+                # u. a. Zeitueberschreitung beim Lesen, Verbindungsabbruch
+                stoerung = Fehler(f"Verbindungsfehler ({type(e).__name__}).", "netzwerk")
+
+            if not wiederholung_frei:
+                raise stoerung
+            wiederholung_frei = False
+            sleep(WIEDERHOLEN_NACH_S)
+
+
+def _xml(daten: bytes):
+    try:
+        return ET.fromstring(daten)
+    except ET.ParseError:
+        raise Fehler("Antwort des Servers ist kein gueltiges XML.", "server") from None
+
+
+def _text(element, pfad: str) -> str:
+    gefunden = element.find(pfad, NS)
+    return (gefunden.text or "").strip() if gefunden is not None else ""
+
+
+def entdecken(sitzung: Sitzung) -> str:
+    """Liefert die calendar-home-URL des Kontos."""
+    start_url = f"https://{START_HOST}/"
+    koerper = (b'<?xml version="1.0" encoding="utf-8"?>'
+               b'<D:propfind xmlns:D="DAV:"><D:prop>'
+               b'<D:current-user-principal/></D:prop></D:propfind>')
+    _, _, daten = sitzung.anfrage("PROPFIND", start_url, koerper, tiefe="0")
+    # Gezielt das href INNERHALB von current-user-principal lesen, nicht das
+    # href der <response> selbst.
+    principal = _text(_xml(daten), ".//D:current-user-principal/D:href")
+    if not principal:
+        raise Fehler("Principal-URL nicht gefunden.", "server")
+    principal_url = urljoin(start_url, principal)
+
+    koerper2 = (b'<?xml version="1.0" encoding="utf-8"?>'
+                b'<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+                b'<D:prop><C:calendar-home-set/></D:prop></D:propfind>')
+    _, _, daten2 = sitzung.anfrage("PROPFIND", principal_url, koerper2, tiefe="0")
+    home = _text(_xml(daten2), ".//C:calendar-home-set/D:href")
+    if not home:
+        raise Fehler("Calendar-Home nicht gefunden.", "server")
+    return urljoin(principal_url, home)
+
+
+def kalender_liste(sitzung: Sitzung, home_url: str) -> list[dict]:
+    koerper = (b'<?xml version="1.0" encoding="utf-8"?>'
+               b'<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+               b'<D:prop><D:displayname/><D:resourcetype/></D:prop></D:propfind>')
+    _, _, daten = sitzung.anfrage("PROPFIND", home_url, koerper, tiefe="1")
+    ergebnis = []
+    for antwort in _xml(daten).iter("{DAV:}response"):
+        href = _text(antwort, "D:href")
+        name = _text(antwort, ".//D:displayname")
+        ist_kalender = antwort.find(".//D:resourcetype/C:calendar", NS) is not None
+        if ist_kalender and name and href:
+            ergebnis.append({"name": name, "url": urljoin(home_url, href)})
+    return ergebnis
+
+
+# -------------------------------------------------------------------- Cache --
+
+def _konto_kennung(benutzer: str) -> str:
+    return hashlib.sha256(benutzer.lower().encode("utf-8")).hexdigest()[:16]
+
+
+def cache_laden(benutzer: str) -> tuple[list[dict], datetime] | None:
+    try:
+        daten = json.loads(CACHE.read_text(encoding="utf-8"))
+        if daten.get("konto") != _konto_kennung(benutzer):
+            return None
+        erstellt = datetime.fromisoformat(daten["erstellt"])
+        alter = datetime.now(timezone.utc) - erstellt
+        if not timedelta(0) <= alter <= CACHE_MAX_ALTER:
+            return None
+        kalender = [{"name": str(k["name"]), "url": str(k["url"])}
+                    for k in daten["kalender"]]
+        if not kalender or not all(_url_erlaubt(k["url"]) for k in kalender):
+            return None
+        return kalender, erstellt
+    except Exception:
+        return None
+
+
+def _json_600_schreiben(pfad: Path, daten: dict) -> None:
+    """Schreibt atomar mit Rechten 600; Fehler werden ignoriert (nur Cache)."""
+    tmp = pfad.with_name(pfad.name + ".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(daten, f, ensure_ascii=False)
+        os.replace(tmp, pfad)
+    except OSError:
+        pass  # ohne Cache geht es auch, nur langsamer
+
+
+def cache_speichern(benutzer: str, kalender: list[dict]) -> None:
+    """Speichert nur Kalendernamen und -adressen, nie Zugangsdaten."""
+    _json_600_schreiben(CACHE, {"konto": _konto_kennung(benutzer),
+                                "erstellt": datetime.now(timezone.utc).isoformat(),
+                                "kalender": kalender})
+
+
+def ids_laden(benutzer: str) -> dict[str, dict]:
+    try:
+        daten = json.loads(IDS.read_text(encoding="utf-8"))
+        if daten.get("konto") != _konto_kennung(benutzer):
+            return {}
+        return {str(k): v for k, v in daten.get("ids", {}).items()
+                if isinstance(v, dict) and _url_erlaubt(str(v.get("href", "")))}
+    except Exception:
+        return {}
+
+
+def ids_merken(benutzer: str, neu: dict[str, dict | None]) -> None:
+    """Merkt sich je id Kalender und Adresse (None = vergessen)."""
+    if not neu:
+        return
+    ids = ids_laden(benutzer)
+    for uid, eintrag in neu.items():
+        ids.pop(uid, None)  # neu einsortieren = zuletzt gesehen
+        if eintrag is not None:
+            ids[uid] = eintrag
+    if len(ids) > IDS_MAX:
+        ids = dict(list(ids.items())[-IDS_MAX:])
+    _json_600_schreiben(IDS, {"konto": _konto_kennung(benutzer), "ids": ids})
+
+
+def cache_loeschen() -> None:
+    try:
+        CACHE.unlink()
+    except OSError:
+        pass
+
+
+def kalender_ermitteln(sitzung: Sitzung, benutzer: str,
+                       frisch: bool = False) -> tuple[list[dict], datetime | None]:
+    """(Kalenderliste, Zeitpunkt des Caches oder None wenn frisch geholt)."""
+    if not frisch:
+        gespeichert = cache_laden(benutzer)
+        if gespeichert is not None:
+            return gespeichert
+    kalender = kalender_liste(sitzung, entdecken(sitzung))
+    cache_speichern(benutzer, kalender)
+    return kalender, None
+
+
+# ---------------------------------------------------------------- iCalendar --
+
+def _entfalten(text: str) -> list[str]:
+    zeilen: list[str] = []
+    for roh in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if roh.startswith((" ", "\t")) and zeilen:
+            zeilen[-1] += roh[1:]
+        elif roh.strip():
+            zeilen.append(roh)
+    return zeilen
+
+
+def _zeile_zerlegen(zeile: str) -> tuple[str, dict[str, str], str] | None:
+    """NAME;PARAM=WERT;...:WERT -> (NAME, {PARAM: WERT}, WERT).
+
+    Doppelpunkte/Semikolons in Parameterwerten mit Anfuehrungszeichen
+    (z. B. ALTREP="https://...") werden korrekt behandelt.
+    """
+    in_quote = False
+    teile: list[str] = []
+    stueck = ""
+    for i, z in enumerate(zeile):
+        if z == '"':
+            in_quote = not in_quote
+            stueck += z
+        elif z == ";" and not in_quote:
+            teile.append(stueck)
+            stueck = ""
+        elif z == ":" and not in_quote:
+            teile.append(stueck)
+            name = teile[0].upper()
+            parameter: dict[str, str] = {}
+            for p in teile[1:]:
+                if "=" in p:
+                    k, v = p.split("=", 1)
+                    parameter[k.upper()] = v.strip('"')
+            return name, parameter, zeile[i + 1:]
+        else:
+            stueck += z
+    return None
+
+
+def _text_dekodieren(wert: str) -> str:
+    """Entfernt iCalendar-Escapes: \\, \\; \\n \\\\"""
+    return re.sub(r"\\([\\,;nN])",
+                  lambda m: "\n" if m.group(1) in "nN" else m.group(1), wert)
+
+
+def _zeitpunkt(wert: str, parameter: dict[str, str]) -> tuple[datetime | date, bool]:
+    """Gibt (Zeitpunkt in Europe/Berlin bzw. Datum, ganztaegig) zurueck."""
+    wert = wert.strip()
+    if parameter.get("VALUE", "").upper() == "DATE" or re.fullmatch(r"\d{8}", wert):
+        return date(int(wert[0:4]), int(wert[4:6]), int(wert[6:8])), True
+    tz = BERLIN
+    if wert.endswith("Z"):
+        tz = timezone.utc
+    elif parameter.get("TZID"):
+        try:
+            tz = ZoneInfo(parameter["TZID"])
+        except Exception:
+            tz = BERLIN  # unbekannte/Windows-TZID: als Berliner Zeit annehmen
+    dt = datetime.strptime(wert.rstrip("Z"), "%Y%m%dT%H%M%S").replace(tzinfo=tz)
+    return dt.astimezone(BERLIN), False
+
+
+def _dauer(wert: str) -> timedelta | None:
+    m = re.fullmatch(r"([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?",
+                     wert.strip())
+    if not m:
+        return None
+    vz, w, d, h, mi, s = m.groups()
+    td = timedelta(weeks=int(w or 0), days=int(d or 0), hours=int(h or 0),
+                   minutes=int(mi or 0), seconds=int(s or 0))
+    return -td if vz == "-" else td
+
+
+def _lesbar(beginn: datetime | date, ende: datetime | date | None, ganz: bool) -> dict:
+    """Menschenlesbare Zusatzfelder (uhrzeit, wochentag, ende_inklusiv)."""
+    tag = beginn.date() if isinstance(beginn, datetime) else beginn
+    felder: dict = {"wochentag": WOCHENTAGE[tag.weekday()]}
+    if ganz:
+        if isinstance(ende, datetime):
+            ende = ende.date()
+        letzter = max(tag, ende - timedelta(days=1)) if ende is not None else tag
+        felder["ende_inklusiv"] = letzter.isoformat()
+        felder["uhrzeit"] = ("ganztägig" if letzter == tag else
+                             f"ganztägig ({tag:%d.%m.}–{letzter:%d.%m.})")
+        return felder
+    von = beginn.strftime("%H:%M")
+    if not isinstance(ende, datetime):
+        felder["uhrzeit"] = von
+    elif ende.date() == tag:
+        felder["uhrzeit"] = f"{von}–{ende:%H:%M}"
+    elif ende.date() == tag + timedelta(days=1) and ende.time() == time.min:
+        felder["uhrzeit"] = f"{von}–24:00"
+    else:
+        felder["uhrzeit"] = f"{tag:%d.%m.} {von} – {ende:%d.%m. %H:%M}"
+    return felder
+
+
+def _sortierschluessel(termin: dict) -> datetime:
+    wert = termin["start"]
+    if termin["ganztaegig"]:
+        return datetime.combine(date.fromisoformat(wert), time.min, BERLIN)
+    return datetime.fromisoformat(wert)
+
+
+def _termine_auswerten(wurzel, kalendername: str) -> tuple[list[dict], int]:
+    """Liefert (Termine, Anzahl nicht lesbarer Termine) aus einer REPORT-Antwort."""
+    ergebnisse: list[dict] = []
+    defekt = 0
+    for knoten in wurzel.iter("{urn:ietf:params:xml:ns:caldav}calendar-data"):
+        termine, d = _ics_auswerten(knoten.text or "", kalendername)
+        ergebnisse.extend(termine)
+        defekt += d
+    return ergebnisse, defekt
+
+
+def _ics_auswerten(text: str, kalendername: str) -> tuple[list[dict], int]:
+    """Liefert (Termine, Anzahl nicht lesbarer Termine) aus iCalendar-Text."""
+    ergebnisse: list[dict] = []
+    defekt = 0
+    props: dict | None = None
+    stapel: list[str] = []  # Unterkomponenten im VEVENT (VALARM usw.)
+    for zeile in _entfalten(text):
+        teil = _zeile_zerlegen(zeile)
+        if teil is None:
+            continue
+        name, param, wert = teil
+        if name == "BEGIN":
+            if wert.strip().upper() == "VEVENT" and props is None:
+                props, stapel = {}, []
+            elif props is not None:
+                stapel.append(wert.strip().upper())
+            continue
+        if name == "END" and props is not None:
+            if stapel:
+                stapel.pop()
+                continue
+            if wert.strip().upper() == "VEVENT":
+                try:
+                    termin = _termin_bauen(props, kalendername)
+                    if termin is not None:
+                        ergebnisse.append(termin)
+                except (ValueError, KeyError):
+                    defekt += 1
+                props = None
+            continue
+        if props is None:
+            continue
+        if not stapel and name not in props:
+            props[name] = (wert, param)
+        elif stapel == ["VALARM"] and name == "TRIGGER":
+            props.setdefault("_ALARME", []).append((wert, param))
+    return ergebnisse, defekt
+
+
+def _termin_bauen(props: dict, kalendername: str) -> dict | None:
+    if "DTSTART" not in props:
+        return None
+    beginn, ganz = _zeitpunkt(*props["DTSTART"])
+    ende: datetime | date | None = None
+    if "DTEND" in props:
+        ende, _ = _zeitpunkt(*props["DTEND"])
+    elif "DURATION" in props:
+        dauer = _dauer(props["DURATION"][0])
+        if dauer is not None:
+            ende = beginn + dauer
+    termin = {
+        "kalender": kalendername,
+        "titel": _text_dekodieren(props.get("SUMMARY", ("", {}))[0]),
+        "ort": _text_dekodieren(props.get("LOCATION", ("", {}))[0]),
+        "ganztaegig": ganz,
+        "start": beginn.isoformat(),
+        # Bei ganztaegigen Terminen ist "ende" nach RFC 5545 EXKLUSIV
+        # (eintaegiger Termin am 17.12. -> ende 2026-12-18); siehe ende_inklusiv.
+        "ende": ende.isoformat() if ende is not None else None,
+    }
+    termin.update(_lesbar(beginn, ende, ganz))
+    status = props.get("STATUS", ("", {}))[0].strip().upper()
+    if status == "CANCELLED":
+        termin["abgesagt"] = True
+    if "RRULE" in props:
+        # Server hat die Serie nicht expandiert: "start" ist der Serienbeginn,
+        # nicht das Datum im abgefragten Zeitraum.
+        termin["serie_nicht_expandiert"] = True
+    minuten = []
+    for wert, param in props.get("_ALARME", []):
+        if (param.get("VALUE", "").upper() == "DATE-TIME"
+                or param.get("RELATED", "START").upper() != "START"):
+            continue  # nur "x Minuten vor Beginn" auswerten
+        td = _dauer(wert)
+        if td is not None and td <= timedelta(0):
+            minuten.append(int(-td.total_seconds() // 60))
+    if minuten:
+        termin["erinnerungen_min"] = sorted(set(minuten))
+    if "RECURRENCE-ID" in props:
+        termin["serie"] = True  # Einzeltermin einer Serie
+    uid = props.get("UID", ("", {}))[0].strip()
+    if uid:
+        termin["id"] = uid
+    termin["_schluessel"] = (uid, termin["start"]) if uid else None
+    return termin
+
+
+# ------------------------------------------------------------------ Abfrage --
+
+def _zeitraum(tag: date, tage: int) -> tuple[datetime, datetime]:
+    # Grenzen in Ortszeit bilden, dann nach UTC (korrekt ueber Zeitumstellung)
+    start = datetime.combine(tag, time.min, BERLIN)
+    ende = datetime.combine(tag + timedelta(days=tage), time.min, BERLIN)
+    return start.astimezone(timezone.utc), ende.astimezone(timezone.utc)
+
+
+def _abfrage_koerper(tag: date, tage: int) -> bytes:
+    start, ende = _zeitraum(tag, tage)
+    fmt = "%Y%m%dT%H%M%SZ"
+    von, bis = start.strftime(fmt), ende.strftime(fmt)
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+        '<D:prop><C:calendar-data>'
+        f'<C:expand start="{von}" end="{bis}"/>'
+        '</C:calendar-data></D:prop>'
+        '<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">'
+        f'<C:time-range start="{von}" end="{bis}"/>'
+        '</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>'
+    ).encode("utf-8")
+
+
+def _auswaehlen(kalender: list[dict], wunsch: set[str]) -> tuple[list[dict], list[str]]:
+    """(abzufragende Kalender, gewuenschte aber nicht gefundene Namen)."""
+    auswahl = [k for k in kalender if k["name"] in wunsch]
+    fehlend = sorted(wunsch - {k["name"] for k in auswahl})
+    return auswahl, fehlend
+
+
+def _antworten(daten: bytes, basis_url: str):
+    """Liefert (Termin-URL, ETag, iCalendar-Text) je Antwort mit Kalenderdaten."""
+    for antwort in _xml(daten).iter("{DAV:}response"):
+        href = _text(antwort, "D:href")
+        ics = _text(antwort, ".//C:calendar-data")
+        if href and ics:
+            yield urljoin(basis_url, href), _text(antwort, ".//D:getetag"), ics
+
+
+def _uids(ics: str) -> set[str]:
+    return {z.split(":", 1)[1].strip() for z in _entfalten(ics)
+            if z.upper().startswith("UID:")}
+
+
+def _abrufen(sitzung: Sitzung, auswahl: list[dict],
+             koerper: bytes) -> tuple[list[dict], int, dict[str, dict]]:
+    """Fragt alle Kalender ab und fasst doppelte Termine zusammen.
+
+    Liefert (Termine, Anzahl defekter Termine, {id: {kalender, href}})."""
+    termine: list[dict] = []
+    gesehen: dict[tuple, dict] = {}
+    defekt_gesamt = 0
+    adressen: dict[str, dict] = {}
+    for k in auswahl:
+        # REPORT je Kalender (Wiederholungen expandiert der Server)
+        _, _, daten = sitzung.anfrage("REPORT", k["url"], koerper, tiefe="1")
+        gefunden: list[dict] = []
+        for url, _, ics in _antworten(daten, k["url"]):
+            teil, defekt = _ics_auswerten(ics, k["name"])
+            defekt_gesamt += defekt
+            for t in teil:
+                if t.get("id"):
+                    adressen[t["id"]] = {"kalender": k["name"], "href": url}
+            gefunden.extend(teil)
+        for t in gefunden:
+            schluessel = t.pop("_schluessel")
+            if schluessel is not None and schluessel in gesehen:
+                erster = gesehen[schluessel]
+                if t["kalender"] != erster["kalender"]:
+                    auch = erster.setdefault("auch_in", [])
+                    if t["kalender"] not in auch:
+                        auch.append(t["kalender"])
+                continue
+            if schluessel is not None:
+                gesehen[schluessel] = t
+            termine.append(t)
+    termine.sort(key=_sortierschluessel)
+    return termine, defekt_gesamt, adressen
+
+
+def _datum_lesen(text: str) -> date:
+    eingabe = text.strip().lower()
+    if eingabe in RELATIVE_TAGE:
+        return datetime.now(BERLIN).date() + timedelta(days=RELATIVE_TAGE[eingabe])
+    try:
+        return date.fromisoformat(eingabe)
+    except ValueError:
+        raise Fehler(f"Ungueltiges Datum '{text}', erwartet YYYY-MM-DD, "
+                     "heute, morgen, uebermorgen oder gestern.", "aufruf") from None
+
+
+# ------------------------------------------------- Aendern / Verschieben / Loeschen --
+
+def _termin_finden(sitzung: Sitzung, benutzer: str, kalender: dict,
+                   uid: str) -> tuple[str, str, str]:
+    """Liefert (Termin-URL, ETag, iCalendar-Text) des Termins mit genau dieser id.
+
+    iCloud lehnt die Suche per UID-Filter (text-match) mit HTTP 412 ab.
+    Deshalb in drei Stufen, die iCloud unterstuetzt:
+      1. gemerkte Adresse aus ids.json (von "termine"/"anlegen")
+      2. uebliche Adresse <id>.ics (Apple und dieses Script legen so an)
+      beide zusammen in einem calendar-multiget,
+      3. Zeitraum-Abfrage heute -365 bis +730 Tage und UID vergleichen.
+    """
+    basis = kalender["url"].rstrip("/") + "/"
+    kandidaten: list[str] = []
+    eintrag = ids_laden(benutzer).get(uid)
+    if eintrag and eintrag.get("kalender") == kalender["name"]:
+        kandidaten.append(eintrag["href"])
+    direkt = urljoin(basis, quote(uid, safe="@-_.") + ".ics")
+    if direkt not in kandidaten:
+        kandidaten.append(direkt)
+
+    treffer = _multiget_suchen(sitzung, kalender, kandidaten, uid)
+    if treffer is None:
+        treffer = _zeitraum_suchen(sitzung, kalender, uid)
+    if treffer is None:
+        raise Fehler(f"Termin mit id '{uid}' in '{kalender['name']}' nicht gefunden.",
+                     "nicht_gefunden")
+    url, etag, ics = treffer
+    if not etag:
+        raise Fehler("iCloud liefert keinen ETag; Aenderung waere unsicher.", "server")
+    ids_merken(benutzer, {uid: {"kalender": kalender["name"], "href": url}})
+    return url, etag, ics
+
+
+def _multiget_suchen(sitzung: Sitzung, kalender: dict, kandidaten: list[str],
+                     uid: str) -> tuple[str, str, str] | None:
+    hrefs = "".join(f"<D:href>{xml_escape(urlparse(u).path)}</D:href>"
+                    for u in kandidaten)
+    koerper = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+        '<D:prop><D:getetag/><C:calendar-data/></D:prop>'
+        f'{hrefs}</C:calendar-multiget>'
+    ).encode("utf-8")
+    try:
+        _, _, daten = sitzung.anfrage("REPORT", kalender["url"], koerper, tiefe="1")
+    except Fehler as e:
+        if e.code in (400, 403, 404, 412, 415, 422, 501):
+            return None  # naechste Suchstufe versuchen
+        raise
+    for url, etag, ics in _antworten(daten, kalender["url"]):
+        if uid in _uids(ics):
+            return url, etag, ics
+    return None
+
+
+def _zeitraum_suchen(sitzung: Sitzung, kalender: dict,
+                     uid: str) -> tuple[str, str, str] | None:
+    heute = datetime.now(BERLIN).date()
+    start, ende = _zeitraum(heute - timedelta(days=SUCHE_TAGE_ZURUECK),
+                            SUCHE_TAGE_ZURUECK + SUCHE_TAGE_VOR)
+    fmt = "%Y%m%dT%H%M%SZ"
+    koerper = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+        '<D:prop><D:getetag/><C:calendar-data/></D:prop>'
+        '<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">'
+        f'<C:time-range start="{start.strftime(fmt)}" end="{ende.strftime(fmt)}"/>'
+        '</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>'
+    ).encode("utf-8")
+    _, _, daten = sitzung.anfrage("REPORT", kalender["url"], koerper, tiefe="1")
+    for url, etag, ics in _antworten(daten, kalender["url"]):
+        if uid in _uids(ics):
+            return url, etag, ics
+    return None
+
+
+def _aenderbar_pruefen(ics: str) -> None:
+    zeilen = [z.upper() for z in _entfalten(ics)]
+    if sum(1 for z in zeilen if z == "BEGIN:VEVENT") != 1 or any(
+            z.startswith(("RRULE", "RDATE", "RECURRENCE-ID")) for z in zeilen):
+        raise Fehler("Serientermin: Aendern/Loeschen nur in der Kalender-App.",
+                     "nicht_erlaubt")
+    if any(z.startswith(("ORGANIZER", "ATTENDEE")) for z in zeilen):
+        raise Fehler("Einladung mit Teilnehmern: Aendern/Loeschen nur in der "
+                     "Kalender-App (sonst gehen Nachrichten an Teilnehmer).",
+                     "nicht_erlaubt")
+
+
+def _ics_umschreiben(ics: str, entfernen: set[str], neu: list[str]) -> str:
+    """Entfernt Eigenschaften des VEVENT (nicht aus VALARM usw.) und haengt
+    neue Zeilen an. Alles andere (Erinnerungen, Notizen, Anhaenge) bleibt."""
+    ausgabe: list[str] = []
+    im_termin, tiefe = False, 0
+    for zeile in _entfalten(ics):
+        teil = _zeile_zerlegen(zeile)
+        name, wert = (teil[0], teil[2].strip().upper()) if teil else ("", "")
+        if name == "BEGIN" and wert == "VEVENT" and not im_termin:
+            im_termin, tiefe = True, 0
+        elif im_termin and name == "BEGIN":
+            tiefe += 1
+        elif im_termin and name == "END" and tiefe > 0:
+            tiefe -= 1
+        elif im_termin and name == "END" and wert == "VEVENT":
+            ausgabe.extend(neu)
+            im_termin = False
+        elif im_termin and tiefe == 0 and name in entfernen:
+            continue
+        ausgabe.append(zeile)
+    return "\r\n".join(_falten(z) for z in ausgabe) + "\r\n"
+
+
+def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date, bool] | None:
+    """Berechnet neuen Beginn/Ende aus den Argumenten; None = Zeit unveraendert."""
+    if not any([args.datum, args.von, args.bis, args.dauer is not None,
+                args.tage is not None, args.ganztaegig]):
+        return None
+    alt_ganz = alt["ganztaegig"]
+    if alt_ganz:
+        alt_beginn: datetime | date = date.fromisoformat(alt["start"])
+        alt_tage = max(1, (date.fromisoformat(alt["ende"]) - alt_beginn).days) \
+            if alt["ende"] else 1
+        alt_dauer = timedelta(minutes=60)
+    else:
+        alt_beginn = datetime.fromisoformat(alt["start"])
+        alt_tage = 1
+        alt_dauer = (datetime.fromisoformat(alt["ende"]) - alt_beginn) \
+            if alt["ende"] else timedelta(minutes=60)
+    tag = _datum_lesen(args.datum) if args.datum else (
+        alt_beginn if alt_ganz else alt_beginn.date())
+    if args.datum and tag < datetime.now(BERLIN).date():
+        raise Fehler(f"Datum {tag.isoformat()} liegt in der Vergangenheit.", "aufruf")
+    if args.bis and args.dauer is not None:
+        raise Fehler("Bitte nur --bis ODER --dauer angeben.", "aufruf")
+
+    if args.ganztaegig or (alt_ganz and not args.von):
+        if args.bis or args.dauer is not None:
+            raise Fehler("--bis/--dauer gelten nicht fuer ganztaegige Termine; "
+                         "fuer eine Uhrzeit --von angeben.", "aufruf")
+        tage = args.tage if args.tage is not None else alt_tage
+        if not 1 <= tage <= 14:
+            raise Fehler("--tage muss zwischen 1 und 14 liegen.", "aufruf")
+        return tag, tag + timedelta(days=tage), True
+
+    if args.tage is not None:
+        raise Fehler("--tage gilt nur fuer ganztaegige Termine.", "aufruf")
+    von = _uhrzeit_lesen(args.von, "--von") if args.von else alt_beginn.timetz().replace(tzinfo=None)
+    beginn = datetime.combine(tag, von, BERLIN)
+    if args.bis:
+        ende = datetime.combine(tag, _uhrzeit_lesen(args.bis, "--bis"), BERLIN)
+        if ende <= beginn:
+            raise Fehler("--bis liegt nicht nach dem Beginn. Fuer Termine ueber "
+                         "Mitternacht --dauer verwenden.", "aufruf")
+    elif args.dauer is not None:
+        if not 1 <= args.dauer <= 7 * 1440:
+            raise Fehler("--dauer muss zwischen 1 und 10080 Minuten liegen.", "aufruf")
+        ende = beginn + timedelta(minutes=args.dauer)
+    else:
+        ende = beginn + alt_dauer  # Dauer beibehalten
+    return beginn, ende, False
+
+
+def _zeit_zeilen(beginn: datetime | date, ende: datetime | date, ganz: bool) -> list[str]:
+    if ganz:
+        return [f"DTSTART;VALUE=DATE:{beginn:%Y%m%d}", f"DTEND;VALUE=DATE:{ende:%Y%m%d}"]
+    utc = "%Y%m%dT%H%M%SZ"
+    return [f"DTSTART:{beginn.astimezone(timezone.utc).strftime(utc)}",
+            f"DTEND:{ende.astimezone(timezone.utc).strftime(utc)}"]
+
+
+def _nur_ein_termin(ics: str, kal: str) -> dict:
+    termine, _ = _ics_auswerten(ics, kal)
+    if len(termine) != 1:
+        raise Fehler("Termin ist nicht lesbar.", "server")
+    termine[0].pop("_schluessel", None)
+    return termine[0]
+
+
+def _schreibfehler(e: Fehler, kal: str) -> Fehler:
+    if e.code == 412:
+        return Fehler("Termin wurde zwischenzeitlich geaendert. Bitte neu lesen.",
+                      "konflikt", None)
+    if e.code == 403:
+        return Fehler(f"Kalender '{kal}' ist schreibgeschuetzt oder der Zugang darf "
+                      "nicht schreiben (HTTP 403).", "konfiguration", 403)
+    return e
+
+
+def _schreib_kalender_pruefen(name: str, feld: str) -> str:
+    name = name.strip()
+    if name not in SCHREIB_KALENDER:
+        raise Fehler(f"{feld}: In '{name}' darf nicht geschrieben werden. Erlaubt: "
+                     + ", ".join(sorted(SCHREIB_KALENDER)), "aufruf")
+    return name
+
+
+def _aendern(sitzung: Sitzung, benutzer: str, args) -> dict:
+    kal = _schreib_kalender_pruefen(args.kalender, "--kalender")
+    ziel = _schreib_kalender_pruefen(args.in_kalender, "--in-kalender") \
+        if args.in_kalender else kal
+    if args.titel is not None and not args.titel.strip():
+        raise Fehler("--titel darf nicht leer sein.", "aufruf")
+    uid = args.id.strip()
+    if not uid:
+        raise Fehler("--id fehlt.", "aufruf")
+    if ziel == kal and not any([
+            args.titel is not None, args.ort is not None, args.notiz is not None,
+            args.datum, args.von, args.bis, args.dauer is not None,
+            args.tage is not None, args.ganztaegig]):
+        raise Fehler("Keine Aenderung angegeben.", "aufruf")
+
+    def aktion(auswahl: list[dict]) -> dict:
+        nach_name = {k["name"]: k for k in auswahl}
+        if ziel not in nach_name:
+            raise Fehler(f"Kalender '{ziel}' nicht gefunden.", "konfiguration")
+        url, etag, ics = _termin_finden(sitzung, benutzer, nach_name[kal], uid)
+        _aenderbar_pruefen(ics)
+        vorher = _nur_ein_termin(ics, kal)
+
+        entfernen = {"DTSTAMP", "LAST-MODIFIED", "SEQUENCE"}
+        neu: list[str] = []
+        for name, wert in (("SUMMARY", args.titel), ("LOCATION", args.ort),
+                           ("DESCRIPTION", args.notiz)):
+            if wert is not None:
+                entfernen.add(name)
+                if wert.strip():  # leerer Wert = Feld entfernen
+                    neu.append(f"{name}:{_ics_escape(wert.strip())}")
+        zeit = _neue_zeit(vorher, args)
+        if zeit is not None:
+            entfernen |= {"DTSTART", "DTEND", "DURATION"}
+            neu += _zeit_zeilen(*zeit)
+        seq = re.search(r"^SEQUENCE:(\d+)", ics, re.M | re.I)
+        jetzt = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        neu += [f"DTSTAMP:{jetzt}", f"LAST-MODIFIED:{jetzt}",
+                f"SEQUENCE:{int(seq.group(1)) + 1 if seq else 1}"]
+        neue_uid = uid
+        neue_url = url
+        if ziel != kal:
+            # Anderer Kalender: als neuer Termin anlegen, dann Original loeschen
+            neue_uid = str(uuid.uuid4()).upper()
+            entfernen.add("UID")
+            neu.insert(0, f"UID:{neue_uid}")
+        neues_ics = _ics_umschreiben(ics, entfernen, neu)
+        nachher = _nur_ein_termin(neues_ics, ziel)
+        ergebnis = {"vorher": vorher, "nachher": nachher}
+        if args.probe:
+            return {"probe": True, "geaendert": False, **ergebnis}
+
+        try:
+            if ziel == kal:
+                sitzung.anfrage("PUT", url, neues_ics.encode("utf-8"), kopf={
+                    "If-Match": etag, "Content-Type": "text/calendar; charset=utf-8"})
+            else:
+                basis = nach_name[ziel]["url"].rstrip("/") + "/"
+                neue_url = urljoin(basis, f"{neue_uid}.ics")
+                ids_merken(benutzer, {neue_uid: {"kalender": ziel, "href": neue_url}})
+                sitzung.anfrage("PUT", neue_url,
+                                neues_ics.encode("utf-8"), kopf={
+                                    "If-None-Match": "*",
+                                    "Content-Type": "text/calendar; charset=utf-8"})
+        except Fehler as e:
+            raise _schreibfehler(e, ziel) from None
+        if ziel != kal:
+            try:
+                sitzung.anfrage("DELETE", url, kopf={"If-Match": etag})
+            except Fehler as e:
+                raise Fehler(f"Termin wurde nach '{ziel}' kopiert, das Original in "
+                             f"'{kal}' konnte aber nicht geloescht werden ({e}). "
+                             "Bitte Original manuell loeschen.", e.art) from None
+        if ziel != kal:
+            ids_merken(benutzer, {uid: None})
+        return {"geaendert": True, **ergebnis}
+
+    wunsch = {kal, ziel}
+    ergebnis, _, _, _ = _mit_kalendern(sitzung, benutzer, wunsch, aktion)
+    return {"ok": True, **ergebnis}
+
+
+def _loeschen(sitzung: Sitzung, benutzer: str, args) -> dict:
+    kal = _schreib_kalender_pruefen(args.kalender, "--kalender")
+    uid = args.id.strip()
+    if not uid:
+        raise Fehler("--id fehlt.", "aufruf")
+
+    def aktion(auswahl: list[dict]) -> dict:
+        url, etag, ics = _termin_finden(sitzung, benutzer, auswahl[0], uid)
+        _aenderbar_pruefen(ics)
+        termin = _nur_ein_termin(ics, kal)
+        if args.probe:
+            return {"probe": True, "geloescht": False, "termin": termin}
+        try:
+            sitzung.anfrage("DELETE", url, kopf={"If-Match": etag})
+        except Fehler as e:
+            raise _schreibfehler(e, kal) from None
+        ids_merken(benutzer, {uid: None})
+        return {"geloescht": True, "termin": termin}
+
+    ergebnis, _, _, _ = _mit_kalendern(sitzung, benutzer, {kal}, aktion)
+    return {"ok": True, **ergebnis}
+
+
+# --------------------------------------------------------------------- main --
+
+def _fehler_ausgeben(text: str, art: str) -> None:
+    print(json.dumps({"ok": False, "fehlerart": art, "fehler": text}, ensure_ascii=False))
+
+
+class _JsonParser(argparse.ArgumentParser):
+    """Gibt auch Aufruffehler als JSON aus (fuer automatisierte Aufrufer)."""
+
+    def error(self, message):
+        _fehler_ausgeben(f"Aufruf ungueltig: {message}", "aufruf")
+        sys.exit(2)
+
+
+def _mit_kalendern(sitzung: Sitzung, benutzer: str, wunsch: set[str], aktion):
+    """Fuehrt aktion(auswahl) aus und kuemmert sich um veraltete Cache-Eintraege.
+
+    Liefert (ergebnis, auswahl, fehlend, quelle).
+    """
+    kalender, cache_zeit = kalender_ermitteln(sitzung, benutzer)
+    auswahl, fehlend = _auswaehlen(kalender, wunsch)
+    if cache_zeit is not None and (not auswahl or (
+            fehlend and datetime.now(timezone.utc) - cache_zeit > CACHE_NEU_PRUEFEN_AB)):
+        # Kalender evtl. neu angelegt/umbenannt: Liste frisch holen
+        kalender, cache_zeit = kalender_ermitteln(sitzung, benutzer, frisch=True)
+        auswahl, fehlend = _auswaehlen(kalender, wunsch)
+    if not auswahl:
+        raise Fehler("Keiner der angefragten Kalender gefunden: " + ", ".join(fehlend),
+                     "konfiguration")
+    try:
+        ergebnis = aktion(auswahl)
+    except Fehler as e:
+        if cache_zeit is None or e.code not in (403, 404, 410):
+            raise
+        # Gespeicherte Adresse veraltet: einmal neu ermitteln und wiederholen
+        cache_loeschen()
+        kalender, cache_zeit = kalender_ermitteln(sitzung, benutzer, frisch=True)
+        auswahl, fehlend = _auswaehlen(kalender, wunsch)
+        if not auswahl:
+            raise Fehler("Keiner der angefragten Kalender gefunden: " + ", ".join(fehlend),
+                         "konfiguration") from None
+        ergebnis = aktion(auswahl)
+    return ergebnis, auswahl, fehlend, ("cache" if cache_zeit is not None else "frisch")
+
+
+def _termine(sitzung: Sitzung, benutzer: str, args) -> dict:
+    tag = _datum_lesen(args.datum)
+    tage = max(1, min(args.tage, 7))
+    if args.kalender:
+        angefragt = {x.strip() for x in args.kalender.split(",") if x.strip()}
+    else:
+        angefragt = set(ERLAUBTE_KALENDER)
+    nicht_erlaubt = sorted(angefragt - ERLAUBTE_KALENDER)
+    wunsch = angefragt & ERLAUBTE_KALENDER
+    if not wunsch:
+        raise Fehler("Keiner der angefragten Kalender ist erlaubt: "
+                     + ", ".join(nicht_erlaubt), "aufruf")
+
+    koerper = _abfrage_koerper(tag, tage)
+    (termine, defekt, adressen), auswahl, fehlend, quelle = _mit_kalendern(
+        sitzung, benutzer, wunsch, lambda auswahl: _abrufen(sitzung, auswahl, koerper))
+    ids_merken(benutzer, adressen)
+
+    ausgabe = {"ok": True, "datum": tag.isoformat(),
+               "wochentag": WOCHENTAGE[tag.weekday()], "tage": tage,
+               "kalender": [k["name"] for k in auswahl],
+               "kalender_quelle": quelle,
+               "termine": termine}
+    if fehlend:
+        ausgabe["kalender_fehlend"] = fehlend
+    if nicht_erlaubt:
+        ausgabe["kalender_nicht_erlaubt"] = nicht_erlaubt
+    if defekt:
+        ausgabe["termine_nicht_lesbar"] = defekt
+    return ausgabe
+
+
+# ------------------------------------------------------------------ Anlegen --
+
+def _ics_escape(wert: str) -> str:
+    return (wert.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+            .replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n"))
+
+
+def _falten(zeile: str) -> str:
+    """Zeilen nach RFC 5545 bei 75 Byte umbrechen (UTF-8-sicher)."""
+    teile: list[str] = []
+    aktuell, laenge, grenze = "", 0, 75
+    for z in zeile:
+        n = len(z.encode("utf-8"))
+        if laenge + n > grenze:
+            teile.append(aktuell)
+            aktuell, laenge, grenze = z, n, 74  # Folgezeilen beginnen mit Leerzeichen
+        else:
+            aktuell += z
+            laenge += n
+    teile.append(aktuell)
+    return "\r\n ".join(teile)
+
+
+def ics_bauen(uid: str, titel: str, beginn: datetime | date, ende: datetime | date,
+              ganz: bool, ort: str = "", notiz: str = "",
+              erinnerung_min: int | None = None) -> str:
+    utc = "%Y%m%dT%H%M%SZ"
+    jetzt = datetime.now(timezone.utc).strftime(utc)
+    zeilen = ["BEGIN:VCALENDAR", "VERSION:2.0", f"PRODID:{PRODID}", "CALSCALE:GREGORIAN",
+              "BEGIN:VEVENT", f"UID:{uid}", f"DTSTAMP:{jetzt}", f"CREATED:{jetzt}"]
+    # Uhrzeiten in UTC: braucht keine VTIMEZONE, Apple zeigt Ortszeit an
+    zeilen += _zeit_zeilen(beginn, ende, ganz)
+    zeilen.append(f"SUMMARY:{_ics_escape(titel)}")
+    if ort:
+        zeilen.append(f"LOCATION:{_ics_escape(ort)}")
+    if notiz:
+        zeilen.append(f"DESCRIPTION:{_ics_escape(notiz)}")
+    if erinnerung_min is not None:
+        zeilen += ["BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{_ics_escape(titel)}",
+                   f"TRIGGER:-PT{erinnerung_min}M", "END:VALARM"]
+    zeilen += ["END:VEVENT", "END:VCALENDAR"]
+    return "\r\n".join(_falten(z) for z in zeilen) + "\r\n"
+
+
+def _uhrzeit_lesen(text: str, feld: str) -> time:
+    m = re.fullmatch(r"(\d{1,2})[:.](\d{2})", text.strip())
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise Fehler(f"Ungueltige Uhrzeit bei {feld}: '{text}', erwartet HH:MM.", "aufruf")
+    return time(int(m.group(1)), int(m.group(2)))
+
+
+def _doppelt_suchen(sitzung: Sitzung, kalender: dict, neu: dict,
+                    tag: date, tage: int) -> dict | None:
+    """Sucht einen bestehenden Termin mit gleichem Titel und gleichem Beginn."""
+    _, _, daten = sitzung.anfrage("REPORT", kalender["url"],
+                                  _abfrage_koerper(tag, tage), tiefe="1")
+    vorhandene, _ = _termine_auswerten(_xml(daten), kalender["name"])
+    for t in vorhandene:
+        t.pop("_schluessel", None)
+        if (t["start"] == neu["start"]
+                and t["titel"].strip().casefold() == neu["titel"].strip().casefold()):
+            return t
+    return None
+
+
+def _anlegen(sitzung: Sitzung, benutzer: str, args) -> dict:
+    kal = args.kalender.strip()
+    if kal not in SCHREIB_KALENDER:
+        raise Fehler(f"In '{kal}' darf nicht angelegt werden. Erlaubt: "
+                     + ", ".join(sorted(SCHREIB_KALENDER)), "aufruf")
+    titel = args.titel.strip()
+    if not titel:
+        raise Fehler("--titel darf nicht leer sein.", "aufruf")
+    tag = _datum_lesen(args.datum)
+    if tag < datetime.now(BERLIN).date():
+        raise Fehler(f"Datum {tag.isoformat()} liegt in der Vergangenheit.", "aufruf")
+    if args.erinnerung is not None and not 0 <= args.erinnerung <= 10080:
+        raise Fehler("--erinnerung muss zwischen 0 und 10080 Minuten liegen.", "aufruf")
+
+    if args.von:
+        if args.bis and args.dauer is not None:
+            raise Fehler("Bitte nur --bis ODER --dauer angeben.", "aufruf")
+        beginn = datetime.combine(tag, _uhrzeit_lesen(args.von, "--von"), BERLIN)
+        if args.bis:
+            ende = datetime.combine(tag, _uhrzeit_lesen(args.bis, "--bis"), BERLIN)
+            if ende <= beginn:
+                raise Fehler("--bis liegt nicht nach --von. Fuer Termine ueber "
+                             "Mitternacht --dauer verwenden.", "aufruf")
+        else:
+            dauer = 60 if args.dauer is None else args.dauer
+            if not 1 <= dauer <= 7 * 1440:
+                raise Fehler("--dauer muss zwischen 1 und 10080 Minuten liegen.", "aufruf")
+            ende = beginn + timedelta(minutes=dauer)
+        ganz = False
+        such_tage = (ende.astimezone(BERLIN).date() - tag).days + 1
+    else:
+        if args.bis or args.dauer is not None:
+            raise Fehler("--bis/--dauer nur zusammen mit --von (sonst ganztaegig).", "aufruf")
+        tage = args.tage
+        if not 1 <= tage <= 14:
+            raise Fehler("--tage muss zwischen 1 und 14 liegen.", "aufruf")
+        beginn, ende, ganz = tag, tag + timedelta(days=tage), True
+        such_tage = tage
+
+    uid = str(uuid.uuid4()).upper()
+    ics = ics_bauen(uid, titel, beginn, ende, ganz, args.ort.strip(),
+                    args.notiz.strip(), args.erinnerung)
+    termin = _ics_auswerten(ics, kal)[0][0]
+    termin.pop("_schluessel", None)
+
+    if args.probe:
+        return {"ok": True, "probe": True, "angelegt": False, "termin": termin}
+
+    def aktion(auswahl: list[dict]) -> dict:
+        k = auswahl[0]
+        if not args.trotzdem:
+            vorhanden = _doppelt_suchen(sitzung, k, termin, tag, min(such_tage, 14))
+            if vorhanden is not None:
+                return {"angelegt": False, "bereits_vorhanden": True, "termin": vorhanden}
+        basis = k["url"] if k["url"].endswith("/") else k["url"] + "/"
+        neue_url = urljoin(basis, f"{uid}.ics")
+        try:
+            sitzung.anfrage(
+                "PUT", neue_url, ics.encode("utf-8"),
+                kopf={"If-None-Match": "*",
+                      "Content-Type": "text/calendar; charset=utf-8"})
+        except Fehler as e:
+            if e.code == 403:
+                raise Fehler(f"Kalender '{kal}' ist schreibgeschuetzt oder der Zugang "
+                             "darf nicht schreiben (HTTP 403).", "konfiguration", 403) from None
+            if e.code == 412:
+                raise Fehler("Termin-Kennung existiert bereits (HTTP 412).", "server", 412) from None
+            raise
+        ids_merken(benutzer, {uid: {"kalender": kal, "href": neue_url}})
+        return {"angelegt": True, "termin": termin}
+
+    ergebnis, _, _, _ = _mit_kalendern(sitzung, benutzer, {kal}, aktion)
+    return {"ok": True, **ergebnis}
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    parser = _JsonParser(description="iCloud-Kalender (CalDAV)")
+    parser.add_argument("--version", action="version", version=VERSION)
+    sub = parser.add_subparsers(dest="befehl", required=True)
+    sub.add_parser("verbindung", help="Verbindung testen und Kalenderliste neu holen")
+    p_term = sub.add_parser("termine")
+    p_term.add_argument("--datum", required=True,
+                        help="YYYY-MM-DD oder heute/morgen/uebermorgen/gestern "
+                             "(Europe/Berlin)")
+    p_term.add_argument("--tage", type=int, default=1,
+                        help="Anzahl Tage ab --datum (1-7, Standard 1; Abfallkalender: 2)")
+    p_term.add_argument("--kalender", default="",
+                        help="Kommaliste als Filter, z. B. 'Privat,Familie' oder 'Abfallkalender'")
+    p_neu = sub.add_parser("anlegen", help="Neuen Termin anlegen")
+    p_neu.add_argument("--kalender", required=True, help="Privat, Familie oder Arbeit")
+    p_neu.add_argument("--titel", required=True)
+    p_neu.add_argument("--datum", required=True,
+                       help="YYYY-MM-DD oder heute/morgen/uebermorgen")
+    p_neu.add_argument("--von", default="", help="HH:MM; ohne --von ganztaegig")
+    p_neu.add_argument("--bis", default="", help="HH:MM am selben Tag")
+    p_neu.add_argument("--dauer", type=int, default=None,
+                       help="Dauer in Minuten (statt --bis, Standard 60)")
+    p_neu.add_argument("--tage", type=int, default=1,
+                       help="nur ganztaegig: Anzahl Tage (1-14, Standard 1)")
+    p_neu.add_argument("--ort", default="")
+    p_neu.add_argument("--notiz", default="")
+    p_neu.add_argument("--erinnerung", type=int, default=None,
+                       help="Erinnerung in Minuten vor Beginn")
+    p_neu.add_argument("--probe", action="store_true",
+                       help="nur pruefen und anzeigen, nichts anlegen")
+    p_neu.add_argument("--trotzdem", action="store_true",
+                       help="auch anlegen, wenn ein gleicher Termin schon existiert")
+    for befehl, alias in (("aendern", ["verschieben", "ändern"]),):
+        p_aend = sub.add_parser(befehl, aliases=alias,
+                                help="Termin aendern/verschieben (Einzeltermine ohne Teilnehmer)")
+        p_aend.add_argument("--kalender", required=True, help="Kalender, in dem der Termin liegt")
+        p_aend.add_argument("--id", required=True, help="id aus der Ausgabe von 'termine'")
+        p_aend.add_argument("--titel", default=None)
+        p_aend.add_argument("--datum", default="", help="neues Datum (YYYY-MM-DD/heute/morgen)")
+        p_aend.add_argument("--von", default="", help="neue Beginnzeit HH:MM")
+        p_aend.add_argument("--bis", default="", help="neue Endzeit HH:MM")
+        p_aend.add_argument("--dauer", type=int, default=None, help="neue Dauer in Minuten")
+        p_aend.add_argument("--tage", type=int, default=None, help="ganztaegig: Anzahl Tage")
+        p_aend.add_argument("--ganztaegig", action="store_true", help="in ganztaegig umwandeln")
+        p_aend.add_argument("--ort", default=None, help="neuer Ort ('' = entfernen)")
+        p_aend.add_argument("--notiz", default=None, help="neue Notiz ('' = entfernen)")
+        p_aend.add_argument("--in-kalender", dest="in_kalender", default="",
+                            help="in anderen Kalender verschieben")
+        p_aend.add_argument("--probe", action="store_true",
+                            help="nur vorher/nachher anzeigen, nichts aendern")
+    p_del = sub.add_parser("loeschen", aliases=["löschen"],
+                           help="Termin loeschen (Einzeltermine ohne Teilnehmer)")
+    p_del.add_argument("--kalender", required=True)
+    p_del.add_argument("--id", required=True, help="id aus der Ausgabe von 'termine'")
+    p_del.add_argument("--probe", action="store_true", help="nur anzeigen, nichts loeschen")
+    args = parser.parse_args()
+    befehl = {"verschieben": "aendern", "ändern": "aendern",
+              "löschen": "loeschen"}.get(args.befehl, args.befehl)
+    try:
+        if BERLIN is None:
+            raise Fehler("Zeitzone Europe/Berlin nicht verfuegbar "
+                         "(Python >= 3.9 und Paket 'tzdata' erforderlich).", "konfiguration")
+        einstellungen_laden()
+        if getattr(args, "datum", ""):
+            _datum_lesen(args.datum)  # Aufruffehler vor jedem Netzzugriff melden
+        benutzer, kennwort = zugang_laden()
+        sitzung = Sitzung(benutzer, kennwort)
+
+        if befehl == "verbindung":
+            kalender, _ = kalender_ermitteln(sitzung, benutzer, frisch=True)
+            erlaubt = [k for k in kalender if k["name"] in ERLAUBTE_KALENDER]
+            print(json.dumps({
+                "ok": True,
+                "kalender_gesamt": [k["name"] for k in kalender],
+                "kalender_erlaubt": [k["name"] for k in erlaubt],
+                "kalender_fehlend": sorted(ERLAUBTE_KALENDER - {k["name"] for k in erlaubt}),
+            }, ensure_ascii=False))
+            return 0
+
+        aktionen = {"anlegen": _anlegen, "aendern": _aendern, "loeschen": _loeschen}
+        if befehl in aktionen:
+            print(json.dumps(aktionen[befehl](sitzung, benutzer, args), ensure_ascii=False))
+            return 0
+
+        print(json.dumps(_termine(sitzung, benutzer, args), ensure_ascii=False))
+        return 0
+    except Fehler as e:
+        _fehler_ausgeben(str(e), e.art)
+        return 1
+    except Exception as e:  # nie Traceback (koennte Interna enthalten)
+        _fehler_ausgeben(f"Unerwarteter Fehler ({type(e).__name__}).", "intern")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

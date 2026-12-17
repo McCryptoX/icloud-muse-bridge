@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Offline-Tests fuer icloud_kalender.py gegen einen iCloud-Nachbau im Speicher.
+
+Kein Netzzugriff, keine echten Zugangsdaten. Der Nachbau verhaelt sich wie
+iCloud in den bisher beobachteten Punkten: Discovery ueber Principal und
+calendar-home-set, ETags, If-Match/If-None-Match, UID-Filter (text-match)
+wird mit HTTP 412 abgelehnt, calendar-multiget funktioniert.
+
+Aufruf: python3 -B -m unittest -q   (im Ordner kalender/)
+"""
+from __future__ import annotations
+
+import contextlib
+import email.message
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+import urllib.error
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+from xml.sax.saxutils import escape
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import icloud_kalender as k  # noqa: E402
+
+HOST = "https://p42-caldav.icloud.com:443"
+HOME = "/123456/calendars/"
+KALENDER = {"home": "Privat", "fam": "Familie", "work": "Arbeit",
+            "muell": "Abfallkalender", "other": "Geburtstage"}
+
+
+def ics(uid, start, ende=None, titel="Termin", extra="", ganz=False):
+    if ganz:
+        zeit = f"DTSTART;VALUE=DATE:{start:%Y%m%d}\r\nDTEND;VALUE=DATE:{ende:%Y%m%d}\r\n"
+    else:
+        utc = "%Y%m%dT%H%M%SZ"
+        zeit = (f"DTSTART:{start.astimezone(k.timezone.utc).strftime(utc)}\r\n"
+                f"DTEND:{ende.astimezone(k.timezone.utc).strftime(utc)}\r\n")
+    return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            f"UID:{uid}\r\n{zeit}SUMMARY:{titel}\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n")
+
+
+class ICloudNachbau:
+    """Minimaler CalDAV-Server im Speicher."""
+
+    def __init__(self):
+        self.res: dict[str, dict] = {}  # volle URL -> {"etag", "ics"}
+        self.n = 0
+        self.log: list[str] = []
+        self.fremd_aendern = False  # simuliert parallele Aenderung vor PUT/DELETE
+
+    def ablegen(self, kal, name, text):
+        self.n += 1
+        self.res[f"{HOST}{HOME}{kal}/{name}"] = {"etag": f'"e{self.n}"', "ics": text}
+
+    @staticmethod
+    def _ms(inhalt):
+        return ('<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+                f"{inhalt}</multistatus>").encode()
+
+    def _antwort(self, url):
+        r = self.res[url]
+        return (f"<response><href>{url[len(HOST):]}</href><propstat><prop>"
+                f"<getetag>{r['etag']}</getetag><C:calendar-data>{escape(r['ics'])}"
+                "</C:calendar-data></prop></propstat></response>")
+
+    def _im_zeitraum(self, text, von, bis):
+        termine, _ = k._ics_auswerten(text, "x")
+        if not termine:
+            return False
+        t = termine[0]
+        if t["ganztaegig"]:
+            beginn = datetime.combine(date.fromisoformat(t["start"]), k.time.min, k.BERLIN)
+        else:
+            beginn = datetime.fromisoformat(t["start"])
+        return von <= beginn < bis
+
+    def anfrage(self, sitzung, methode, url, koerper=None, tiefe=None, kopf=None):
+        kopf = kopf or {}
+        body = (koerper or b"").decode()
+        if methode == "PROPFIND":
+            self.log.append("PROPFIND")
+            if url.endswith("icloud.com/"):
+                return 207, "", self._ms("<response><href>/</href><propstat><prop><current-user-principal>"
+                                         "<href>/123456/principal/</href></current-user-principal>"
+                                         "</prop></propstat></response>")
+            if "principal" in url:
+                return 207, "", self._ms("<response><href>/123456/principal/</href><propstat><prop>"
+                                         f"<C:calendar-home-set><href>{HOST}{HOME}</href>"
+                                         "</C:calendar-home-set></prop></propstat></response>")
+            teile = "".join(
+                f"<response><href>{HOME}{kurz}/</href><propstat><prop><displayname>{name}</displayname>"
+                "<resourcetype><collection/><C:calendar/></resourcetype></prop></propstat></response>"
+                for kurz, name in KALENDER.items())
+            return 207, "", self._ms(f"<response><href>{HOME}</href><propstat><prop><resourcetype>"
+                                     f"<collection/></resourcetype></prop></propstat></response>{teile}")
+        if methode == "REPORT":
+            if not any(url == f"{HOST}{HOME}{kurz}/" for kurz in KALENDER):
+                self.log.append("REPORT:404")
+                raise k.Fehler("HTTP-Fehler 404 bei REPORT.", "server", 404)
+            if "text-match" in body:  # wie iCloud
+                self.log.append("REPORT:text-match")
+                raise k.Fehler("HTTP-Fehler 412 bei REPORT.", "server", 412)
+            if "calendar-multiget" in body:
+                self.log.append("REPORT:multiget")
+                inhalt = ""
+                for href in re.findall(r"<D:href>([^<]*)</D:href>", body):
+                    u = HOST + href
+                    inhalt += self._antwort(u) if u in self.res else (
+                        f"<response><href>{href}</href><status>HTTP/1.1 404 Not Found</status></response>")
+                return 207, "", self._ms(inhalt)
+            self.log.append("REPORT:zeitraum")
+            m = re.search(r'time-range start="(\w+)" end="(\w+)"', body)
+            von, bis = (datetime.strptime(x, "%Y%m%dT%H%M%SZ").replace(tzinfo=k.timezone.utc)
+                        for x in m.groups())
+            treffer = [u for u, r in self.res.items()
+                       if u.startswith(url) and self._im_zeitraum(r["ics"], von, bis)]
+            return 207, "", self._ms("".join(self._antwort(u) for u in treffer))
+        if methode in ("PUT", "DELETE"):
+            self.log.append(methode)
+            if self.fremd_aendern:
+                for r in self.res.values():
+                    self.n += 1
+                    r["etag"] = f'"fremd{self.n}"'
+            if "/muell/" in url:
+                raise k.Fehler(f"HTTP-Fehler 403 bei {methode}.", "server", 403)
+            da = url in self.res
+            if methode == "DELETE":
+                if not da:
+                    raise k.Fehler("HTTP-Fehler 404 bei DELETE.", "server", 404)
+                if self.res[url]["etag"] != kopf.get("If-Match"):
+                    raise k.Fehler("HTTP-Fehler 412 bei DELETE.", "server", 412)
+                del self.res[url]
+                return 204, "", b""
+            if kopf.get("If-None-Match") == "*" and da:
+                raise k.Fehler("HTTP-Fehler 412 bei PUT.", "server", 412)
+            if "If-Match" in kopf and (not da or self.res[url]["etag"] != kopf["If-Match"]):
+                raise k.Fehler("HTTP-Fehler 412 bei PUT.", "server", 412)
+            self.n += 1
+            self.res[url] = {"etag": f'"e{self.n}"', "ics": body}
+            return 201, "", b""
+        raise AssertionError(methode)
+
+
+class Basis(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        zustand = self.tmp / "zustand"
+        zustand.mkdir()
+        zugang = zustand / "zugang.json"
+        zugang.write_text(json.dumps({"benutzername": "konto@example.invalid",
+                                      "app_kennwort": "abcd-efgh-ijkl-mnop"}))
+        zugang.chmod(0o600)
+        self.server = ICloudNachbau()
+        server = self.server
+        self.patches = [
+            mock.patch.object(k, "ZUGANG", zugang),
+            mock.patch.object(k, "CACHE", zustand / "cache.json"),
+            mock.patch.object(k, "IDS", zustand / "ids.json"),
+            mock.patch.object(k, "EINSTELLUNGEN", zustand / "einstellungen.json"),
+            mock.patch.object(k, "ERLAUBTE_KALENDER", set(k.ERLAUBTE_KALENDER)),
+            mock.patch.object(k, "SCHREIB_KALENDER", set(k.SCHREIB_KALENDER)),
+            mock.patch.object(k.Sitzung, "anfrage",
+                              lambda self_, *a, **kw: server.anfrage(self_, *a, **kw)),
+        ]
+        for p in self.patches:
+            p.start()
+        self.zustand = zustand
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+
+    def lauf(self, *argv):
+        aus = io.StringIO()
+        with mock.patch.object(sys, "argv", ["icloud_kalender.py", *map(str, argv)]), \
+                contextlib.redirect_stdout(aus):
+            try:
+                code = k.main()
+            except SystemExit as e:
+                code = e.code
+        text = aus.getvalue().strip()
+        self.assertEqual(len(text.splitlines()), 1, f"genau eine JSON-Zeile erwartet: {text!r}")
+        return code, json.loads(text)
+
+    def ok(self, *argv):
+        code, d = self.lauf(*argv)
+        self.assertEqual((code, d.get("ok")), (0, True), d)
+        return d
+
+    def fehler(self, art, *argv):
+        code, d = self.lauf(*argv)
+        self.assertNotEqual(code, 0, d)
+        self.assertEqual((d["ok"], d["fehlerart"]), (False, art), d)
+        return d
+
+    @staticmethod
+    def tag(n=1):
+        return datetime.now(k.BERLIN).date() + timedelta(days=n)
+
+    def um(self, n, h, mi=0):
+        return datetime.combine(self.tag(n), k.time(h, mi), k.BERLIN)
+
+
+class Lesen(Basis):
+    def test_verbindung_listet_kalender(self):
+        d = self.ok("verbindung")
+        self.assertEqual(d["kalender_gesamt"], list(KALENDER.values()))
+        self.assertNotIn("Geburtstage", d["kalender_erlaubt"])
+        self.assertEqual(d["kalender_fehlend"], [])
+
+    def test_titel_ort_und_sonderzeichen(self):
+        extra = ('LOCATION;ALTREP="https://x.example/raum":Praxis\\; 2. OG\r\n'
+                 "BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:Erinnerung\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n")
+        self.server.ablegen("home", "a.ics", ics("A", self.um(1, 9), self.um(1, 10),
+                                                 "Arzt\\, Dr. Müller", extra))
+        t = self.ok("termine", "--datum", "morgen", "--kalender", "Privat")["termine"][0]
+        self.assertEqual((t["titel"], t["ort"], t["uhrzeit"]), ("Arzt, Dr. Müller", "Praxis; 2. OG", "09:00–10:00"))
+        self.assertEqual(t["erinnerungen_min"], [15])
+        self.assertEqual(t["id"], "A")
+
+    def test_ganztaegig_und_doppelt(self):
+        text = ics("G", self.tag(1), self.tag(2), "Ferien", ganz=True)
+        self.server.ablegen("home", "g.ics", text)
+        self.server.ablegen("fam", "g.ics", text)
+        d = self.ok("termine", "--datum", "morgen")
+        self.assertEqual(len(d["termine"]), 1)
+        t = d["termine"][0]
+        self.assertEqual((t["uhrzeit"], t["ende_inklusiv"], t["auch_in"]),
+                         ("ganztägig", self.tag(1).isoformat(), ["Familie"]))
+
+    def test_nicht_freigegebener_kalender_wird_nicht_gelesen(self):
+        self.server.ablegen("other", "b.ics", ics("B", self.um(1, 8), self.um(1, 9), "Geburtstag"))
+        self.assertEqual(self.ok("termine", "--datum", "morgen")["termine"], [])
+        self.fehler("aufruf", "termine", "--datum", "morgen", "--kalender", "Geburtstage")
+
+    def test_cache_spart_anfragen_und_erneuert_sich(self):
+        self.ok("termine", "--datum", "morgen", "--kalender", "Privat")
+        self.server.log.clear()
+        d = self.ok("termine", "--datum", "morgen", "--kalender", "Privat")
+        self.assertEqual((d["kalender_quelle"], self.server.log), ("cache", ["REPORT:zeitraum"]))
+        cache = json.loads(k.CACHE.read_text())
+        cache["kalender"][0]["url"] = cache["kalender"][0]["url"].replace("/home/", "/alt/")
+        k.CACHE.write_text(json.dumps(cache))
+        d = self.ok("termine", "--datum", "morgen", "--kalender", "Privat")
+        self.assertEqual(d["kalender_quelle"], "frisch")
+        self.assertEqual(oct(k.CACHE.stat().st_mode & 0o777), "0o600")
+
+    def test_zeitraum_ueber_zeitumstellung(self):
+        start, ende = k._zeitraum(date(2026, 10, 24), 2)
+        self.assertEqual((start.hour, ende.hour, (ende - start).total_seconds() / 3600), (22, 23, 49))
+
+    def test_aufruffehler_als_json(self):
+        self.fehler("aufruf", "termine", "--datum", "17.12.")
+        code, d = self.lauf("termine")
+        self.assertEqual((code, d["fehlerart"]), (2, "aufruf"))
+
+    def test_zugang_mit_offenen_rechten(self):
+        k.ZUGANG.chmod(0o644)
+        self.assertIn("600", self.fehler("konfiguration", "verbindung")["fehler"])
+
+    def test_einstellungen_listen(self):
+        k.EINSTELLUNGEN.write_text(json.dumps({"lesen": ["Privat", "Geburtstage"], "schreiben": ["Privat"]}))
+        self.server.ablegen("other", "b.ics", ics("B", self.um(1, 8), self.um(1, 9), "Geburtstag"))
+        d = self.ok("termine", "--datum", "morgen", "--kalender", "Geburtstage")
+        self.assertEqual(d["termine"][0]["titel"], "Geburtstag")
+        self.fehler("aufruf", "anlegen", "--kalender", "Arbeit", "--titel", "X", "--datum", "morgen")
+        k.EINSTELLUNGEN.write_text(json.dumps({"lesen": ["Privat"], "schreiben": ["Arbeit"]}))
+        self.fehler("konfiguration", "verbindung")
+
+
+class Schreiben(Basis):
+    def neu(self, *extra):
+        return self.ok("anlegen", "--kalender", "Privat", "--titel", "TEST", "--datum", "uebermorgen",
+                       "--von", "06:10", "--dauer", "20", "--ort", "Test; Raum 1, EG", *extra)
+
+    def test_kompletter_ablauf(self):
+        """Entspricht dem 14-Schritte-Schreibtest gegen das echte iCloud."""
+        self.assertTrue(self.neu("--probe")["probe"])
+        self.assertEqual(self.server.res, {})
+        self.assertTrue(self.neu("--erinnerung", "5")["angelegt"])
+        self.assertTrue(self.neu()["bereits_vorhanden"])
+        t = self.ok("termine", "--datum", "uebermorgen", "--kalender", "Privat")["termine"][0]
+        self.assertEqual((t["uhrzeit"], t["ort"], t["erinnerungen_min"]), ("06:10–06:30", "Test; Raum 1, EG", [5]))
+        uid = t["id"]
+        d = self.ok("aendern", "--kalender", "Privat", "--id", uid, "--titel", "TEST geändert", "--probe")
+        self.assertEqual((d["vorher"]["titel"], d["nachher"]["titel"], d["geaendert"]), ("TEST", "TEST geändert", False))
+        self.ok("aendern", "--kalender", "Privat", "--id", uid, "--titel", "TEST geändert")
+        d = self.ok("verschieben", "--kalender", "Privat", "--id", uid, "--von", "06:40")
+        self.assertEqual((d["nachher"]["uhrzeit"], d["nachher"]["erinnerungen_min"]), ("06:40–07:00", [5]))
+        d = self.ok("verschieben", "--kalender", "Privat", "--id", uid, "--in-kalender", "Arbeit")
+        neue = d["nachher"]["id"]
+        self.assertNotEqual(neue, uid)
+        d = self.ok("termine", "--datum", "uebermorgen", "--kalender", "Privat,Arbeit")
+        self.assertEqual([(t["kalender"], t["titel"]) for t in d["termine"]], [("Arbeit", "TEST geändert")])
+        self.assertFalse(self.ok("loeschen", "--kalender", "Arbeit", "--id", neue, "--probe")["geloescht"])
+        self.assertTrue(self.ok("löschen", "--kalender", "Arbeit", "--id", neue)["geloescht"])
+        self.assertEqual(self.server.res, {})
+        self.fehler("nicht_gefunden", "loeschen", "--kalender", "Arbeit", "--id", neue)
+        self.fehler("aufruf", "loeschen", "--kalender", "Abfallkalender", "--id", "egal")
+        self.assertNotIn("REPORT:text-match", self.server.log)
+        self.assertEqual(oct(k.IDS.stat().st_mode & 0o777), "0o600")
+
+    def test_aenderung_erhaelt_unbekannte_felder(self):
+        self.neu("--notiz", "Zeile 1\nZeile 2", "--erinnerung", "10")
+        uid = self.ok("termine", "--datum", "uebermorgen")["termine"][0]["id"]
+        self.ok("verschieben", "--kalender", "Privat", "--id", uid, "--datum", "morgen")
+        gespeichert = next(iter(self.server.res.values()))["ics"]
+        self.assertIn("DESCRIPTION:Zeile 1\\nZeile 2", gespeichert)
+        self.assertIn("TRIGGER:-PT10M", gespeichert)
+        self.assertIn("SEQUENCE:1", gespeichert)
+        t = self.ok("termine", "--datum", "morgen")["termine"][0]
+        self.assertEqual(t["uhrzeit"], "06:10–06:30")
+
+    def test_ganztaegig_und_zurueck(self):
+        self.neu()
+        uid = self.ok("termine", "--datum", "uebermorgen")["termine"][0]["id"]
+        d = self.ok("aendern", "--kalender", "Privat", "--id", uid, "--ganztaegig", "--tage", "2")
+        self.assertTrue(d["nachher"]["ganztaegig"])
+        d = self.ok("aendern", "--kalender", "Privat", "--id", uid, "--von", "18:00", "--bis", "20:00")
+        self.assertEqual(d["nachher"]["uhrzeit"], "18:00–20:00")
+        self.fehler("aufruf", "aendern", "--kalender", "Privat", "--id", uid, "--bis", "10:00")
+        self.fehler("aufruf", "aendern", "--kalender", "Privat", "--id", uid)
+
+    def test_eingabepruefung_beim_anlegen(self):
+        self.fehler("aufruf", "anlegen", "--kalender", "Privat", "--titel", "X", "--datum", "gestern")
+        self.fehler("aufruf", "anlegen", "--kalender", "Abfallkalender", "--titel", "X", "--datum", "morgen")
+        self.fehler("aufruf", "anlegen", "--kalender", "Privat", "--titel", "X", "--datum", "morgen",
+                    "--von", "10:00", "--bis", "09:00")
+        self.assertEqual(self.server.log, [])
+
+    def test_termine_aus_der_apple_app(self):
+        """Adresse weicht von <id>.ics ab: gemerkte Adresse, sonst Zeitraumsuche."""
+        self.server.ablegen("fam", "ABC123.ics", ics("apple-1@icloud", self.um(1, 15), self.um(1, 16), "Zahnarzt"))
+        self.server.ablegen("fam", "XYZ987.ics", ics("apple-2@icloud", self.um(1, 17), self.um(1, 18), "Friseur"))
+        self.ok("termine", "--datum", "morgen", "--kalender", "Familie")
+        self.server.log.clear()
+        self.ok("aendern", "--kalender", "Familie", "--id", "apple-1@icloud", "--ort", "Praxis")
+        self.assertEqual(self.server.log, ["REPORT:multiget", "PUT"])
+        k.IDS.unlink()
+        self.server.log.clear()
+        self.ok("loeschen", "--kalender", "Familie", "--id", "apple-2@icloud")
+        self.assertEqual(self.server.log, ["REPORT:multiget", "REPORT:zeitraum", "DELETE"])
+
+    def test_konflikt_bei_paralleler_aenderung(self):
+        self.neu()
+        uid = self.ok("termine", "--datum", "uebermorgen")["termine"][0]["id"]
+        self.server.fremd_aendern = True
+        self.fehler("konflikt", "aendern", "--kalender", "Privat", "--id", uid, "--titel", "Neu")
+        self.fehler("konflikt", "loeschen", "--kalender", "Privat", "--id", uid)
+        self.assertEqual(len(self.server.res), 1)
+
+    def test_serie_und_einladung_gesperrt(self):
+        self.server.ablegen("fam", "s.ics", ics("SERIE", self.um(1, 8), self.um(1, 9), "Serie",
+                                                 "RRULE:FREQ=WEEKLY\r\n"))
+        self.server.ablegen("fam", "e.ics", ics("EINL", self.um(1, 8), self.um(1, 9), "Meeting",
+                                                 "ORGANIZER:mailto:chef@example.invalid\r\n"
+                                                 "ATTENDEE:mailto:ich@example.invalid\r\n"))
+        self.fehler("nicht_erlaubt", "loeschen", "--kalender", "Familie", "--id", "SERIE")
+        self.fehler("nicht_erlaubt", "verschieben", "--kalender", "Familie", "--id", "EINL", "--von", "12:00")
+        self.assertEqual(len(self.server.res), 2)
+
+
+class HttpSchicht(unittest.TestCase):
+    """Sitzung.anfrage gegen ein nachgebautes urlopen."""
+
+    def setUp(self):
+        p = mock.patch.object(k, "WIEDERHOLEN_NACH_S", 0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def kopf(**werte):
+        m = email.message.Message()
+        for name, wert in werte.items():
+            m[name] = wert
+        return m
+
+    def fehler(self, code, **h):
+        return urllib.error.HTTPError("x", code, "m", self.kopf(**h), io.BytesIO())
+
+    class Antwort:
+        status = 207
+        headers = email.message.Message()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"<ok/>"
+
+    def ablauf(self, folge, methode="REPORT", url="https://p42-caldav.icloud.com/a/b/", **kw):
+        aufrufe = []
+
+        def urlopen(req, timeout):
+            aufrufe.append((req.get_method(), req.full_url))
+            x = folge.pop(0)
+            if isinstance(x, Exception):
+                raise x
+            return x
+
+        with mock.patch.object(k.urllib.request, "urlopen", urlopen):
+            try:
+                return k.Sitzung("u", "p").anfrage(methode, url, **kw), aufrufe
+            except k.Fehler as e:
+                return e, aufrufe
+
+    def test_ein_zweiter_versuch(self):
+        erg, aufrufe = self.ablauf([self.fehler(503), self.Antwort()])
+        self.assertEqual((erg[0], len(aufrufe)), (207, 2))
+        erg, aufrufe = self.ablauf([self.fehler(503), self.fehler(503)])
+        self.assertEqual((erg.art, len(aufrufe)), ("server", 2))
+        erg, aufrufe = self.ablauf([urllib.error.URLError("dns"), urllib.error.URLError("dns")])
+        self.assertEqual((erg.art, len(aufrufe)), ("netzwerk", 2))
+
+    def test_401_sofort_ohne_wiederholung(self):
+        erg, aufrufe = self.ablauf([self.fehler(401), self.Antwort()])
+        self.assertEqual((erg.art, len(aufrufe)), ("anmeldung", 1))
+
+    def test_weiterleitungen(self):
+        erg, aufrufe = self.ablauf([self.fehler(301, Location="/neu/"), self.Antwort()])
+        self.assertEqual(aufrufe[-1][1], "https://p42-caldav.icloud.com/neu/")
+        erg, aufrufe = self.ablauf([self.fehler(302, Location="https://boese.example/")])
+        self.assertIn("nicht erlaubt", str(erg))
+        erg, _ = self.ablauf([self.fehler(301, Location="/x/")] * 5)
+        self.assertIn("Zu viele", str(erg))
+
+    def test_schreibsperren(self):
+        s = k.Sitzung("u", "p")
+        for methode, kopf, url in (("PUT", {}, "a.ics"), ("PUT", {"If-Match": " "}, "a.ics"),
+                                   ("DELETE", {}, "a.ics"), ("PUT", {"If-None-Match": "*"}, ""),
+                                   ("MOVE", {}, "a.ics"), ("POST", {}, "a.ics")):
+            with self.assertRaises(k.Fehler):
+                s.anfrage(methode, "https://p42-caldav.icloud.com/1/x/" + url, b"", kopf=kopf)
+
+    def test_put_wiederholung_mit_412_gilt_als_angekommen(self):
+        erg, aufrufe = self.ablauf([self.fehler(503), self.fehler(412)], methode="PUT",
+                                   url="https://p42-caldav.icloud.com/1/x/a.ics",
+                                   koerper=b"x", kopf={"If-None-Match": "*"})
+        self.assertEqual((erg[0], len(aufrufe)), (412, 2))
+
+
+class Parser(unittest.TestCase):
+    def test_escapes_hin_und_zurueck(self):
+        text = "Treffen; Raum 3, 2. OG\nBitte pünktlich \\ danke"
+        self.assertEqual(k._text_dekodieren(k._ics_escape(text)), text)
+
+    def test_falten_utf8(self):
+        zeile = "SUMMARY:" + "ä" * 60
+        gefaltet = k._falten(zeile)
+        self.assertTrue(all(len(z.encode()) <= 75 for z in gefaltet.split("\r\n")))
+        self.assertEqual(k._entfalten(gefaltet), [zeile])
+
+    def test_keine_python_warnungen(self):
+        import warnings
+        quelle = Path(k.__file__).read_text(encoding="utf-8")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(quelle, "icloud_kalender.py", "exec")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,49 @@
+# iCloud Muse Bridge
+
+**iCloud Mail und iCloud Kalender für einen persönlichen KI-Assistenten** wie Muse. Zwei eigenständige Kommandozeilen-Programme, nur Python-Standardbibliothek, keine Drittanbieter-Dienste. Der Assistent ruft sie auf und liest die Ergebnisse. Alle Schreibaktionen sind abgesichert und standardmäßig auf Probe oder ausdrückliche Freigabe ausgelegt.
+
+| Teil | Protokoll | Kann | Python |
+| --- | --- | --- | --- |
+| [`mail/`](mail/) | IMAP | Mails lesen, einordnen, nach Freigabe aussortieren (UID MOVE), Newsletter-Abmeldungen überwachen, Anhänge mit Duplikatprüfung ablegen | 3.12 |
+| [`kalender/`](kalender/) | CalDAV | Termine lesen, anlegen, ändern/verschieben, löschen | ≥ 3.9 |
+
+Beide Teile sind unabhängig: eigener Ordner, eigenes privates `zustand/`, eigene Tests.
+
+## Voraussetzungen
+
+- Ein Apple-Account mit **app-spezifischem Passwort** (appleid.apple.com → Anmeldung und Sicherheit → App-spezifische Passwörter). Niemals das Apple-Account-Passwort verwenden.
+- Python mit Zeitzonendaten für `Europe/Berlin` (unter Linux ggf. Paket `tzdata`).
+- Für Muse: eine Umgebung, die Python ausführen, private Dateien dauerhaft halten und iCloud erreichen kann.
+
+## Schnellstart
+
+```sh
+# Offline prüfen – ohne Konto, ohne Netz
+cd mail && python3.12 -B icloud_mail.py --vorab && python3.12 -B -m unittest -q && cd ..
+cd kalender && python3 -B -m unittest -q && cd ..
+```
+
+**Mail:** `mail/zustand/einstellungen.json` nach [`einstellungen.example.json`](mail/einstellungen.example.json) anlegen (Konto, Name, Schutzlisten), App-Passwort über `ICLOUD_APP_PASSWORT` bereitstellen, dann `python3.12 icloud_mail.py verbindung`. Alles Weitere: [`mail/BETRIEB.md`](mail/BETRIEB.md).
+
+**Kalender:** `kalender/zustand/zugang.json` nach [`zugang.example.json`](kalender/zugang.example.json) anlegen (Rechte 600), optional `einstellungen.json` für die Kalenderliste, dann `python3 icloud_kalender.py verbindung`. Alles Weitere: [`kalender/BETRIEB.md`](kalender/BETRIEB.md).
+
+## Mit Muse
+
+```sh
+python3 build_release.py
+```
+
+Erzeugt in `dist/` je ein Paket `icloud-mail-<version>.zip` und `icloud-kalender-<version>.zip` sowie `SHA256SUMS`. Den Text aus `mail/MUSE-PROMPT.txt` bzw. `kalender/MUSE-PROMPT.txt` in einen neuen Muse-Chat einfügen und nur die passende ZIP anhängen. Zugangsdaten nie in den Chat geben.
+
+## Sicherheit in Kürze
+
+- Nur feste Apple-Server (`imap.mail.me.com`, `caldav.icloud.com`/`pNN-caldav.icloud.com`), nur TLS.
+- Mail: Lesen ohne Gelesen-Markierung, Verschieben nur per UID MOVE zwischen festen Ordnern, nie Papierkorb leeren, nie `\Flagged`- oder auffällige Mails.
+- Kalender: Schreiben nur bedingt (`If-None-Match`/`If-Match`), nie Serien oder Einladungen mit Teilnehmern, Konflikte brechen ab statt zu überschreiben.
+- Persönliche Werte und Zustand liegen ausschließlich in `zustand/` und gehören nie ins Repository.
+
+Details: [SECURITY.md](SECURITY.md).
+
+## Lizenz
+
+[MIT](LICENSE). Nicht mit Apple verbunden. iCloud ist eine Marke von Apple Inc.

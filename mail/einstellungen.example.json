@@ -1,0 +1,6 @@
+{
+  "konto": "name@example.invalid",
+  "name": "Alex",
+  "immer_behalten": ["elster", "finanzamt", "finanzverwaltung", "meine-bank", "versicherung"],
+  "dropbox_ausschluss": [["archiv", "sicherungen"], ["privat", "zugangsdaten"]]
+}

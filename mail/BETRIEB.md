@@ -1,0 +1,158 @@
+# Mailbetrieb · 2026-12-17.9
+
+## Persönliche Einstellungen
+
+Konto, Anzeigename und Schutzlisten stehen nicht im Code, sondern in `zustand/einstellungen.json` (Rechte 600). Vorlage: [`einstellungen.example.json`](einstellungen.example.json).
+
+| Schlüssel | Bedeutung |
+| --- | --- |
+| `konto` | iCloud-Anmeldeadresse. Alternativ `ICLOUD_KONTO` (hat Vorrang). Ohne Konto keine Anmeldung. |
+| `name` | Name des Nutzers in Meldungen („wartet auf …“, „… melden“). Standard: „Nutzer“. |
+| `immer_behalten` | Domain-Bestandteile, deren Mails nie aussortiert werden. **Ersetzt** die Vorgabe `elster`, `finanzamt`, `finanzverwaltung` – diese bei Bedarf mit aufführen. |
+| `dropbox_ausschluss` | Dropbox-Ordner (als Pfadlisten), in die nie abgelegt wird, z. B. `[["archiv", "sicherungen"]]`. Standard: keine. |
+
+Beim Umstieg von einer Fassung mit fest eingetragenen Werten die bisherigen Werte genau so übernehmen. Der Kontowert fließt in die Bindung offener MOVE-Nachweise ein und muss deshalb unverändert bleiben.
+
+## Offline aktualisieren
+
+Dieses Paket setzt Python 3.12 mit Zeitzonendaten für Europe/Berlin voraus. `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py` und `test_icloud_realistisch.py` gemeinsam aktualisieren. `zustand/einstellungen.json` muss vorhanden sein (siehe oben). Eigene Daten und bisherige Entscheidungen im selben privaten `zustand/` behalten. `ICLOUD_APP_PASSWORT` aus dem Geheimnisspeicher bevorzugen. Nur nach ausdrücklicher Genehmigung die bestehende Klartext-Ausnahme `zustand/zugang.json` verwenden. Eine reguläre Datei im eigenen Besitz ohne weitere Links mit Modus 600 ist erforderlich. Weder Zugangsdaten noch Zustandsdateien in ein Update aufnehmen.
+
+```sh
+python3.12 -B icloud_mail.py --version
+python3.12 -B icloud_mail.py --aenderungen
+python3.12 -B icloud_mail.py --vorab
+python3.12 -B -m unittest -q
+```
+
+Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Insgesamt sind 276 Tests zu erwarten: 204 in `test_icloud_mail.py` und 72 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
+
+## Bereits angelegte Testmail prüfen
+
+Liegt `MoveNachweis.json` aus 2026-12-17.1 mit `vor_hinweg` vor, das Journal im ursprünglichen Zustand belassen. `verbindung` hält MOVE bei offenem Nachweis absichtlich gesperrt. Keine neue Probe starten. Ein laufender Transfer oder eine offene Freigabe mit Status `in_arbeit` blockiert auch die Wiederaufnahme.
+
+1. Im bestehenden Arbeitsordner mit demselben Konto und Zustandsverzeichnis einmal `python3.12 -B icloud_mail.py move-test --fortsetzen` ausführen. Der Befehl meldet sich an und prüft lesend. Er ändert weder die Mail noch das Journal. Nur bei Exit 0 und „Wiederaufnahme geprüft“ ist der folgende Schritt möglich. „MOVE-Test bereits bestätigt“ bedeutet, dass es nichts fortzusetzen gibt. Die Zeile „Suchsperre gegen zweite Testmail“ dem Nutzer wörtlich melden. „wirksam“ heißt, dass iCloud die Testmail über Absender und Betreff findet. „NICHT belegt“ sperrt die Wiederaufnahme nicht, aber vor einer späteren neuen Probe muss die Suche geklärt werden.
+2. Vor dem Schreiben das **gesonderte Ja** des Nutzers zur vorhandenen synthetischen Testmail einholen. Den Nutzer bitten, Mail auf Mac, iPhone und iPad für die Dauer des Tests zu schließen oder offline zu schalten. Ein anderer Client kann die Testmail sonst zwischen Hin- und Rückweg verändern oder verschieben, und der Test bleibt unvollständig stehen. Nur bei unverändertem Nachweis einmal `python3.12 -B icloud_mail.py move-test --fortsetzen --ausfuehren` starten. Der Befehl prüft alles erneut, bewegt ausschließlich die Testmail nach INBOX und zurück und aktualisiert das Journal. Beide Varianten von `--fortsetzen` schließen ein neues APPEND aus.
+3. Erst nach „MOVE bestätigt“ einmal `python3.12 -B icloud_mail.py verbindung` aufrufen. Bei jeder Unklarheit stoppen und den Stand erhalten. Keine Wiederholung, keine Löschung und keine manuelle Änderung des Nachweises. Die Freigabe der Probe umfasst keine echten Mails und keine Zeitpläne.
+
+Die Wiederaufnahme prüft die gespeicherte APPEND-UID, die UIDVALIDITY beider Ordner und die vollständige synthetische Vorlage samt SHA-256. Die vollständige Message-ID der Testmail (`<Kennung@example.invalid>`) muss genau an dieser UID in Gefiltert vorliegen und in der INBOX fehlen. Der ältere Stand `vor_hinweg` ist nur mit genau einem zusätzlichen CRLF fortsetzbar. Nur dann scheiterte die frühere Hash-Prüfung zwangsläufig vor dem ersten MOVE. Bei der neuen Phase `append_bestaetigt` sind die unveränderte Vorlage und dieselbe Vorlage mit einem zusätzlichen CRLF erlaubt.
+
+`sha256` bezeichnet die ursprünglich gesendete Vorlage. Vor dem ersten MOVE wird `server_sha256` über alle gespeicherten Bytes gesichert. Für Hin- und Rückweg gilt dieser Hash unverändert. Schon ein einziges zusätzliches oder fehlendes Byte beim MOVE stoppt den Test. Jede Bewegung erfordert stabile Flags und bei CONDSTORE eine stabile MODSEQ vor dem Senden, ein passendes COPYUID, die verschwundene Quell-UID und die unveränderten Daten am Ziel. `\Recent` hängt von der Sitzung ab und zählt nicht als Änderung. Meldet der Server dasselbe COPYUID mehrfach, etwa untagged und im abschließenden OK, gilt es als eine Angabe. Abweichende Angaben sperren weiterhin. Sendet iCloud bei einer Suche ohne Treffer keine SEARCH-Zeile, gilt das als leeres Ergebnis. Zusätzliche oder doppelte UIDs, mehrere Antwortzeilen und ESEARCH-Antworten sperren weiterhin. Nach jedem Test-MOVE muss die alte UID in der Quelle sowohl bei UID SEARCH als auch bei UID FETCH fehlen.
+
+## Einrichtung ohne offenen MOVE-Nachweis
+
+`verbindung` prüft Anmeldung, Ordner und MOVE-Status per CAPABILITY, LIST, EXAMINE und UID SEARCH. Dieser Lesetest kann Schreibrechte nur abschätzen. Ein fehlender Filterordner muss vor dem Selbsttest eingerichtet sein. Es gibt keine automatische Probe. **Ein Servername in der Begrüßung schaltet keine Verschiebung frei.**
+
+1. Wenn der Server MOVE nach dem Login bewirbt und kein ungeklärter Test vorliegt, genügt diese Angabe. Jeder tatsächliche Transfer braucht weiterhin ein eindeutiges COPYUID und die richtige Nachricht am Ziel.
+2. Meldet der Server MOVE nicht, zeigt `python3.12 -B icloud_mail.py move-test` nur die geplante Aktion an. Der Aufruf meldet sich nicht an. In einem Muse-Chat vor einer echten Probe eine **gesonderte Zustimmung** einholen.
+3. Nur mit dieser Zustimmung einmal `python3.12 -B icloud_mail.py move-test --ausfuehren` starten. Vor dem APPEND sucht der Befehl lesend in allen Ordnern nach Absender `check@example.invalid` und Betreff „Muse MOVE test“. Jeder Treffer und jede unklare Suche verhindern eine neue Testmail, auch wenn `MoveNachweis.json` fehlt. Erst dann erzeugt der Befehl per APPEND eine synthetische, als gelesen markierte Mail im Filterordner. Die Mail wird nicht versendet. Ausschließlich die durch APPENDUID, UIDVALIDITY und den Hash identifizierte Testmail wandert in die INBOX und zurück. Beide Schritte prüfen COPYUID, Flags, Inhalt und das Verschwinden der ursprünglichen UID. Nach Erfolg bleibt **eine Testmail im Filterordner**. Andere Clients können die Testmail vorübergehend sehen.
+4. `verbindung` erneut prüfend aufrufen. `MoveNachweis.json` ist an Konto, Endpunkt, Testmodus, Filterziel und beide Ordnerkennungen gebunden. Ein vollständiger Nachweis verhindert eine zweite Probe. Bei fehlender APPENDUID, Abbruch, geänderter Ordnerkennung, unklarem Ziel oder unvollständigem Nachweis stoppen. Keine UID erraten und die Testmail nicht automatisch löschen. `move-test` gehört in keinen Zeitplan.
+
+## Nach einem Abbruch
+
+| Stand | Sichere Fortsetzung |
+| --- | --- |
+| `offen` | Vor der Entscheidung die vollständige `instanz_id` aus `Pruefliste.json` sichern. Für einen einzigen Auftrag denselben Wert in `verschieben --nur-instanz "$ID"` verwenden. |
+| `in_arbeit` mit `transfer.phase=vor_move` oder fehlender Bestätigung | Der Befehl kann bereits am Server angekommen sein. Beide Ordner lesend prüfen. Keine Wiederholung und keine Bearbeitung anderer Mails bis zur Klärung. |
+| `transfer.phase=move_bestaetigt` | Beim Wiederanlauf prüft das Skript Quelle und Ziel anhand von UIDVALIDITY, UID und Hash. Es wiederholt diesen MOVE nicht. Bei fehlender Übereinstimmung (oder im Ziel mit `\Flagged`) anhalten. Der normale Sammelbefehl kann danach weitere offene Mails bearbeiten. |
+| `transfer.phase=vor_ruecklegen` | Ein Rück-MOVE kann schon gesendet worden sein. Das Skript prüft nur lesend und legt nichts ein zweites Mal zurück. Liegt die Mail noch unverändert und unmarkiert an der Ziel-UID, wird `verschoben` abgeschlossen; sonst bleibt `in_arbeit` bis zur Klärung durch den Nutzer. |
+| `transfer.phase=ruecklegen_bestaetigt` | Der Rück-MOVE in die Quelle wurde per COPYUID bestätigt. Beim Wiederanlauf prüft das Skript nur lesend `rueck_val`/`rueck_uid` in der Quelle und das Fehlen der Ziel-UID und schließt als `zurueckgelegt` ab. |
+| `verschoben` | Zielordner und Ziel-UID im Verlauf nachsehen. Keine neue Entscheidung erzeugen. |
+| `zurueckgelegt` | Mail wurde wegen `\Flagged` während des Aussortierens in die Quelle zurückgelegt (`uid`/`uidvalidity` aktualisiert, kein offener `transfer`). Für `verschieben` abgeschlossen; wird nicht erneut angefasst. |
+| Freigabe mit `in_arbeit` | Rückholung, Rettung oder Abmeldung kann schon erfolgt sein. Ergebnis manuell klären und keine neue Freigabe als Ersatz erzeugen. |
+| Freigabe mit `abgebrochen` | Geprüftes Nicht-Verschieben vor dem `UID MOVE` (z. B. fremde `\Deleted`-Mail). Es wurde nichts bewegt; ein neuer Probelauf ist erlaubt und `move-test` bleibt frei. |
+| Freigabe mit `nicht_gesendet` | One-Click-POST ist schon vor dem Absenden gescheitert (z. B. Proxy abgelehnt oder TLS-Fehler). Es wurde nichts gesendet; ein neuer Probelauf ist erlaubt und `move-test` bleibt frei. |
+| Freigabe mit `unklar` | One-Click-POST brach nach dem Senden ab (z. B. Timeout auf die HTTP-Antwort). Sperrt neue Probeläufe für dieselbe Mail und `move-test`. Erst nach ausdrücklicher Klärung durch den Nutzer auflösen mit `python3 -B icloud_mail.py abmelden --klaeren --freigabe ID --als nicht_gesendet|angenommen` (sendet nichts, protokolliert Wer/Wann/Was). Muse setzt diesen Schalter nur nach ausdrücklicher Angabe des Nutzers. |
+| `vor_hinweg` (ältere Version) oder `append_bestaetigt` | Nur `move-test --fortsetzen` lesend prüfen. Für die Fortsetzung gilt die gesonderte Freigabe oben. |
+| `vor_append`, `hinweg_gestartet` oder `vor_rueckweg` | Der Server kann einen Schreibbefehl bereits ausgeführt haben. Journal erhalten, Einrichtung pausieren und manuell klären. Keine automatische Wiederholung. |
+
+Ein verschobener Brief kann nach einer Unterbrechung noch als offen erscheinen. Die im Journal festgehaltene Instanz ist maßgeblich. Eine Rückkehr zu einer älteren Zustandskopie kann reale Verschiebungen oder bereits hochgeladene Anhänge nochmals auslösen. Weder Zustandsdateien noch Sperren zur Fehlerbehebung löschen.
+
+## Als gelöscht markierte Mails (\Deleted)
+
+Meldet `verbindung`, `verschieben`, `retten` oder `zurueckholen`, dass in einem Ordner Mails als gelöscht markiert sind (`\Deleted`), bleibt jedes Verschieben aus diesem Ordner gesperrt. Hintergrund: Ein Server ohne eigene `MOVE`-Ankündigung kann beim internen Verschieben als `COPY + STORE \Deleted + EXPUNGE` fremde `\Deleted`-Mails endgültig entfernen.
+
+- Muse meldet die Meldung wörtlich an den Nutzer und ändert oder löscht selbst keine Flags und leert keinen Ordner (`STORE`, `EXPUNGE` und `CLOSE` bleiben verboten).
+- Der Nutzer entscheidet selbst in der eigenen Mail-App (etwa „Gelöschte Objekte endgültig löschen“ oder Wiederherstellen der markierten Mails).
+- Meldet `verschieben` in der Quellkontrolle nach einem MOVE unerwartet fehlende UIDs, stoppt der laufende Durchgang sofort; auch dies wörtlich an den Nutzer melden.
+
+## Einzelne Mail
+
+- Einzelne Mail vormerken und gezielt verschieben. Die `instanz_id` aus der aktuellen Prüfliste als ein einziges Argument übergeben. `python3 icloud_mail.py verschieben --nur-instanz "$ID"` zeigt die Vorschau. Die Ausführung mit demselben Parameter und `--ausfuehren` setzt eine genehmigte, noch offene Entscheidung voraus. Fehlende oder abweichende IDs und ungeklärte Transfers sperren die Einzelaktion.
+- `retten` (Junk → INBOX) und `zurueckholen` (Gefiltert → INBOX) funktionieren auch bei bereits oder währenddessen mit `\Flagged` markierten Mails; sie legen markierte Mails nach dem Verschieben in die INBOX nicht zurück.
+- One-Click-Abmeldung (`abmelden --ausfuehren`) nutzt bei gesetztem `https_proxy` / `HTTPS_PROXY` denselben `CONNECT`-Proxy wie IMAP, verbindet den Proxy aber ausschließlich an die geprüfte globale IP (nie an den Hostnamen) und prüft TLS-Zertifikat sowie SNI gegen den Hostnamen. Ohne Proxy erfolgt die Verbindung direkt an die geprüfte IP.
+- Apple-Einzelprüfungen zählen nur in der erkannten zusammenhängenden Zustellkette mit passenden Diensten, Absenderdomain und eindeutig zugeordneter DKIM-Signatur. Die kryptografische Prüfung erfolgt bei iCloud. Das Skript ordnet das berichtete Ergebnis zu. Bei der Relay-Zustellung können X-Felder und `Received-SPF` zwischen den Prüfergebnissen stehen. Diese Felder gelten nie als Echtheitsnachweis. Getrennte DKIM-Ergebnisse müssen bei Erfolg jeweils eindeutig zu verschiedenen Signaturen passen. Ein weiterer Received-Hop beendet die Auswertung. Bei Relay-Adressen darf `header.s` im Apple-Ergebnis unter den bisherigen Voraussetzungen fehlen. Für direkte Mails ist diese Zuordnung im vollständigen Apple-Block möglich, wenn DMARC und SPF beide exakt zur eindeutigen From-Domain passen und alle DKIM-Ergebnisse erfolgreich und eindeutig sind. Die Signatur darf auch von der passenden übergeordneten Domain stammen. Der Signaturanfang muss mindestens acht Zeichen lang sein und genau eine Signatur identifizieren. Das `s=` in der Signatur selbst bleibt Pflicht. Bei widersprüchlichen Angaben, nicht signiertem From oder Mehrdeutigkeit bleibt die Mail auffällig. Für One-Click entsteht durch die neue Zuordnung keine zusätzliche Freigabe.
+
+## Vollständigen Bestand mit dem Connector erfassen
+
+`bestand.py` plant den Abruf. Muse ruft den verbundenen Dienst auf und übergibt die Ergebnisse seitenweise als JSON. Der Helfer benötigt weder ein Cloud-Passwort noch ein Zugriffstoken. Als Python-Schnittstelle steht `bestand.collect(spec, fetch)` zur Verfügung. `fetch(request)` liefert eine Seite im unten beschriebenen Format. Ein Fehler im Connector muss den Abruf abbrechen.
+
+### Ein Durchlauf
+
+1. Außerhalb von `zustand` und der Cloud einen neuen privaten Arbeitsordner nutzen. Im folgenden Beispiel liegen alle temporären Dateien darin. Für jeden neuen Vollabruf ein leeres Seitenverzeichnis verwenden. Das Verzeichnis und alle darin enthaltenen Daten bleiben privat.
+
+```sh
+umask 077
+D=$(mktemp -d)
+D=$(cd "$D" && pwd -P)
+mkdir "$D/seiten"
+python3.12 -B icloud_mail.py bestand --seiten "$D/seiten" --ausgabe "$D/liste.json"
+```
+
+2. **Exit 3** fordert die nächste Seite an. Die Ausgabe enthält `seite`, etwa `000001.json`, und `request` mit Anbieter, Stammordner, optionaler Stamm-ID, `folder`, `folder_id`, `recursive: false` und `cursor`. Bei `cursor: null` genau diesen Ordner **nicht rekursiv** listen. Andernfalls genau diese Abfrage mit dem zurückgegebenen Cursor fortsetzen. Für Dropbox bezeichnet `/` die Wurzel. Die in `dropbox_ausschluss` (zustand/einstellungen.json) gesperrten Teilbäume niemals abfragen.
+3. Die Antwort als neue Datei unter dem geforderten Namen im Seitenordner speichern. `request` unverändert aus der Anforderung übernehmen. Die folgenden Werte zeigen das Schema einer abgeschlossenen ersten Seite. Bei weiteren Seiten `has_more` auf `true` setzen und den tatsächlichen Folgewert in `cursor` übernehmen. Der Helfer akzeptiert dafür auch `nextPageToken`. Bei abgebrochenen, abgeschnittenen oder fehlerhaften Antworten pausieren. Niemals eine leere Ersatzseite einsetzen.
+
+```json
+{
+  "request": {"provider":"dropbox", "root":"/", "root_id":null, "folder":"/", "folder_id":null, "recursive":false, "cursor":null},
+  "entries": [
+    {"kind":"folder", "path_display":"/2026", "id":"dir-1"},
+    {"kind":"file", "path_display":"/Beleg.pdf", "size":8234, "id":"file-1", "rev":"r1"}
+  ],
+  "has_more": false
+}
+```
+
+4. Nur die letzte Zeile aus Schritt 1 mit demselben `--seiten` und `--ausgabe` wiederholen, bis **Exit 0** und `status=vollstaendig` vorliegen. Ordner und Seiten folgen der ausgegebenen Reihenfolge. Eine weitere Anfrage ist auch nach dem Ende einer einzelnen Ordnerliste möglich. Bei jedem anderen Exit stoppen. Einzelne Antworten sind kein Vollbestand. Eine Ausgabedatei wird erst zum Schluss angelegt und nie ersetzt.
+5. Die fertige Datei mit `anhaenge --ordner INBOX --uid 42 --bestand "$D/liste.json"` übergeben. Ordner und UID durch die Werte der entschiedenen Instanz ersetzen. Unmittelbar vor einer Ablage einen frischen Durchlauf machen. Auf Änderungen und Namenskonflikte prüfen. Keine Teilliste übernehmen.
+
+### Format `muse-inventory-v1`
+
+| Feld | Bedeutung |
+| --- | --- |
+| `provider`, `root`, `root_id`, `exclude` | Gewählter Dienst, Stamm und ausgeschlossene Teilbäume |
+| `pages`, `has_more` | Zahl der verarbeiteten Seiten und Abschluss mit `false` |
+| `entries` | Erlaubte Ordner und Dateien mit `kind` und absolutem `path_display`. Beim Einlesen sind auch `.tag` und `object_type` als Typ zulässig |
+| `id`, `rev` | Unveränderte Anbieterwerte als Zeichenketten. Fehlende Werte werden als `null` gespeichert. Keine selbst erfundenen Versionen |
+| `size` | Dateigröße als ganze Zahl ab 0 in Byte |
+| `content_hash` | Optionale Prüfsumme des Anbieters als 64 Hexzeichen. Unbekannte Prüfsummen weglassen |
+| `download_proof` | Nur vom Helfer erzeugter Download-Nachweis für genau eine Dateiversion |
+| `inventory_sha256` | Lokale Konsistenzprüfung gegen versehentliche Änderungen. Kein kryptografischer Herkunftsnachweis |
+
+Der Dropbox-Connector darf `content_hash` weglassen. `dropbox-hash --datei DOWNLOAD` allein weist keine Zuordnung zur Revision nach. Bei nicht unterstützten Verknüpfungen, uneindeutigen Pfaden, Doppel-IDs, ungültigen Größen oder widersprüchlichen Seitentokens stoppt der Abruf. Vorhandene vollständige Altlisten bleiben für den direkten Abgleich lesbar. Für neue Durchläufe und den Cache das erzeugte v1-Format verwenden.
+
+### Gleich große Dateien ohne Prüfsumme
+
+Alle Einträge aus `duplikat_kandidaten` unabhängig vom Namen prüfen. `duplikat_versionen` zeigt die jeweiligen Metadaten. Für **jeden** Kandidaten die aktuellen Metadaten vom Connector holen, die Datei separat frisch herunterladen und die Metadaten nochmals abfragen. Die beiden getrennten Belege `vorher.json` und `nachher.json` haben diese Form.
+
+```json
+{
+  "provider":"dropbox", "root":"/", "root_id":null,
+  "entry":{"kind":"file", "path_display":"/Beleg.pdf", "size":8234, "id":"file-1", "rev":"r1"}
+}
+```
+
+```sh
+python3.12 -B icloud_mail.py bestand-hash --bestand "$D/liste.json" \
+  --vorher "$D/vorher.json" --nachher "$D/nachher.json" \
+  --datei "$D/download.bin" --ausgabe "$D/geprueft.json"
+```
+
+`bestand-hash` berechnet die Prüfsumme selbst. Ziel, Pfad, ID, Revision und Größe müssen in beiden Belegen und im Bestand übereinstimmen. Fehlen ID oder Revision, bleibt ein hashloser Kandidat offen. Eine Änderung verlangt einen neuen Vollabruf. Bei mehreren Kandidaten die letzte geprüfte Ausgabe als nächsten Eingang verwenden und einen neuen Ausgabepfad wählen. `anhaenge` anschließend mit der letzten geprüften Liste wiederholen.
+
+Ein neuer Vollabruf kann `--cache "$D/geprueft.json"` ergänzen. Nur belegte Hashes für unveränderte Dateiversionen werden übernommen. Der Cache ersetzt keine Seite. Eine Prüfsumme der lokalen Maildatei darf nie als Cloud-Nachweis dienen. Auch identische Metadaten garantieren allein keinen echten Download. Muse muss den passenden Download über den richtigen Connector sicherstellen.
+
+Die Bestandsprüfung ist unabhängig von der Bestätigung **nach** einem Upload. Dafür weiterhin `anhang-fertig` verwenden. Private temporäre Seiten, Belege und Downloads nach Abschluss entfernen. Keine Nutzdateien oder Journale löschen.
+
+## Bestätigung der Ablage
+
+- Nach dem Upload die zurückgemeldeten Daten der echten Zieldatei für `anhang-fertig --datei BELEG.json` verwenden. Fehlt der Upload-Hash, nutze für genau einen Beleg ohne Hash `python3 icloud_mail.py anhang-fertig --datei BELEG.json --rueckdownload DOWNLOAD` mit einer frischen, unabhängigen Kopie aus Dropbox. Der Originalanhang ist kein Rückdownload. Größe sowie Datei-ID oder Revision sind auch hier erforderlich.
