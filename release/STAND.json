@@ -1,28 +1,28 @@
 {
  "format": 1,
- "release": 5,
+ "release": 6,
  "datum": "2026-12-18",
- "commit": "e8f2c41c7e5e7bf583107c80400f8e81e0ab9cf0",
+ "commit": "ce5faa6cfa684a9eaea0b11a640cc7df9eccde3f",
  "pakete": {
   "mail": {
-   "version": "2026-12-18.22",
+   "version": "2026-12-18.23",
    "dateien": {
-    "icloud_mail.py": "e33724fb8cca4d8769f190882906ea3a8dc01f016b16720f4722248d4dff3378",
+    "icloud_mail.py": "ad6913972d8a60d4fe1abe499cceb9ba18ad804aa453eda8946559be70fbbb11",
     "bestand.py": "c616a95a876d933bd4e6a70e96f13b1eef8e7c0a9606268d0c5cdf17821e254a",
     "header_fixtures.json": "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2",
-    "test_icloud_mail.py": "1510cc7aebbbe1d0e86dac85f2fe56c1dc08f06e99b17066887a88894e26f30d",
-    "test_icloud_realistisch.py": "16ff6b9cedcda27682f030f9ca0681f4b9109c4fbf7ae7166f39990b379498a4",
-    "BETRIEB.md": "8ee301a1d576985b84bb5c788d6e435058921184d9c5ad7e5f7247aef5c5d7eb",
+    "test_icloud_mail.py": "8f76fa9f934575cbf51d4dfb2dc9af383d542cc21647eeab3c3ce50cc88ca827",
+    "test_icloud_realistisch.py": "6aa0b003de246010483960d5bd74c09fd44a995a5df9289aa1f4016e0fa8bc74",
+    "BETRIEB.md": "3c61f1fd18a048e271e34eead0ec0bdfd5e23bb8f88c6481be7a0d96fe813602",
     "MUSE-PROMPT.txt": "580fb57cec0836ffab0198540f92a4a64a5c4338b1fc34be57df7511977e1d08",
     "einstellungen.example.json": "802a83641bb12e61aa6e7d00ef8d44cd39570fec1a3e4ce6d3785871a097056f"
    }
   },
   "kalender": {
-   "version": "1.8.0",
+   "version": "1.8.1",
    "dateien": {
-    "icloud_kalender.py": "c266ce215efaac23749201d31faf5df0bd40eced1d01bd3d872c2089e2af2f61",
-    "test_icloud_kalender.py": "374569ebfad3321a1c2c16b3d1726da4cf99231a291781613b887ad657ccd4fd",
-    "BETRIEB.md": "eee0eaa1e7f1a6d60009b7263be9d9d2e4afb011e5c59fc4cbf37c839934f5cf",
+    "icloud_kalender.py": "0c506fb749f6c26b4951c0c91762a633bdb149fe73108a84259f104259b9ddf5",
+    "test_icloud_kalender.py": "eb21958bb9c79934e40d2bcccc0a2711c2b046c04f873456ca27570b70067600",
+    "BETRIEB.md": "cad183cdb6675c7c688ee703970082367677c172a71dabbf94cb0d3290110ce8",
     "MUSE-PROMPT.txt": "21bab7d9bf6a6b86dd580aede4c888d4b3b1ad7f8ec3ad1267896cd80d302fb7",
     "einstellungen.example.json": "bb21aab6e5a1fdef4d90217e49348bc094679af8f15ff7cc64f4419a0f613118",
     "zugang.example.json": "3b71c98ecf8456b354b41521dee6d69d209c0941949b54bf33da7a55a3ed7099"
@@ -38,11 +38,8 @@
   }
  },
  "aenderungen": [
-  "Mail .22: Fehler aus der externen Prüfung behoben. Relay-Adressen mit kodierter Ursprungsdomain gelten nicht mehr durch Apples eigene Nachweise als belegt. korrigieren trifft nach einem Wechsel der Ordnerkennung keine andere Mail mehr.",
-  "Mail .22: UID-Index ans Konto gebunden. Wiederholtes entscheiden zählt nicht doppelt. Ein Suchfehler vor dem Verschieben endet mit Fehler, die Vormerkung bleibt. Testmail-Umzug nur bei genau einer Testmail. Auffällige Mails tragen beleg keiner.",
-  "Kalender 1.8.0: Teilfehler einzelner Termine in einer Sammelantwort stoppen, statt als leer zu gelten (kein doppeltes Anlegen). Ganze Tage in DURATION zählen in der Zeitzone des Beginns.",
-  "Kalender 1.8.0: Unbekannte Zeitzonen werden gekennzeichnet. Ein Termin ohne Ende bleibt beim Verschieben ohne Ende.",
-  "Update 1.1.0: Zustandsordner darf sich nicht mit Mail oder Kalender überschneiden. Jede Datei wird direkt vor dem Einsetzen und nach den Tests erneut gegen die Signatur geprüft. Keine Rückstufung nach einer Teilinstallation.",
-  "Update 1.1.0: zurueck prüft Sicherung, Pfade und Mail-Lauf vor der ersten Änderung. Lokale Schreibfehler hinterlassen einen Rückweg. Im Modus automatisch beginnt die Meldung mit AUTOMATISCH."
+  "Mail .23: icloud.com und Subdomains der Relay-Domains belegen als Apples Transport keine kodierte Ursprungsdomain. Verlaufseinträge eines anderen Kontos zählen in keinem Befehl als eigene.",
+  "Mail .23: entscheiden setzt abgeschlossene Mails (verschoben, zurückgelegt, gerettet, zurückgeholt) nicht zurück und behält bei gleicher Entscheidung den Stand der Anhänge.",
+  "Kalender 1.8.1: Ein Teilfehler in der Kalenderliste stoppt, statt einen Kalender still auszulassen."
  ]
 }
