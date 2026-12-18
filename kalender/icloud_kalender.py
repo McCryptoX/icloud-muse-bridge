@@ -1305,6 +1305,18 @@ def _ics_umschreiben(ics: str, entfernen: set[str], neu: list[str]) -> str:
     return "\r\n".join(_falten(z) for z in ausgabe) + "\r\n"
 
 
+def _ortszeit(tag, uhr):
+    zeit = datetime.combine(tag, uhr, BERLIN)
+    if zeit.replace(fold=0).utcoffset() != zeit.replace(fold=1).utcoffset():
+        raise Fehler("Uhrzeit fehlt oder ist doppelt wegen der Zeitumstellung.", "aufruf")
+    return zeit
+
+
+def _nach_dauer(beginn, dauer):
+    # Minuten sind verstrichene Zeit, auch über die Zeitumstellung hinweg.
+    return (beginn.astimezone(timezone.utc) + dauer).astimezone(BERLIN)
+
+
 def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date, bool] | None:
     """Berechnet neuen Beginn/Ende aus den Argumenten; None = Zeit unveraendert."""
     if not any([args.datum, args.von, args.bis, args.dauer is not None,
@@ -1328,6 +1340,8 @@ def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date, bool]
     if args.bis and args.dauer is not None:
         raise Fehler("Bitte nur --bis ODER --dauer angeben.", "aufruf")
 
+    if args.ganztaegig and args.von:
+        raise Fehler("--ganztaegig und --von widersprechen sich.", "aufruf")
     if args.ganztaegig or (alt_ganz and not args.von):
         if args.bis or args.dauer is not None:
             raise Fehler("--bis/--dauer gelten nicht fuer ganztaegige Termine; "
@@ -1340,18 +1354,18 @@ def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date, bool]
     if args.tage is not None:
         raise Fehler("--tage gilt nur fuer ganztaegige Termine.", "aufruf")
     von = _uhrzeit_lesen(args.von, "--von") if args.von else alt_beginn.timetz().replace(tzinfo=None)
-    beginn = datetime.combine(tag, von, BERLIN)
+    beginn = _ortszeit(tag, von)
     if args.bis:
-        ende = datetime.combine(tag, _uhrzeit_lesen(args.bis, "--bis"), BERLIN)
+        ende = _ortszeit(tag, _uhrzeit_lesen(args.bis, "--bis"))
         if ende <= beginn:
             raise Fehler("--bis liegt nicht nach dem Beginn. Fuer Termine ueber "
                          "Mitternacht --dauer verwenden.", "aufruf")
     elif args.dauer is not None:
         if not 1 <= args.dauer <= 7 * 1440:
             raise Fehler("--dauer muss zwischen 1 und 10080 Minuten liegen.", "aufruf")
-        ende = beginn + timedelta(minutes=args.dauer)
+        ende = _nach_dauer(beginn, timedelta(minutes=args.dauer))
     else:
-        ende = beginn + alt_dauer  # Dauer beibehalten
+        ende = _nach_dauer(beginn, alt_dauer)  # Dauer beibehalten
     return beginn, ende, False
 
 
@@ -1681,9 +1695,13 @@ def _anlegen(sitzung: Sitzung, benutzer: str, args) -> dict:
     if args.von:
         if args.bis and args.dauer is not None:
             raise Fehler("Bitte nur --bis ODER --dauer angeben.", "aufruf")
-        beginn = datetime.combine(tag, _uhrzeit_lesen(args.von, "--von"), BERLIN)
+        if args.tage is not None:
+            raise Fehler("--tage gilt nur fuer ganztaegige Termine.", "aufruf")
+        beginn = _ortszeit(tag, _uhrzeit_lesen(args.von, "--von"))
+        if beginn.astimezone(timezone.utc) < datetime.now(timezone.utc):
+            raise Fehler("Beginn liegt in der Vergangenheit.", "aufruf")
         if args.bis:
-            ende = datetime.combine(tag, _uhrzeit_lesen(args.bis, "--bis"), BERLIN)
+            ende = _ortszeit(tag, _uhrzeit_lesen(args.bis, "--bis"))
             if ende <= beginn:
                 raise Fehler("--bis liegt nicht nach --von. Fuer Termine ueber "
                              "Mitternacht --dauer verwenden.", "aufruf")
@@ -1691,13 +1709,13 @@ def _anlegen(sitzung: Sitzung, benutzer: str, args) -> dict:
             dauer = 60 if args.dauer is None else args.dauer
             if not 1 <= dauer <= 7 * 1440:
                 raise Fehler("--dauer muss zwischen 1 und 10080 Minuten liegen.", "aufruf")
-            ende = beginn + timedelta(minutes=dauer)
+            ende = _nach_dauer(beginn, timedelta(minutes=dauer))
         ganz = False
         such_tage = (ende.astimezone(BERLIN).date() - tag).days + 1
     else:
         if args.bis or args.dauer is not None:
             raise Fehler("--bis/--dauer nur zusammen mit --von (sonst ganztaegig).", "aufruf")
-        tage = args.tage
+        tage = 1 if args.tage is None else args.tage
         if not 1 <= tage <= 14:
             raise Fehler("--tage muss zwischen 1 und 14 liegen.", "aufruf")
         beginn, ende, ganz = tag, tag + timedelta(days=tage), True
@@ -1771,7 +1789,7 @@ def main() -> int:
     p_neu.add_argument("--bis", default="", help="HH:MM am selben Tag")
     p_neu.add_argument("--dauer", type=int, default=None,
                        help="Dauer in Minuten (statt --bis, Standard 60)")
-    p_neu.add_argument("--tage", type=int, default=1,
+    p_neu.add_argument("--tage", type=int, default=None,
                        help="nur ganztaegig: Anzahl Tage (1-14, Standard 1)")
     p_neu.add_argument("--ort", default="")
     p_neu.add_argument("--notiz", default="")

@@ -361,6 +361,38 @@ class Einrichtung(Basis):
 
 
 class Schreiben(Basis):
+    def test_sommerzeit_dauer_ist_echte_zeit(self):
+        for tag in ("2099-03-29", "2099-10-25"):
+            with self.subTest(tag=tag):
+                t = self.ok("anlegen", "--kalender", "Privat", "--titel", "Test",
+                            "--datum", tag, "--von", "01:30", "--dauer", 120, "--probe")["termin"]
+                self.assertEqual(datetime.fromisoformat(t["ende"]) - datetime.fromisoformat(t["start"]),
+                                 timedelta(minutes=120))
+
+    def test_unmoegliche_oder_doppelte_ortszeit_stoppt(self):
+        for tag in ("2099-03-29", "2099-10-25"):
+            with self.subTest(tag=tag):
+                self.fehler("aufruf", "anlegen", "--kalender", "Privat", "--titel", "Test",
+                            "--datum", tag, "--von", "02:30", "--probe")
+
+    def test_keine_widerspruechlichen_zeitoptionen(self):
+        self.fehler("aufruf", "anlegen", "--kalender", "Privat", "--titel", "Test",
+                    "--datum", "morgen", "--von", "10:00", "--tage", 2)
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9)))
+        self.fehler("aufruf", "aendern", "--kalender", "Privat", "--id", "A",
+                    "--ganztaegig", "--von", "08:00")
+
+    def test_vergangenheit_heute_kein_schreiben(self):
+        class Uhr(datetime):
+            @classmethod
+            def now(cls, tz):
+                return cls(2030, 5, 1, 12, tzinfo=tz)
+
+        with mock.patch.object(k, "datetime", Uhr):
+            self.fehler("aufruf", "anlegen", "--kalender", "Privat", "--titel", "Test",
+                        "--datum", "heute", "--von", "09:00")
+        self.assertNotIn("PUT", self.server.log)
+
     def test_loeschen_nach_umbenennung_nicht_aus_altem_cache(self):
         self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9)))
         self.ok("verbindung")
