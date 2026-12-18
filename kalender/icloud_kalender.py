@@ -450,7 +450,7 @@ def _zugang_json(roh):
             raise _zf("Doppelte Felder in den Zugangsdaten. Datei prüfen.")
         return daten
 
-    return json.loads(roh.decode("utf-8-sig"), object_pairs_hook=eindeutig)
+    return json.loads(roh.decode("utf-8"), object_pairs_hook=eindeutig)
 
 
 def _zugang_auswerten(daten, schluessel):
@@ -540,7 +540,7 @@ def _zugang_upload_lesen(pfad, eigenes_kennwort):
                 *_ZIP_FEHLER):
             raise _zf("ZIP nicht lesbar.") from None
     try:
-        daten = _zugang_json(roh)
+        daten = _zugang_json(roh.removeprefix(b"\xef\xbb\xbf"))
     except (UnicodeDecodeError, ValueError):
         raise _zf("Zugangsdatei ist kein gültiges JSON.") from None
     if not isinstance(daten, dict):
@@ -567,9 +567,9 @@ def _maskiert(adresse):
 
 
 def _zugang_einlesen(pfad) -> dict:
+    nutzer, kennwort = _zugang_upload_lesen(pfad, "app_kennwort_kalender")
     if Path(pfad).resolve() == ZUGANG.resolve():
         raise _zf("Upload und zugang.json müssen getrennte Dateien sein. Nichts löschen.")
-    nutzer, kennwort = _zugang_upload_lesen(pfad, "app_kennwort_kalender")
     if ZUGANG.parent.is_symlink() or ZUGANG.is_symlink():
         raise Fehler("zustand/ und zustand/zugang.json dürfen keine Symlinks sein.", "konfiguration")
     ZUGANG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

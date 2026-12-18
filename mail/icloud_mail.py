@@ -592,7 +592,7 @@ def _zugang_json(roh):
             raise _zf("Doppelte Felder in den Zugangsdaten. Datei prüfen.")
         return daten
 
-    return json.loads(roh.decode("utf-8-sig"), object_pairs_hook=eindeutig)
+    return json.loads(roh.decode("utf-8"), object_pairs_hook=eindeutig)
 
 
 def _zugang_auswerten(daten, schluessel):
@@ -682,7 +682,7 @@ def _zugang_upload_lesen(pfad, eigenes_kennwort):
                 *_ZIP_FEHLER):
             raise _zf("ZIP nicht lesbar.") from None
     try:
-        daten = _zugang_json(roh)
+        daten = _zugang_json(roh.removeprefix(b"\xef\xbb\xbf"))
     except (UnicodeDecodeError, ValueError):
         raise _zf("Zugangsdatei ist kein gültiges JSON.") from None
     if not isinstance(daten, dict):
@@ -727,9 +727,9 @@ def _zugang_konto(z):
 
 def cmd_zugang(a, z):
     """Zugangsdaten aus der hochgeladenen Datei nach zustand/zugang.json (600). Gibt nie das Passwort aus."""
+    nutzer, kennwort = _zugang_upload_lesen(a.einlesen, "app_kennwort_mail")
     if Path(a.einlesen).resolve() == (z / "zugang.json").resolve():
         raise Stopp("Upload und zugang.json müssen getrennte Dateien sein. Nichts löschen.")
-    nutzer, kennwort = _zugang_upload_lesen(a.einlesen, "app_kennwort_mail")
     with sperre(z), _zugang_sperre(z):
         ziel = z / "zugang.json"
         if ziel.is_symlink():
