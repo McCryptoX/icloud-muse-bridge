@@ -2759,6 +2759,23 @@ class TestZugangVerschluesselt(_ZugangBasis):
 
 class TestPruefbericht16Zugang(_ZugangBasis):
     """Regressionstests aus den Prüfungen von .15 (Antigravity und ChatGPT): Zugang und Schlüssel."""
+    def test_umgebung_keine_datei_auch_im_dialog(self):
+        self.alt()
+        with mock.patch.dict(os.environ, ICLOUD_APP_PASSWORT=self.NEU), \
+                mock.patch.object(m, "_zugang_roh", wraps=m._zugang_roh) as lesen:
+            self.assertEqual(self.lauf("einrichten", "--fragen"), 0)
+            lesen.assert_not_called()
+        self.assertNotIn("a@example.invalid", self.aus)
+
+    def test_umstellung_zeigt_keine_fremden_fehlertexte(self):
+        self.alt()
+        buf = io.StringIO()
+        with mock.patch.object(m, "schreibe", side_effect=OSError("Fehler in " + self.KENNWORT)), \
+                contextlib.redirect_stderr(buf):
+            self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertNotIn(self.KENNWORT, buf.getvalue())
+        self.assertIn("bleibt im Klartext", buf.getvalue())
+
     def test_doppelte_json_felder_stoppen(self):
         self.alt()
         m.passwort(self.z)

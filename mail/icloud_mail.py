@@ -374,9 +374,9 @@ def _zugang_umstellen(pfad, roh, nutzer, kennwort, klartext):
             ZUGANG_ART = "verschlüsselt (eben umgestellt)"
         elif klartext:
             ZUGANG_ART = "Klartext"
-            print(f"Hinweis: zugang.json bleibt im Klartext ({ex}).", file=sys.stderr)
+            print(f"Hinweis: zugang.json bleibt im Klartext ({type(ex).__name__}).", file=sys.stderr)
         else:
-            print(f"Hinweis: zugang.json nicht neu verschlüsselt ({ex}).", file=sys.stderr)
+            print(f"Hinweis: zugang.json nicht neu verschlüsselt ({type(ex).__name__}).", file=sys.stderr)
 
 
 def _zugang_verschluesselt(nutzer, kennwort, ziel=None):
@@ -714,6 +714,8 @@ def _zugang_konto(z):
     Dieselben Prüfungen wie beim Anmelden (bei Format 2 samt Prüfsumme), ohne die Datei zu ändern.
     Bei jedem Zweifel kein Vorschlag.
     """
+    if os.environ.get("ICLOUD_APP_PASSWORT"):
+        return ""
     try:
         _schluessel_getrennt(z / "zugang.json")
         roh = _zugang_roh(z / "zugang.json")
