@@ -293,6 +293,23 @@ class Lesen(Basis):
 
 
 class Einrichtung(Basis):
+    def test_cache_ersetzt_keine_fremde_datei(self):
+        fremd = self.tmp / "fremd"
+        fremd.write_bytes(b"unveraendert")
+        k.CACHE.with_name(k.CACHE.name + ".tmp").symlink_to(fremd)
+        self.ok("verbindung")
+        self.assertEqual(fremd.read_bytes(), b"unveraendert")
+        self.assertFalse(k.CACHE.is_symlink())
+
+    def test_einstellungen_eigene_temporaere_datei(self):
+        self.ok("verbindung")
+        vorher = k.EINSTELLUNGEN.read_bytes()
+        tmp = k.EINSTELLUNGEN.with_name(k.EINSTELLUNGEN.name + ".tmp")
+        os.link(k.EINSTELLUNGEN, tmp)
+        self.ok("einrichten", "--speichern", self.antwort(lesen=["Privat"], schreiben=[]))
+        self.assertEqual(tmp.read_bytes(), vorher)
+        self.assertFalse(k.EINSTELLUNGEN.is_symlink())
+
     def antwort(self, **daten):
         pfad = self.tmp / "antwort.json"
         pfad.write_text(json.dumps(daten, ensure_ascii=False), encoding="utf-8")

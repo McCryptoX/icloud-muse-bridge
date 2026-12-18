@@ -224,12 +224,7 @@ def _einrichten(benutzer: str, args) -> dict:
     gespeichert = {"lesen": sorted(lesen), "schreiben": sorted(schreiben)}
     if tage:
         gespeichert["vorschau_tage"] = tage
-    tmp = EINSTELLUNGEN.with_name(EINSTELLUNGEN.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(gespeichert, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, EINSTELLUNGEN)
+    _json_atom(EINSTELLUNGEN, gespeichert)
     return {"ok": True, "gespeichert": True, **gespeichert}
 
 
@@ -592,14 +587,19 @@ def _zugang_schreiben(nutzer, kennwort) -> None:
     _schluessel_getrennt(ZUGANG)
     daten = {"format": 2, "benutzername": nutzer,
              "app_kennwort_verschluesselt": kennwort_verschluesseln(kennwort, nutzer, _schluessel(True))}
-    fd, tmp = tempfile.mkstemp(dir=ZUGANG.parent, prefix=".tmp-")
+    _json_atom(ZUGANG, daten)
+
+
+def _json_atom(pfad, daten):
+    """Erst in eine eigene Datei schreiben, auch bei parallelen Cache-Aktualisierungen."""
+    fd, tmp = tempfile.mkstemp(dir=pfad.parent, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(daten, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
-        os.replace(tmp, ZUGANG)
+        os.replace(tmp, pfad)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -821,13 +821,8 @@ def cache_laden(benutzer: str) -> tuple[list[dict], datetime] | None:
 
 def _json_600_schreiben(pfad: Path, daten: dict) -> None:
     """Schreibt atomar mit Rechten 600; Fehler werden ignoriert (nur Cache)."""
-    tmp = pfad.with_name(pfad.name + ".tmp")
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(daten, f, ensure_ascii=False)
-        os.replace(tmp, pfad)
+        _json_atom(pfad, daten)
     except OSError:
         pass  # ohne Cache geht es auch, nur langsamer
 
