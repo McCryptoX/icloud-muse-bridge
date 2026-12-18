@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-18.11
+# Mailbetrieb · 2026-12-18.12
 
 ## Persönliche Einstellungen
 
@@ -12,7 +12,8 @@ Konto, Anzeigename, Schutzlisten und das Verhalten beim Aussortieren stehen nich
 | `dropbox_ausschluss` | Dropbox-Ordner (als Pfadlisten), in die nie abgelegt wird, z. B. `[["archiv", "sicherungen"]]`. Standard: keine. |
 | `sortieren` | `aus` (nur lesen und berichten), `vorschlagen` (Vorschläge vormerken, Verschieben nur einzeln mit `--nur-instanz` nach Freigabe) oder `automatisch` (vorgemerkte Mails im Lauf verschieben). Fehlt der Schlüssel, gilt `automatisch` wie in früheren Fassungen. |
 | `aussortieren` | Arten, die aussortiert werden dürfen: `werbung`, `newsletter`, `umfrage`, `gewinnspiel`, `social`, `spam`, `code`, `sonstiges`. Rechnungen, Verträge, Behördenpost und andere Behalten-Arten sind nie wählbar. Fehlt der Schlüssel, sind alle wählbaren Arten erlaubt. |
-| `zielordner` | Ordner für aussortierte Post, Standard `Gefiltert`. Nur ein Ordner auf oberster Ebene, 1–64 Zeichen aus Buchstaben (auch Umlaute), Ziffern, Leerzeichen, `-` und `_`. Systemordner sind gesperrt. Nach dem MOVE-Test fest, weil Nachweis und Testmail daran gebunden sind. |
+| `zielordner` | Ordner für aussortierte Post, Standard `Gefiltert`. Nur ein Ordner auf oberster Ebene, 1–64 Zeichen aus Buchstaben (auch Umlaute), Ziffern, Leerzeichen, `-` und `_`. Systemordner sind gesperrt. Jederzeit änderbar, solange nichts vorgemerkt ist (siehe unten). |
+| `testordner`, `fruehere_zielordner` | Trägt `einrichten` selbst ein, wenn der Zielordner nach dem MOVE-Test wechselt. Nicht von Hand setzen. |
 
 Beim Umstieg von einer Fassung mit fest eingetragenen Werten die bisherigen Werte genau so übernehmen. Der Kontowert fließt in die Bindung offener MOVE-Nachweise ein und muss deshalb unverändert bleiben.
 
@@ -27,7 +28,10 @@ python3.12 -B icloud_mail.py zielordner [--anlegen]        # Zielordner überneh
 
 - `einrichten --fragen` liefert je Frage `schluessel`, `frage`, `typ`, `optionen`, `standard`, `aktuell` und gegebenenfalls `nur_wenn` und `aenderbar`.
 - `einrichten --speichern` nimmt ein JSON-Objekt mit den beantworteten Schlüsseln. Bestehende Werte bleiben erhalten. Jeder Wert wird geprüft. Bei einem Fehler wird nichts geschrieben.
-- Den Zielordner ändert `einrichten` nur, solange es keinen MOVE-Nachweis und keine offene Vormerkung gibt.
+- Den Zielordner ändert `einrichten` nur, wenn keine Vormerkung, Freigabe oder kein Transfer offen ist.
+- **Wechsel nach dem MOVE-Test:** Der Nachweis bleibt an den Ordner gebunden, in dem die Testmail liegt. `einrichten` trägt ihn als `testordner` ein, den bisherigen Zielordner zusätzlich unter `fruehere_zielordner`. Es gibt keinen neuen Test und keine zweite Testmail. Der Testordner muss bestehen bleiben. Fehlt er oder ändert sich seine UIDVALIDITY, stoppt das Verschieben.
+- Bereits aussortierte Mails bleiben im früheren Ordner. `zurueckholen --ordner NAME --uid N` holt sie von dort zurück, zugelassen sind nur der aktuelle und frühere Zielordner. Eine Freigabe gilt nur für den Ordner, für den sie erstellt wurde.
+- Die Abmelde-Überwachung schaut auch in frühere Zielordner.
 - `zielordner` übernimmt einen vorhandenen Ordner. Fehlt er, legt ihn erst `--anlegen` an, mit IMAP CREATE und Kontrolle über die Ordnerliste. Systemordner und eine abweichende Groß- und Kleinschreibung sperren. Es wird nie eine Mail bewegt.
 - Eine Mail wird nur mit einer Art vorgemerkt, die `aussortieren` erlaubt. Wird die Liste später verkleinert, bleiben bereits vorgemerkte Mails dieser Art liegen.
 
@@ -42,7 +46,7 @@ python3.12 -B icloud_mail.py --vorab
 python3.12 -B -m unittest -q
 ```
 
-Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Bei direkter Zustellung darf SPF seit 2026-12-17.10 auch für eine Bounce-Subdomain oder einen Weiterleiter (SRS) bestehen, aber nur, wenn DKIM exakt für die From-Domain besteht. Insgesamt sind 301 Tests zu erwarten: 204 in `test_icloud_mail.py` und 97 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
+Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Bei direkter Zustellung darf SPF seit 2026-12-17.10 auch für eine Bounce-Subdomain oder einen Weiterleiter (SRS) bestehen, aber nur, wenn DKIM exakt für die From-Domain besteht. Insgesamt sind 309 Tests zu erwarten: 204 in `test_icloud_mail.py` und 105 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
 
 ## Bereits angelegte Testmail prüfen
 

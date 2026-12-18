@@ -41,8 +41,12 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.11"
-AENDERUNGEN = """2026-12-18.11
+VERSION = "2026-12-18.12"
+AENDERUNGEN = """2026-12-18.12
+  Zielordner auch nach dem MOVE-Test änderbar. Der Nachweis bleibt am Ordner mit der Testmail
+  (testordner), kein neuer Test, keine zweite Testmail. Frühere Zielordner werden weiter überwacht,
+  zurueckholen --ordner holt auch aus ihnen zurück. Wechsel nur ohne offene Vormerkungen.
+2026-12-18.11
   Einrichtung per Dialog: einrichten --fragen/--zeigen/--speichern. Neue Einstellungen sortieren
   (aus/vorschlagen/automatisch), aussortieren (Arten) und zielordner (eigener Name, auch mit Umlauten).
   zielordner [--anlegen] übernimmt einen vorhandenen Ordner oder legt ihn an. Nach dem MOVE-Test bleibt
@@ -141,9 +145,16 @@ SORTIER_MODI = ("aus", "vorschlagen", "automatisch")
 SORTIEREN = "automatisch"
 AUSSORTIERBAR = frozenset(ARTEN - BEHALTEN_ARTEN)
 AUSSORTIEREN = AUSSORTIERBAR
+TESTORDNER = None        # Ordner mit der Testmail; ohne Eintrag der Zielordner
+FRUEHERE_ZIEL = ()       # frühere Zielordner: Zurückholen und Abmelde-Überwachung
 _RESERVIERTE_ORDNER = {"inbox", "junk", "spam", "deleted messages", "trash", "papierkorb",
                        "sent messages", "sent", "gesendet", "drafts", "entwürfe", "archive",
                        "archiv", "notes", "notizen", "outbox"}
+
+
+def testordner():
+    """Der MOVE-Nachweis bleibt an den Ordner gebunden, in dem die Testmail liegt."""
+    return TESTORDNER or ZIEL
 
 
 def zielname_pruefen(name):
@@ -207,6 +218,7 @@ def sperre(zustand):
 def einstellungen_anwenden(daten):
     """Übernimmt persönliche Einstellungen (Konto, Name, Schutzlisten, Aussortieren)."""
     global KONTO, NUTZER, IMMER_BEHALTEN, _DROPBOX, ZIEL, UEBERWACHT, SORTIEREN, AUSSORTIEREN
+    global TESTORDNER, FRUEHERE_ZIEL
     if not isinstance(daten, dict):
         raise Stopp("einstellungen.json muss ein JSON-Objekt sein.")
     if daten.get("konto"):
@@ -224,7 +236,15 @@ def einstellungen_anwenden(daten):
         _DROPBOX = _dropbox_spec(liste)
     if "zielordner" in daten:
         ZIEL = zielname_pruefen(daten["zielordner"])
-        UEBERWACHT = ("INBOX", "Junk", ZIEL, "Deleted Messages")
+    if "testordner" in daten:
+        TESTORDNER = zielname_pruefen(daten["testordner"])
+    if "fruehere_zielordner" in daten:
+        liste = daten["fruehere_zielordner"]
+        if not isinstance(liste, list) or len(liste) > 20:
+            raise Stopp("fruehere_zielordner muss eine Liste mit höchstens 20 Ordnern sein.")
+        FRUEHERE_ZIEL = tuple(zielname_pruefen(x) for x in liste)
+    if {"zielordner", "testordner", "fruehere_zielordner"} & set(daten):
+        UEBERWACHT = tuple(dict.fromkeys(("INBOX", "Junk", ZIEL, "Deleted Messages", testordner(), *FRUEHERE_ZIEL)))
     if "sortieren" in daten:
         if daten["sortieren"] not in SORTIER_MODI:
             raise Stopp("sortieren muss " + ", ".join(SORTIER_MODI) + " sein.")
@@ -455,7 +475,7 @@ def verbinde(zustand):
         c.capabilities = tuple(ok(c.capability(), "Serverfunktionen")[-1].decode("ascii", "replace").upper().split())
         c.move_zustand = zustand
         c.move_bindung = sha(json.dumps([KONTO.casefold(), c.host, c.port, bool(test),
-                                       "INBOX", ZIEL], ensure_ascii=True).encode())
+                                       "INBOX", testordner()], ensure_ascii=True).encode())
         c.move_endpoint_ok = ((c.host, c.port) == (("127.0.0.1", int(p)) if test else (HOST, PORT)))
         return c
     except Exception:
@@ -520,16 +540,18 @@ def hat_move(c):
         return "MOVE" in getattr(c, "capabilities", ())
     o = ordnerliste(c)
     _testordner(o)
-    if oeffne(c, o, "INBOX") != d["inbox_val"] or oeffne(c, o, ZIEL) != d["ziel_val"]:
+    if oeffne(c, o, "INBOX") != d["inbox_val"] or oeffne(c, o, testordner()) != d["ziel_val"]:
         raise Stopp("UIDVALIDITY seit dem MOVE-Test geändert. Nachweis und Ordner manuell prüfen.")
     return True
 
 
 def _testordner(o):
     pruefe_ziel(o)
-    if "INBOX" not in o or ZIEL not in o or b"\\noselect" in o["INBOX"][1]:
-        raise Stopp("MOVE-Test erfordert einen vorhandenen Posteingang und Filterordner.")
-    if (ZIEL.casefold() == "inbox" or o["INBOX"][0] == o[ZIEL][0]
+    t = testordner()
+    pruefe_ordner(o, t)
+    if "INBOX" not in o or t not in o or b"\\noselect" in o["INBOX"][1]:
+        raise Stopp("MOVE-Test erfordert einen vorhandenen Posteingang und Testordner.")
+    if (t.casefold() == "inbox" or o["INBOX"][0] == o[t][0]
             or o["INBOX"][1] & {b"\\junk", b"\\trash", b"\\sent", b"\\drafts"}):
         raise Stopp("Testordner nicht eindeutig.")
 
@@ -570,7 +592,7 @@ def _uid_suche(c, was, *kriterien):
 
 
 def _test_append_pruefen(c, o, d, *, fortsetzen):
-    if oeffne(c, o, ZIEL) != d["ziel_val"]:
+    if oeffne(c, o, testordner()) != d["ziel_val"]:
         raise Stopp("UIDVALIDITY des Filterordners geändert. Test gestoppt.")
     hd = hole_detail(c, d["append_uid"])
     stand = _teststand(c, hd)
@@ -590,7 +612,7 @@ def _test_append_pruefen(c, o, d, *, fortsetzen):
         raise Stopp("Altstand ohne CRLF-Abweichung. Früherer MOVE nicht auszuschließen.")
     if fortsetzen:
         message_id = b"<" + treffer[2] + b"@example.invalid>"
-        for name, val, erwartet in ((ZIEL, d["ziel_val"], [d["append_uid"]]), ("INBOX", d["inbox_val"], [])):
+        for name, val, erwartet in ((testordner(), d["ziel_val"], [d["append_uid"]]), ("INBOX", d["inbox_val"], [])):
             if oeffne(c, o, name) != val:
                 raise Stopp("UIDVALIDITY während der Wiederaufnahme geändert.")
             if _uid_suche(c, "Testkennung prüfen", "HEADER", "Message-ID", zitat(message_id)) != erwartet:
@@ -648,7 +670,7 @@ def _suchsperre_selbstpruefung(c, o, d):
     Das Ergebnis wird gemeldet und sperrt die Wiederaufnahme nicht. Die Sperre schützt nur vor
     einem künftigen APPEND, die Wiederaufnahme legt keine Mail an.
     """
-    if oeffne(c, o, ZIEL) != d["ziel_val"]:
+    if oeffne(c, o, testordner()) != d["ziel_val"]:
         raise Stopp("UIDVALIDITY während der Wiederaufnahme geändert.")
     erwartet, befunde, weitere = d["append_uid"], [], set()
     for feld, wert in _TESTMAIL_MERKMALE:
@@ -669,8 +691,8 @@ def _suchsperre_selbstpruefung(c, o, d):
     if befunde:
         return ("Suchsperre gegen zweite Testmail: NICHT belegt (" + "; ".join(befunde) + "). "
                 "Eine neue Probe ist dann nur durch den lokalen Nachweis gesperrt.")
-    zusatz = f" Weitere passende Mails in „{ZIEL}“: UID {', '.join(sorted(weitere, key=int))}." if weitere else ""
-    return (f"Suchsperre gegen zweite Testmail: wirksam. FROM und SUBJECT finden in „{ZIEL}“ "
+    zusatz = f" Weitere passende Mails in „{testordner()}“: UID {', '.join(sorted(weitere, key=int))}." if weitere else ""
+    return (f"Suchsperre gegen zweite Testmail: wirksam. FROM und SUBJECT finden in „{testordner()}“ "
             f"die Testmail an UID {d['append_uid']}.{zusatz}")
 
 
@@ -680,7 +702,7 @@ def _test_anlegen(c, o, iv, zv, pfad):
          "sha256": sha(daten), "ziel_val": zv, "inbox_val": iv, "phase": "vor_append"}
     schreibe(pfad, d)
     c.response("APPENDUID")
-    ok(c.append(zitat(o[ZIEL][0]), r"(\Seen)", None, daten), "APPEND der Testmail")
+    ok(c.append(zitat(o[testordner()][0]), r"(\Seen)", None, daten), "APPEND der Testmail")
     au = _uid_antwort(c, "APPENDUID", 2)
     if not au or au[0] != zv:
         raise Stopp("APPENDUID fehlt oder passt nicht. Testmail manuell prüfen, nicht wiederholen.")
@@ -692,8 +714,8 @@ def _test_anlegen(c, o, iv, zv, pfad):
 def cmd_move_test(a, z):
     """Eine synthetische Nachricht, zwei einzeln bestätigte UID MOVEs. Niemals aufräumen."""
     if not a.ausfuehren and not a.fortsetzen:
-        print(f"Vorschau ohne Anmeldung. Eine Testmail per APPEND in „{ZIEL}“, "
-              f"UID MOVE nach INBOX und zurück. Sie bleibt in „{ZIEL}“. Keine Löschung.")
+        print(f"Vorschau ohne Anmeldung. Eine Testmail per APPEND in „{testordner()}“, "
+              f"UID MOVE nach INBOX und zurück. Sie bleibt in „{testordner()}“. Keine Löschung.")
         return
     with sperre(z):
         for name in ("Verlauf.json", "Freigaben.json"):
@@ -711,7 +733,7 @@ def cmd_move_test(a, z):
                 return
             o = ordnerliste(c)
             _testordner(o)
-            iv, zv = oeffne(c, o, "INBOX"), oeffne(c, o, ZIEL)
+            iv, zv = oeffne(c, o, "INBOX"), oeffne(c, o, testordner())
             if a.fortsetzen:
                 if d is None or (iv, zv) != (d["inbox_val"], d["ziel_val"]):
                     raise Stopp("Nachweis fehlt oder UIDVALIDITY geändert. Keine Wiederaufnahme.")
@@ -723,7 +745,7 @@ def cmd_move_test(a, z):
                 print(_suchsperre_selbstpruefung(c, o, d))
             uid = d["append_uid"]
             if not a.ausfuehren:
-                _test_quelle(c, o, ZIEL, uid, zv, digest, schreiben=False, stand=stand)
+                _test_quelle(c, o, testordner(), uid, zv, digest, schreiben=False, stand=stand)
                 print("Wiederaufnahme geprüft. Testmail eindeutig, kein APPEND, kein MOVE. Nachweis unverändert.")
                 return
 
@@ -732,16 +754,16 @@ def cmd_move_test(a, z):
                 d.update(phase="hinweg_gestartet", server_sha256=digest)
                 schreibe(pfad, d)
 
-            hin, angekommen = _test_schritt(c, o, ZIEL, "INBOX", uid, zv, iv, digest,
+            hin, angekommen = _test_schritt(c, o, testordner(), "INBOX", uid, zv, iv, digest,
                                             stand=stand, vor_move=hinweg_beginnen)
             d.update(phase="vor_rueckweg", hin=hin, inbox_uid=hin[2])
             schreibe(pfad, d)
-            rueck, _ = _test_schritt(c, o, "INBOX", ZIEL, hin[2], iv, zv, digest, stand=angekommen)
+            rueck, _ = _test_schritt(c, o, "INBOX", testordner(), hin[2], iv, zv, digest, stand=angekommen)
             if rueck[2] <= uid:
                 raise Stopp("Ziel-UID nach Rückweg unplausibel. Testmail prüfen.")
             d.update(phase="bestaetigt", zurueck=rueck, ziel_uid=rueck[2])
             schreibe(pfad, d)
-            print(f"MOVE bestätigt. Beide COPYUIDs und Inhalte geprüft. Die Testmail bleibt in „{ZIEL}“.")
+            print(f"MOVE bestätigt. Beide COPYUIDs und Inhalte geprüft. Die Testmail bleibt in „{testordner()}“.")
 
 
 @contextlib.contextmanager
@@ -840,16 +862,19 @@ def quellen(o):
         real = finde_ordner(o, name, b"\\junk" if name == "Junk" else None)
         if not real or b"\\noselect" in o[real][1]:
             raise Stopp(f"Quellordner „{name}“ fehlt oder ist nicht lesbar.")
-        if real in namensliste or real.casefold() == ZIEL.casefold():
+        if real in namensliste or real.casefold() in {ZIEL.casefold(), testordner().casefold()}:
             raise Stopp("Quellordner doppelt oder identisch mit Filterziel.")
         namensliste.append(real)
     return namensliste
 
 
 def pruefe_ziel(o):
-    target = ZIEL
+    pruefe_ordner(o, ZIEL)
+
+
+def pruefe_ordner(o, target):
     if any(n != target and n.casefold() == target.casefold() for n in o):
-        raise Stopp("Filterziel hat eine uneindeutige Schreibweise.")
+        raise Stopp(f"Ordner „{target}“ hat eine uneindeutige Schreibweise.")
     if target in o:
         flags = o[target][1]
         if flags & {b"\\noselect", b"\\junk", b"\\trash", b"\\sent", b"\\drafts",
@@ -1769,7 +1794,7 @@ def cmd_verbindung(a, z):
             hinweis = " (sperrt MOVE)" if n_del else ""
             print(f"  {name}: {n_del} \\Deleted{hinweis}")
         if ZIEL not in o:
-            print(f"Filterziel „{ZIEL}“ fehlt. Selbsttest erst nach Einrichtung möglich.")
+            print(f"Zielordner „{ZIEL}“ fehlt. Anlegen mit zielordner --anlegen.")
         bereit = ZIEL in o and has_move
         print("Schreibsimulation: " + ("Voraussetzungen erfüllt." if bereit else "Voraussetzungen fehlen.")
               + " Nur lesend geprüft. Schreibrechte bleiben ungetestet.")
@@ -2769,9 +2794,17 @@ def _wirksame_einstellungen(datei):
         "sortieren": SORTIEREN,
         "aussortieren": sorted(AUSSORTIEREN),
         "zielordner": ZIEL,
+        "testordner": testordner(),
+        "fruehere_zielordner": list(FRUEHERE_ZIEL),
         "immer_behalten": list(datei.get("immer_behalten", IMMER_BEHALTEN_STANDARD)),
         "dropbox_ausschluss": [list(x) for x in _DROPBOX.exclude],
     }
+
+
+def _offene_vorgaenge(z):
+    return any(isinstance(v, dict) and (v.get("status") in ("offen", "in_arbeit", "unklar")
+                                        or v.get("transfer") is not None)
+               for name in ("Verlauf.json", "Freigaben.json") for v in lade(z / name, {}).values())
 
 
 def _einrichtung_fragen(move_nachweis):
@@ -2789,9 +2822,10 @@ def _einrichtung_fragen(move_nachweis):
          "frage": "Welche Arten darf ich aussortieren? Rechnungen, Verträge, Behördenpost, Fristen und "
                   "persönliche Mails bleiben immer im Posteingang."},
         {"schluessel": "zielordner", "typ": "text", "standard": ZIEL_STANDARD,
-         "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": not move_nachweis,
+         "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": True,
          "frage": "In welchen Ordner soll aussortierte Post? Gibt es ihn schon, übernehme ich ihn. Sonst lege "
-                  "ich ihn nach deinem Ja an. Später nicht mehr änderbar, sobald der MOVE-Test gelaufen ist."},
+                  "ich ihn nach deinem Ja an. Später änderbar. Ein bisheriger Ordner bleibt mit seinem "
+                  "Inhalt bestehen" + (" und behält die Testmail." if move_nachweis else ".")},
         {"schluessel": "immer_behalten", "typ": "liste", "standard": list(IMMER_BEHALTEN_STANDARD),
          "frage": "Welche Absender sollen nie aussortiert werden? Teile der Absenderdomain, z. B. finanzamt "
                   "oder der Name deiner Bank."},
@@ -2814,7 +2848,7 @@ def cmd_einrichten(a, z):
         return 0
     if a.zeigen:
         print(json.dumps({**aktuell, "move_nachweis": move_nachweis,
-                          "zielordner_aenderbar": not move_nachweis}, ensure_ascii=False, indent=1))
+                          "zielordner_aenderbar": not _offene_vorgaenge(z)}, ensure_ascii=False, indent=1))
         return 0
     quelle = Path(a.speichern)
     if quelle.is_symlink() or not quelle.is_file() or quelle.stat().st_size > 65536:
@@ -2837,16 +2871,22 @@ def cmd_einrichten(a, z):
     neues_ziel = zielname_pruefen(zusammen["zielordner"]) if "zielordner" in zusammen else ZIEL_STANDARD
     with sperre(z):
         if neues_ziel != ZIEL:
+            if _offene_vorgaenge(z):
+                raise Stopp("Offene Vormerkungen, Freigaben oder Transfers. Erst abschließen, dann den "
+                            "Zielordner ändern. Nichts gespeichert.")
             if move_nachweis:
-                raise Stopp(f"Zielordner ist seit dem MOVE-Test an „{ZIEL}“ gebunden und bleibt so. Nichts gespeichert.")
-            for name in ("Verlauf.json", "Freigaben.json"):
-                if any(isinstance(v, dict) and (v.get("status") in ("offen", "in_arbeit", "unklar")
-                                                or v.get("transfer") is not None)
-                       for v in lade(z / name, {}).values()):
-                    raise Stopp("Offene Vormerkungen oder Transfers. Zielordner jetzt nicht änderbar. Nichts gespeichert.")
+                # Der Nachweis bleibt an den Ordner mit der Testmail gebunden. Kein neuer Test.
+                zusammen["testordner"] = testordner()
+                frueher = [x for x in zusammen.get("fruehere_zielordner", []) if x != neues_ziel]
+                if ZIEL != neues_ziel and ZIEL not in frueher:
+                    frueher.append(ZIEL)
+                zusammen["fruehere_zielordner"] = frueher[-20:]
         einstellungen_anwenden(zusammen)  # prüft alle Werte; bei Fehler wird nichts geschrieben
         schreibe(pfad, zusammen)
     print("Einstellungen gespeichert.")
+    if move_nachweis and zusammen.get("testordner") and zusammen["testordner"] != ZIEL:
+        print(f"Hinweis: Der Ordner „{zusammen['testordner']}“ enthält die Testmail und bleibt bestehen. "
+              "Nicht löschen, sonst stoppt das Sortieren.")
     print(json.dumps(_wirksame_einstellungen(zusammen), ensure_ascii=False, indent=1))
     if not zusammen.get("konto") and not os.environ.get("ICLOUD_KONTO"):
         print("Hinweis: Konto fehlt noch.")
@@ -3122,7 +3162,10 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
 
 
 def cmd_zurueckholen(a, z):
-    return _in_inbox_retten_oder_zurueckholen(a, z, ZIEL, "zurueckholen", "zurueckgeholt", f"auf Wunsch von {NUTZER} zurückgeholt")
+    quelle = a.ordner or ZIEL
+    if quelle not in dict.fromkeys((ZIEL, testordner(), *FRUEHERE_ZIEL)):
+        raise Stopp("zurueckholen nur aus dem Zielordner oder einem früheren Zielordner.")
+    return _in_inbox_retten_oder_zurueckholen(a, z, quelle, "zurueckholen", "zurueckgeholt", f"auf Wunsch von {NUTZER} zurückgeholt")
 
 
 def cmd_retten(a, z):
@@ -3597,7 +3640,7 @@ def main(argv=None):
     x = s.add_parser("dropbox-hash"); x.add_argument("--datei", required=True)
     x = s.add_parser("verschieben"); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x.add_argument("--nur-instanz", metavar="ID", action="append", help="Nur die exakt angegebene offene instanz_id zulassen")
-    x = s.add_parser("zurueckholen"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
+    x = s.add_parser("zurueckholen"); x.add_argument("--ordner"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x = s.add_parser("retten"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x = s.add_parser("abmelden"); x.add_argument("--ordner"); x.add_argument("--uid", type=int); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe")
     x.add_argument("--klaeren", action="store_true", help="Unklare Abmelde-Freigabe nach Prüfung durch den Nutzer abschließen")

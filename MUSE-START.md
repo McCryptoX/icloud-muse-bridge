@@ -83,7 +83,7 @@ iCloud kündigt das sichere Verschieben (UID MOVE) nicht an. Deshalb ist einmali
 - Danach bleibt sie im Zielordner.
 - Eine zweite Testmail wird nie angelegt.
 
-Erst nach dem ausdrücklichen Ja: `move-test --ausfuehren`. Ab dann ist der Zielordner fest.
+Erst nach dem ausdrücklichen Ja: `move-test --ausfuehren`. Der Ordner mit der Testmail muss danach bestehen bleiben, auch wenn später ein anderer Zielordner gewählt wird.
 
 ## Schritt 7: Dialog Kalender
 
@@ -108,4 +108,4 @@ Berichte kurz:
 
 Danach anhalten. Für den täglichen Betrieb gelten `mail/MUSE-PROMPT.txt` und `kalender/MUSE-PROMPT.txt` sowie die `BETRIEB.md` des jeweiligen Teils. Einen Zeitplan schlägst du vor, legst ihn aber erst nach dem Ja des Nutzers an.
 
-Später ändern: `einrichten --fragen` und `einrichten --speichern` funktionieren jederzeit erneut. Den Mail-Zielordner kann man nach dem MOVE-Test nicht mehr ändern.
+Später ändern: `einrichten --fragen` und `einrichten --speichern` funktionieren jederzeit erneut. Den Mail-Zielordner kann man ändern, sobald nichts mehr vorgemerkt ist. Bereits aussortierte Mails bleiben im alten Ordner. `zurueckholen --ordner` holt sie bei Bedarf zurück, nur nach Freigabe des Nutzers.
