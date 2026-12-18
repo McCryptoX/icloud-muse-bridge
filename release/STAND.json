@@ -1,0 +1,45 @@
+{
+ "format": 1,
+ "release": 1,
+ "datum": "2026-12-18",
+ "commit": "57f40a25b54299fc7bf9aac7bcc7cbd53bacc8fe",
+ "pakete": {
+  "mail": {
+   "version": "2026-12-18.18",
+   "dateien": {
+    "icloud_mail.py": "6a51791b20626d301b643633b308891327609c83f475c057848439f5c531f641",
+    "bestand.py": "c616a95a876d933bd4e6a70e96f13b1eef8e7c0a9606268d0c5cdf17821e254a",
+    "header_fixtures.json": "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2",
+    "test_icloud_mail.py": "62fef1fd19dc75c8b8ac864c7dc8317bcd89d4e91683f5e140e548fd253de1df",
+    "test_icloud_realistisch.py": "a7600ec5e61df185b2d881bd908c4f8223cee51b56cb7c4b5147beb1995bf883",
+    "BETRIEB.md": "ca719d76d295ec7de0be5d6f2ca828afb56bdb7e90f969883ef9aa5ab76f42c5",
+    "MUSE-PROMPT.txt": "580fb57cec0836ffab0198540f92a4a64a5c4338b1fc34be57df7511977e1d08",
+    "einstellungen.example.json": "802a83641bb12e61aa6e7d00ef8d44cd39570fec1a3e4ce6d3785871a097056f"
+   }
+  },
+  "kalender": {
+   "version": "1.7.2",
+   "dateien": {
+    "icloud_kalender.py": "b27f3899ded521deab7e82aa187c98cc004e6a89d530c0bd59580750b5bc1ff2",
+    "test_icloud_kalender.py": "febac98ad814f987e223251fa3dba0ec019829b3533c9e2e2f2e7f3b3161670a",
+    "BETRIEB.md": "1403c00de99df24691271b5cc0357b6b707de1d4206c89fcbce32675617cfebb",
+    "MUSE-PROMPT.txt": "21bab7d9bf6a6b86dd580aede4c888d4b3b1ad7f8ec3ad1267896cd80d302fb7",
+    "einstellungen.example.json": "bb21aab6e5a1fdef4d90217e49348bc094679af8f15ff7cc64f4419a0f613118",
+    "zugang.example.json": "3b71c98ecf8456b354b41521dee6d69d209c0941949b54bf33da7a55a3ed7099"
+   }
+  },
+  "update": {
+   "version": "1.0.0",
+   "dateien": {
+    "muse_update.py": "156d12625348e8e3498794776044b056a73d595bfa3a3ce4ba51100111d09968",
+    "test_muse_update.py": "4201bdf60983657c0f0dd1efd03011b9b9f63241c7b73e4e77e4ab9ce11152eb",
+    "BETRIEB.md": "71a5554cd1c13e9940351e9c8c1cc3ba8e1a4314d9c685e705a43a585f6728c9"
+   }
+  }
+ },
+ "aenderungen": [
+  "Neu: Update-Programm 1.0.0. Installiert nur signierte Releases nach bestandenen Tests, mit Sicherung und Rücksetzen.",
+  "Mail 2026-12-18.18: Befehl update-bereit für das Update-Programm, sonst unverändert gegenüber .17.",
+  "Kalender 1.7.2: unverändert."
+ ]
+}
