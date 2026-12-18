@@ -66,7 +66,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from time import sleep
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 try:
     from zoneinfo import ZoneInfo
@@ -641,6 +641,10 @@ def zugang_laden() -> tuple[str, str]:
     return benutzer, kennwort
 
 
+def _starker_etag(wert):
+    return re.fullmatch(r'"[!#-~\x80-\xff]*"', wert) is not None
+
+
 class Sitzung:
     def __init__(self, benutzer: str, kennwort: str):
         self._auth = "Basic " + base64.b64encode(
@@ -656,7 +660,9 @@ class Sitzung:
             # Harte Sperre: Schreiben nur auf einzelne Termine und nur bedingt
             # (neu anlegen oder genau die gelesene Fassung aendern/loeschen).
             neu = methode == "PUT" and kopf.get("If-None-Match") == "*"
-            gezielt = bool(kopf.get("If-Match", "").strip())
+            gezielt = _starker_etag(kopf.get("If-Match", ""))
+            if neu and "If-Match" in kopf or not neu and "If-None-Match" in kopf:
+                raise Fehler("Widerspruechliche Schreibbedingung.")
             if not urlparse(url).path.endswith(".ics") or not (neu or gezielt):
                 raise Fehler(f"{methode} ohne Absicherung ist nicht erlaubt.")
         kopf.setdefault("Content-Type", "application/xml; charset=utf-8")
@@ -683,6 +689,8 @@ class Sitzung:
             except urllib.error.HTTPError as e:
                 e.close()
                 if e.code in (301, 302, 307, 308):
+                    if methode in ("PUT", "DELETE"):
+                        raise Fehler("Schreibziel wurde umgeleitet. Kalender neu pruefen.", "konflikt")
                     ort = e.headers.get("Location", "")
                     if not ort:
                         raise Fehler(f"HTTP {e.code} ohne Weiterleitungsziel.",
@@ -1101,9 +1109,25 @@ def _antworten(daten: bytes, basis_url: str):
             yield urljoin(basis_url, href), _text(antwort, ".//D:getetag"), ics
 
 
-def _uids(ics: str) -> set[str]:
-    return {z.split(":", 1)[1].strip() for z in _entfalten(ics)
-            if z.upper().startswith("UID:")}
+def _termin_url(basis, url):
+    """Nur direkte Ressourcen desselben Kalenders, auch bei alten Cache-Einträgen."""
+    a, b = urlparse(basis), urlparse(url)
+    ordner, _, name = b.path.rpartition("/")
+    return (_url_erlaubt(url) and a.hostname == b.hostname and (a.port or 443) == (b.port or 443)
+            and ordner == a.path.rstrip("/") and name.endswith(".ics")
+            and "/" not in unquote(name) and not (b.params or b.query or b.fragment or b.username))
+
+
+def _eindeutiger_termin(daten, basis, uid):
+    treffer = []
+    for url, etag, ics in _antworten(daten, basis):
+        # Auch VALARM kann eine eigene UID haben. Nur VEVENT entscheidet.
+        termine, _ = _ics_auswerten(ics, "")
+        if any(t.get("id") == uid for t in termine):
+            if not _termin_url(basis, url) or treffer:
+                raise Fehler("Terminadresse ist fremd oder mehrdeutig.", "konflikt")
+            treffer.append((url, etag, ics))
+    return treffer[0] if treffer else None
 
 
 def _abrufen(sitzung: Sitzung, auswahl: list[dict],
@@ -1169,7 +1193,8 @@ def _termin_finden(sitzung: Sitzung, benutzer: str, kalender: dict,
     basis = kalender["url"].rstrip("/") + "/"
     kandidaten: list[str] = []
     eintrag = ids_laden(benutzer).get(uid)
-    if eintrag and eintrag.get("kalender") == kalender["name"]:
+    if (eintrag and eintrag.get("kalender") == kalender["name"]
+            and _termin_url(basis, eintrag["href"])):
         kandidaten.append(eintrag["href"])
     direkt = urljoin(basis, quote(uid, safe="@-_.") + ".ics")
     if direkt not in kandidaten:
@@ -1182,8 +1207,8 @@ def _termin_finden(sitzung: Sitzung, benutzer: str, kalender: dict,
         raise Fehler(f"Termin mit id '{uid}' in '{kalender['name']}' nicht gefunden.",
                      "nicht_gefunden")
     url, etag, ics = treffer
-    if not etag:
-        raise Fehler("iCloud liefert keinen ETag; Aenderung waere unsicher.", "server")
+    if not _starker_etag(etag):
+        raise Fehler("iCloud liefert keinen eindeutigen starken ETag; Aenderung waere unsicher.", "server")
     ids_merken(benutzer, {uid: {"kalender": kalender["name"], "href": url}})
     return url, etag, ics
 
@@ -1204,10 +1229,7 @@ def _multiget_suchen(sitzung: Sitzung, kalender: dict, kandidaten: list[str],
         if e.code in (400, 403, 404, 412, 415, 422, 501):
             return None  # naechste Suchstufe versuchen
         raise
-    for url, etag, ics in _antworten(daten, kalender["url"]):
-        if uid in _uids(ics):
-            return url, etag, ics
-    return None
+    return _eindeutiger_termin(daten, kalender["url"], uid)
 
 
 def _zeitraum_suchen(sitzung: Sitzung, kalender: dict,
@@ -1225,10 +1247,7 @@ def _zeitraum_suchen(sitzung: Sitzung, kalender: dict,
         '</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>'
     ).encode("utf-8")
     _, _, daten = sitzung.anfrage("REPORT", kalender["url"], koerper, tiefe="1")
-    for url, etag, ics in _antworten(daten, kalender["url"]):
-        if uid in _uids(ics):
-            return url, etag, ics
-    return None
+    return _eindeutiger_termin(daten, kalender["url"], uid)
 
 
 def _aenderbar_pruefen(ics: str) -> None:
@@ -1444,7 +1463,7 @@ def _aendern(sitzung: Sitzung, benutzer: str, args) -> dict:
         return {"geaendert": True, **ergebnis}
 
     wunsch = {kal, ziel}
-    ergebnis, _, _, _ = _mit_kalendern(sitzung, benutzer, wunsch, aktion)
+    ergebnis = _schreibauswahl(sitzung, benutzer, wunsch, aktion)
     return {"ok": True, **ergebnis}
 
 
@@ -1467,7 +1486,7 @@ def _loeschen(sitzung: Sitzung, benutzer: str, args) -> dict:
         ids_merken(benutzer, {uid: None})
         return {"geloescht": True, "termin": termin}
 
-    ergebnis, _, _, _ = _mit_kalendern(sitzung, benutzer, {kal}, aktion)
+    ergebnis = _schreibauswahl(sitzung, benutzer, {kal}, aktion)
     return {"ok": True, **ergebnis}
 
 
@@ -1483,6 +1502,15 @@ class _JsonParser(argparse.ArgumentParser):
     def error(self, message):
         _fehler_ausgeben(f"Aufruf ungueltig: {message}", "aufruf")
         sys.exit(2)
+
+
+def _schreibauswahl(sitzung, benutzer, wunsch, aktion):
+    # Keine Schreibaktion mit veralteter Namenszuordnung oder automatischer Wiederholung.
+    kalender, _ = kalender_ermitteln(sitzung, benutzer, frisch=True)
+    auswahl, fehlend = _auswaehlen(kalender, wunsch)
+    if fehlend or len(auswahl) != len(wunsch) or len({k["url"] for k in auswahl}) != len(wunsch):
+        raise Fehler("Kalender fehlt oder ist nicht eindeutig. Auswahl pruefen.", "konfiguration")
+    return aktion(auswahl)
 
 
 def _mit_kalendern(sitzung: Sitzung, benutzer: str, wunsch: set[str], aktion):
@@ -1686,7 +1714,7 @@ def _anlegen(sitzung: Sitzung, benutzer: str, args) -> dict:
         ids_merken(benutzer, {uid: {"kalender": kal, "href": neue_url}})
         return {"angelegt": True, "termin": termin}
 
-    ergebnis, _, _, _ = _mit_kalendern(sitzung, benutzer, {kal}, aktion)
+    ergebnis = _schreibauswahl(sitzung, benutzer, {kal}, aktion)
     return {"ok": True, **ergebnis}
 
 

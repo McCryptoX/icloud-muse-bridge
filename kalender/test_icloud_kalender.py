@@ -361,6 +361,38 @@ class Einrichtung(Basis):
 
 
 class Schreiben(Basis):
+    def test_loeschen_nach_umbenennung_nicht_aus_altem_cache(self):
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9)))
+        self.ok("verbindung")
+        with mock.patch.dict(KALENDER, home="Archiv"):
+            self.fehler("konfiguration", "loeschen", "--kalender", "Privat", "--id", "A")
+        self.assertNotIn("DELETE", self.server.log)
+
+    def test_schreiben_mehrdeutiger_name_stoppt(self):
+        with mock.patch.dict(KALENDER, other="Privat"):
+            self.fehler("konfiguration", "anlegen", "--kalender", "Privat",
+                        "--datum", "morgen", "--titel", "Test")
+        self.assertFalse(self.server.res)
+
+    def test_fremder_kalender_in_ids_kein_delete(self):
+        self.server.ablegen("muell", "A.ics", ics("A", self.um(1, 8), self.um(1, 9)))
+        k.ids_merken("konto@example.invalid", {"A": {"kalender": "Privat",
+                     "href": HOST + HOME + "muell/A.ics"}})
+        self.assertNotEqual(self.lauf("loeschen", "--kalender", "Privat", "--id", "A")[0], 0)
+        self.assertNotIn("DELETE", self.server.log)
+
+    def test_alarm_uid_bezeichnet_nicht_den_termin(self):
+        alarm = "BEGIN:VALARM\r\nUID:B\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n"
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9), extra=alarm))
+        self.fehler("nicht_gefunden", "loeschen", "--kalender", "Privat", "--id", "B")
+        self.assertNotIn("DELETE", self.server.log)
+
+    def test_keine_aenderung_bei_zwei_uid_treffern(self):
+        for name in ("eins.ics", "zwei.ics"):
+            self.server.ablegen("home", name, ics("A", self.um(1, 8), self.um(1, 9)))
+        self.fehler("konflikt", "loeschen", "--kalender", "Privat", "--id", "A")
+        self.assertNotIn("DELETE", self.server.log)
+
     def test_umzug_ohne_put_bestaetigung_behaelt_original(self):
         for status in (404, 412, 202, 207):
             with self.subTest(status=status):
@@ -485,11 +517,11 @@ class Schreiben(Basis):
         self.ok("termine", "--datum", "morgen", "--kalender", "Familie")
         self.server.log.clear()
         self.ok("aendern", "--kalender", "Familie", "--id", "apple-1@icloud", "--ort", "Praxis")
-        self.assertEqual(self.server.log, ["REPORT:multiget", "PUT"])
+        self.assertEqual(self.server.log, ["PROPFIND"] * 3 + ["REPORT:multiget", "PUT"])
         k.IDS.unlink()
         self.server.log.clear()
         self.ok("loeschen", "--kalender", "Familie", "--id", "apple-2@icloud")
-        self.assertEqual(self.server.log, ["REPORT:multiget", "REPORT:zeitraum", "DELETE"])
+        self.assertEqual(self.server.log, ["PROPFIND"] * 3 + ["REPORT:multiget", "REPORT:zeitraum", "DELETE"])
 
     def test_konflikt_bei_paralleler_aenderung(self):
         self.neu()
@@ -512,6 +544,21 @@ class Schreiben(Basis):
 
 class HttpSchicht(unittest.TestCase):
     """Sitzung.anfrage gegen ein nachgebautes urlopen."""
+    def test_keine_schreibweiterleitung(self):
+        erg, aufrufe = self.ablauf([self.fehler(307, Location="/anderer/b.ics"), self.Antwort()],
+                                   methode="DELETE", url=HOST + HOME + "home/a.ics",
+                                   kopf={"If-Match": '"abc"'})
+        self.assertIsInstance(erg, k.Fehler)
+        self.assertEqual(len(aufrufe), 1)
+
+    def test_schreiben_verlangt_einzelnen_starken_etag(self):
+        for wert in ("*", 'W/"abc"', '"a", "b"'):
+            with self.subTest(wert=wert):
+                erg, aufrufe = self.ablauf([self.Antwort()], methode="DELETE",
+                                           url=HOST + HOME + "home/a.ics", kopf={"If-Match": wert})
+                self.assertIsInstance(erg, k.Fehler)
+                self.assertEqual(aufrufe, [])
+
 
     def setUp(self):
         p = mock.patch.object(k, "WIEDERHOLEN_NACH_S", 0)
