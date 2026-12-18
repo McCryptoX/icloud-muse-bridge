@@ -26,7 +26,8 @@ TEST_EINSTELLUNGEN = {
 m.einstellungen_anwenden(TEST_EINSTELLUNGEN)
 
 PW = "abcd-efgh-ijkl-mnop"
-HEUTE = dt.date.today()
+# Abmeldedaten zählt das Programm in Berliner Zeit, nicht in der Zeitzone des Rechners.
+HEUTE = dt.datetime.now(m.BERLIN).date()
 
 
 def mail(von, betreff, tage=0, text="Hallo", extra="", auth="dmarc=pass", html=None, anhang=None, mid=None,
