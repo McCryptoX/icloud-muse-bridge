@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-18.14
+# Mailbetrieb · 2026-12-18.15
 
 ## Persönliche Einstellungen
 
@@ -41,7 +41,7 @@ python3.12 -B icloud_mail.py zielordner [--anlegen] [--umziehen]  # übernehmen,
 
 ## Offline aktualisieren
 
-Dieses Paket setzt Python 3.12 mit Zeitzonendaten für Europe/Berlin voraus. `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py` und `test_icloud_realistisch.py` gemeinsam aktualisieren. `zustand/einstellungen.json` muss vorhanden sein (siehe oben). Eigene Daten und bisherige Entscheidungen im selben privaten `zustand/` behalten. Das App-Passwort liest das Programm aus `ICLOUD_APP_PASSWORT` oder aus `zustand/zugang.json`. Diese Datei legt `zugang --einlesen` aus der hochgeladenen Zugangsdatei an (JSON oder ZIP mit genau einer JSON-Datei, Schlüssel `apple_id` und `app_kennwort`, optional `app_kennwort_mail`). Ignoriert werden nur Mac-Beidateien (`__MACOSX/._*`, `.DS_Store`). Symlinks werden abgelehnt. Eine `apple_id`, die das Passwort enthält, wird abgelehnt. Angezeigt werden nur der Anfangsbuchstabe und, bei icloud.com, me.com und mac.com, die Domain. Eine reguläre Datei im eigenen Besitz ohne weitere Links mit Modus 600 ist erforderlich. Das Passwort wird nie ausgegeben. Weder Zugangsdaten noch Zustandsdateien in ein Update aufnehmen.
+Dieses Paket setzt Python 3.12 mit Zeitzonendaten für Europe/Berlin voraus. `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py` und `test_icloud_realistisch.py` gemeinsam aktualisieren. `zustand/einstellungen.json` muss vorhanden sein (siehe oben). Eigene Daten und bisherige Entscheidungen im selben privaten `zustand/` behalten. Das App-Passwort liest das Programm aus `ICLOUD_APP_PASSWORT` oder aus `zustand/zugang.json`. Diese Datei legt `zugang --einlesen` aus der hochgeladenen Zugangsdatei an (JSON oder ZIP mit genau einer JSON-Datei, Schlüssel `apple_id` und `app_kennwort`, optional `app_kennwort_mail`). Ignoriert werden nur Mac-Beidateien (`__MACOSX/._*`, `.DS_Store`). Symlinks werden abgelehnt. Eine `apple_id`, die das Passwort enthält, wird abgelehnt. Angezeigt werden nur der Anfangsbuchstabe und, bei icloud.com, me.com und mac.com, die Domain. Das App-Passwort liegt dort verschlüsselt. Der Schlüssel liegt getrennt in `~/.config/icloud-muse-bridge/schluessel` (Rechte 600, anderer Ort über `ICLOUD_MUSE_SCHLUESSEL`). Das schützt davor, dass das Passwort beim Anzeigen von `zugang.json` oder in einer Kopie von `zustand/` sichtbar wird. Es schützt nicht vor jemandem, der beide Dateien lesen kann. Echten Schutz bietet nur ein Geheimnisspeicher. Eine bestehende Klartext-Datei stellt das Programm beim ersten Lauf selbst um. Geht der Schlüssel verloren, die Zugangsdatei neu hochladen und einlesen. Ältere Versionen können die verschlüsselte Datei nicht lesen. `verbindung` meldet die Art des Zugangs. Eine reguläre Datei im eigenen Besitz ohne weitere Links mit Modus 600 ist erforderlich. Das Passwort wird nie ausgegeben. Weder Zugangsdaten noch Zustandsdateien in ein Update aufnehmen.
 
 ```sh
 python3.12 -B icloud_mail.py --version
@@ -50,7 +50,7 @@ python3.12 -B icloud_mail.py --vorab
 python3.12 -B -m unittest -q
 ```
 
-Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Bei direkter Zustellung darf SPF seit 2026-12-17.10 auch für eine Bounce-Subdomain oder einen Weiterleiter (SRS) bestehen, aber nur, wenn DKIM exakt für die From-Domain besteht. Insgesamt sind 333 Tests zu erwarten: 204 in `test_icloud_mail.py` und 129 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
+Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Bei direkter Zustellung darf SPF seit 2026-12-17.10 auch für eine Bounce-Subdomain oder einen Weiterleiter (SRS) bestehen, aber nur, wenn DKIM exakt für die From-Domain besteht. Insgesamt sind 339 Tests zu erwarten: 204 in `test_icloud_mail.py` und 135 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
 
 ## Bereits angelegte Testmail prüfen
 

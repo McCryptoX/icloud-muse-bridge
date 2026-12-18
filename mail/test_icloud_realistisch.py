@@ -5,7 +5,7 @@ Abweichend vom Fake in test_icloud_mail.py: Flags bleiben bei UID MOVE erhalten,
 \\Recent-Semantik (EXAMINE beansprucht nicht, SELECT schon), COPYUID untagged, tagged oder doppelt,
 SEARCH HEADER als Teilstring-Suche, keine SEARCH-Zeile bei null Treffern und APPEND mit zusätzlichem CRLF wie bei iCloud, andere Clients per Hook.
 Kein Zugriff auf iCloud, keine echten Mails, nur synthetische Daten. Aufruf: python3 test_icloud_realistisch.py"""
-import contextlib, datetime as dt, email, email.policy, hashlib, io, json, os, re, socket, socketserver, ssl, sys, tempfile, threading, unittest
+import base64, contextlib, datetime as dt, email, email.policy, hashlib, io, json, os, re, socket, socketserver, ssl, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -2285,7 +2285,10 @@ class _ZugangBasis(unittest.TestCase):
     def setUp(self):
         p = mock.patch.multiple(m, **{k: getattr(m, k) for k in _EINSTELLUNGS_GLOBALS})
         p.start(); self.addCleanup(p.stop)
-        e = mock.patch.dict(os.environ, {"ICLOUD_MAIL_TESTMODUS": "1"}, clear=False)
+        sk = tempfile.TemporaryDirectory(); self.addCleanup(sk.cleanup)
+        self.schluessel = Path(sk.name) / "cfg" / "schluessel"
+        e = mock.patch.dict(os.environ, {"ICLOUD_MAIL_TESTMODUS": "1",
+                                         "ICLOUD_MUSE_SCHLUESSEL": str(self.schluessel)}, clear=False)
         e.start(); self.addCleanup(e.stop)
         os.environ.pop("ICLOUD_APP_PASSWORT", None)
         t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
@@ -2487,6 +2490,98 @@ class TestPruefberichtZugang(_ZugangBasis):
         datei.write_bytes(b)
         self.assertEqual(self.lauf("zugang", "--einlesen", datei), 1, self.aus)
         self.assertIn("ZIP nicht lesbar", self.aus)
+
+
+class TestZugangVerschluesselt(_ZugangBasis):
+    def _zugang(self):
+        return json.loads((self.z / "zugang.json").read_text())
+
+    def _ohne_klartext(self):
+        text = (self.z / "zugang.json").read_text()
+        self.assertNotIn(self.KENNWORT, text)
+        self.assertNotIn(self.KENNWORT.replace("-", ""), text)
+
+    def test_V1_einlesen_speichert_verschluesselt(self):
+        self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 0, self.aus)
+        self.assertIn("verschlüsselt", self.aus)
+        self._ohne_klartext()
+        self.assertEqual(self._zugang()["app_kennwort_verschluesselt"]["verfahren"], "hmac-sha256-ctr/1")
+        self.assertEqual(self.schluessel.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.schluessel.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.schluessel.stat().st_size, 32)
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertEqual(m.ZUGANG_ART, "verschlüsselt")
+        erste = self._zugang()["app_kennwort_verschluesselt"]
+        self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 0, self.aus)
+        self.assertNotEqual(self._zugang()["app_kennwort_verschluesselt"]["daten"], erste["daten"])
+
+    def test_V2_bestehende_klartextdatei_wird_umgestellt(self):
+        self.z.mkdir()
+        m.schreibe(self.z / "zugang.json", {"icloud_app_passwort": self.KENNWORT})
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertEqual(m.ZUGANG_ART, "verschlüsselt (eben umgestellt)")
+        self._ohne_klartext()
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertEqual(m.ZUGANG_ART, "verschlüsselt")
+        self.assertEqual((self.z / "zugang.json").stat().st_mode & 0o777, 0o600)
+
+    def test_V3_veraenderung_wird_erkannt(self):
+        self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 0, self.aus)
+        echt = self._zugang()
+        geheim = echt["app_kennwort_verschluesselt"]
+        roh = bytearray(base64.b64decode(geheim["daten"]))
+        roh[0] ^= 1
+        for falsch in ({**echt, "app_kennwort_verschluesselt": {**geheim, "daten": base64.b64encode(roh).decode()}},
+                       {**echt, "apple_id": "andere@example.invalid"},
+                       {**echt, "app_kennwort_verschluesselt": {**geheim, "verfahren": "xor"}},
+                       {**echt, "app_kennwort_verschluesselt": "kaputt"}):
+            with self.subTest(falsch):
+                m.schreibe(self.z / "zugang.json", falsch)
+                with self.assertRaises(m.Stopp) as fehler:
+                    m.passwort(self.z)
+                self.assertNotIn(self.KENNWORT, str(fehler.exception))
+
+    def test_V4_schluessel_fehlt_falsch_oder_offen(self):
+        self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 0, self.aus)
+        echt = self.schluessel.read_bytes()
+        faelle = {
+            "fehlt": lambda: self.schluessel.unlink(),
+            "anderer": lambda: self.schluessel.write_bytes(b"x" * 32),
+            "zu_kurz": lambda: self.schluessel.write_bytes(b"x" * 31),
+            "offen": lambda: self.schluessel.chmod(0o644),
+        }
+        for name, aendern in faelle.items():
+            with self.subTest(name):
+                self.schluessel.unlink(missing_ok=True)
+                self.schluessel.write_bytes(echt); self.schluessel.chmod(0o600)
+                aendern()
+                with self.assertRaises(m.Stopp):
+                    m.passwort(self.z)
+        self.schluessel.unlink()
+        ziel = self.schluessel.parent / "echt"
+        ziel.write_bytes(echt); ziel.chmod(0o600)
+        self.schluessel.symlink_to(ziel)
+        with self.assertRaises(m.Stopp):
+            m.passwort(self.z)
+
+    def test_V5_testmodus_ohne_schluesselpfad_nie_ins_profil(self):
+        with mock.patch.dict(os.environ, {"ICLOUD_MUSE_SCHLUESSEL": ""}):
+            self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 1, self.aus)
+            self.assertIn("ICLOUD_MUSE_SCHLUESSEL", self.aus)
+        self.assertFalse((self.z / "zugang.json").exists())
+
+    def test_V6_umstellung_scheitert_betrieb_laeuft_weiter(self):
+        self.z.mkdir()
+        m.schreibe(self.z / "zugang.json", {"icloud_app_passwort": self.KENNWORT})
+        blockiert = self.upload / "datei"
+        blockiert.write_text("x")
+        with mock.patch.dict(os.environ, {"ICLOUD_MUSE_SCHLUESSEL": str(blockiert / "unter" / "schluessel")}):
+            fehler = io.StringIO()
+            with contextlib.redirect_stderr(fehler):
+                self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertEqual(m.ZUGANG_ART, "Klartext")
+        self.assertIn("bleibt im Klartext", fehler.getvalue())
+        self.assertNotIn(self.KENNWORT, fehler.getvalue())
 
 
 if __name__ == "__main__":

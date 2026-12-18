@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Offline-Tests für icloud_mail.py gegen einen nachgebauten IMAP-Server auf 127.0.0.1.
 Kein Zugriff auf iCloud, keine echten Mails. Aufruf: python3 test_icloud_mail.py"""
-import contextlib, datetime as dt, hashlib, io, json, os, re, socket, socketserver, sys, tempfile, threading, unittest
+import atexit, contextlib, datetime as dt, hashlib, io, json, os, re, shutil, socket, socketserver, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import icloud_mail as m
+
+
+# Kein Test darf den echten Schlüssel im Benutzerprofil anlegen oder lesen.
+_SCHLUESSEL_TMP = tempfile.mkdtemp(prefix="icloud-schluessel-test-")
+os.environ["ICLOUD_MUSE_SCHLUESSEL"] = os.path.join(_SCHLUESSEL_TMP, "schluessel")
+atexit.register(shutil.rmtree, _SCHLUESSEL_TMP, True)
 
 # Testprofil: entspricht einer typischen einstellungen.json (synthetische Werte).
 TEST_EINSTELLUNGEN = {
@@ -2518,6 +2524,10 @@ class TestVorab(unittest.TestCase):
             p.write_text(json.dumps({"icloud_app_passwort": PW}))
             p.chmod(0o600)
 
+            self.assertEqual(m.passwort(root), PW)
+            # Die Klartext-Datei ist dabei verschlüsselt ersetzt worden und bleibt lesbar.
+            self.assertNotIn(PW, p.read_text())
+            self.assertIn("app_kennwort_verschluesselt", p.read_text())
             self.assertEqual(m.passwort(root), PW)
             alias = root/"alias"
             os.link(p, alias)

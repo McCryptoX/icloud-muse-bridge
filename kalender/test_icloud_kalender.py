@@ -10,6 +10,8 @@ Aufruf: python3 -B -m unittest -q   (im Ordner kalender/)
 """
 from __future__ import annotations
 
+import atexit
+import shutil
 import contextlib
 import email.message
 import io
@@ -28,6 +30,12 @@ from xml.sax.saxutils import escape
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import icloud_kalender as k  # noqa: E402
+
+
+# Kein Test darf den echten Schlüssel im Benutzerprofil anlegen oder lesen.
+_SCHLUESSEL_TMP = tempfile.mkdtemp(prefix="icloud-schluessel-test-")
+os.environ["ICLOUD_MUSE_SCHLUESSEL"] = os.path.join(_SCHLUESSEL_TMP, "schluessel")
+atexit.register(shutil.rmtree, _SCHLUESSEL_TMP, True)
 
 HOST = "https://p42-caldav.icloud.com:443"
 HOME = "/123456/calendars/"
@@ -166,6 +174,7 @@ class Basis(unittest.TestCase):
         self.server = ICloudNachbau()
         server = self.server
         self.patches = [
+            mock.patch.dict(os.environ, {"ICLOUD_MUSE_SCHLUESSEL": str(self.tmp / "schluessel" / "schluessel")}),
             mock.patch.object(k, "ZUGANG", zugang),
             mock.patch.object(k, "CACHE", zustand / "cache.json"),
             mock.patch.object(k, "IDS", zustand / "ids.json"),
@@ -617,6 +626,32 @@ class ZugangPruefbericht(Zugang):
         link.symlink_to(q)
         self.fehler("konfiguration", "zugang", "--einlesen", link)
         self.assertFalse(k.ZUGANG.exists())
+
+
+class ZugangVerschluesselt(Basis):
+    KENNWORT = "abcd-efgh-ijkl-mnop"
+
+    def test_klartext_wird_beim_ersten_lauf_umgestellt(self):
+        self.assertIn(self.KENNWORT, k.ZUGANG.read_text())
+        d = self.ok("verbindung")
+        self.assertTrue(d["zugang_verschluesselt"])
+        text = k.ZUGANG.read_text()
+        self.assertNotIn(self.KENNWORT, text)
+        self.assertNotIn(self.KENNWORT.replace("-", ""), text)
+        self.assertEqual(k.ZUGANG.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(k.zugang_laden(), ("konto@example.invalid", self.KENNWORT))
+        self.assertTrue(self.ok("verbindung")["zugang_verschluesselt"])
+
+    def test_veraenderung_und_fehlender_schluessel(self):
+        self.ok("verbindung")
+        echt = json.loads(k.ZUGANG.read_text())
+        k.ZUGANG.write_text(json.dumps({**echt, "benutzername": "andere@example.invalid"}))
+        d = self.fehler("konfiguration", "verbindung")
+        self.assertNotIn(self.KENNWORT, json.dumps(d))
+        k.ZUGANG.write_text(json.dumps(echt))
+        Path(os.environ["ICLOUD_MUSE_SCHLUESSEL"]).unlink()
+        d = self.fehler("konfiguration", "verbindung")
+        self.assertIn("Schlüssel", d["fehler"] if "fehler" in d else json.dumps(d, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ cd mail && python3.12 -B icloud_mail.py --vorab && python3.12 -B -m unittest -q 
 cd kalender && python3 -B -m unittest -q && cd ..
 ```
 
-**Zugang:** eine Datei `zugang.json` mit `{"apple_id": "…", "app_kennwort": "…"}` anlegen, zippen und mit `zugang --einlesen DATEI` in beide Teile übernehmen. Das ist der einzige Handgriff von Hand.
+**Zugang:** eine Datei `zugang.json` mit `{"apple_id": "…", "app_kennwort": "…"}` anlegen, zippen und mit `zugang --einlesen DATEI` in beide Teile übernehmen. Das ist der einzige Handgriff von Hand. Das Passwort wird verschlüsselt abgelegt, der Schlüssel getrennt in `~/.config/icloud-muse-bridge/`.
 
 **Mail:** Einstellungen mit `python3.12 icloud_mail.py einrichten --fragen` / `--speichern` anlegen (Konto, Name, Sortieren, Zielordner, Schutzlisten), dann `python3.12 icloud_mail.py verbindung`. Alles Weitere: [`mail/BETRIEB.md`](mail/BETRIEB.md).
 

@@ -33,7 +33,7 @@ Sicherheit:
 - Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
   Es wird nie ausgegeben oder protokolliert.
 Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
-import argparse, base64, binascii, contextlib, datetime as dt, email, email.policy, email.utils, fcntl, hashlib, html, http.client
+import argparse, base64, binascii, contextlib, datetime as dt, email, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
 import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, urllib.parse, zipfile, zlib
 from html.parser import HTMLParser
 from pathlib import Path
@@ -41,8 +41,12 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.14"
-AENDERUNGEN = """2026-12-18.14
+VERSION = "2026-12-18.15"
+AENDERUNGEN = """2026-12-18.15
+  App-Passwort in zustand/zugang.json verschlüsselt (HMAC-SHA256-Strom, Prüfsumme, an die Apple-ID
+  gebunden). Schlüssel getrennt in ~/.config/icloud-muse-bridge/schluessel. Klartext-Dateien werden
+  beim ersten Lauf umgestellt. verbindung zeigt die Art des Zugangs.
+2026-12-18.14
   Korrekturen nach externer Prüfung: Zielordner-Kennung vor jedem MOVE und im COPYUID geprüft.
   zurueckholen sperrt Systemordner und die Testmail. Frühere Zielordner auch ohne lokalen Nachweis.
   Umzug-Abschluss prüft die Testmail lesend. Zugangsimport: ohne Symlinks über einen Deskriptor
@@ -282,8 +286,14 @@ def einstellungen_laden(zustand):
         einstellungen_anwenden({"konto": os.environ["ICLOUD_KONTO"]})
 
 
+ZUGANG_ART = "unbekannt"
+
+
 def passwort(zustand):
+    global ZUGANG_ART
     wert = os.environ.get("ICLOUD_APP_PASSWORT", "")
+    klartext = None
+    ZUGANG_ART = "ICLOUD_APP_PASSWORT" if wert else "unbekannt"
     if not wert:
         pfad = zustand / "zugang.json"
         if pfad.is_symlink() or not pfad.is_file():
@@ -295,13 +305,145 @@ def passwort(zustand):
                     or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 4096):
                 raise Stopp("Nur eine eigene reguläre zugang.json ohne weitere Links und mit Rechten 600 ist zulässig.")
             daten = json.load(f)
-            wert = (daten.get("icloud_app_passwort") or daten.get("app_kennwort")) if isinstance(daten, dict) else None
+        if not isinstance(daten, dict):
+            raise Stopp("zugang.json muss ein JSON-Objekt sein.")
+        nutzer = daten.get("apple_id") if isinstance(daten.get("apple_id"), str) else ""
+        if "app_kennwort_verschluesselt" in daten:
+            wert = kennwort_entschluesseln(daten["app_kennwort_verschluesselt"], nutzer, _schluessel(False))
+            ZUGANG_ART = "verschlüsselt"
+        else:
+            wert = daten.get("icloud_app_passwort") or daten.get("app_kennwort")
+            klartext = (pfad, nutzer)
     if not isinstance(wert, str):
         raise Stopp("Ungültiges App-Passwort.")
     wert = re.sub(r"\s", "", wert)
     if not re.fullmatch(r"[A-Za-z0-9-]{16,19}", wert):
         raise Stopp("Erwartet wird ein app-spezifisches Passwort (16 bis 19 Zeichen), nicht das Apple-ID-Kennwort.")
+    if klartext is not None:
+        # Bestehende Klartext-Datei einmalig verschlüsselt ersetzen. Scheitert das, läuft alles weiter wie bisher.
+        pfad, nutzer = klartext
+        try:
+            schreibe(pfad, _zugang_verschluesselt(nutzer, wert))
+            ZUGANG_ART = "verschlüsselt (eben umgestellt)"
+        except (Stopp, OSError) as ex:
+            ZUGANG_ART = "Klartext"
+            print(f"Hinweis: zugang.json bleibt im Klartext ({ex}).", file=sys.stderr)
     return wert
+
+
+def _zugang_verschluesselt(nutzer, kennwort):
+    return {"format": 2, "apple_id": nutzer,
+            "app_kennwort_verschluesselt": kennwort_verschluesseln(kennwort, nutzer, _schluessel(True))}
+
+
+# ---------- App-Passwort verschlüsselt ablegen ----------
+# Schützt vor versehentlichem Anzeigen von zugang.json und vor Kopien von zustand/. Der Schlüssel
+# liegt getrennt davon im Benutzerprofil. Wer beide Dateien lesen kann, kann entschlüsseln.
+_KRYPTO_VERFAHREN = "hmac-sha256-ctr/1"
+_KRYPTO_KONTEXT = b"icloud-muse-bridge/zugang/1\0"
+
+
+def _schluessel_pfad():
+    p = os.environ.get("ICLOUD_MUSE_SCHLUESSEL")
+    if p:
+        return Path(p)
+    if os.environ.get("ICLOUD_MAIL_TESTMODUS") == "1":
+        return None
+    return Path.home() / ".config" / "icloud-muse-bridge" / "schluessel"
+
+
+def _schluessel_lesen(pfad):
+    fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(f.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size != 32):
+            raise Stopp("Schlüsseldatei ungültig (eigene Datei, Rechte 600, genau 32 Byte).")
+        k = f.read(33)
+    if len(k) != 32:
+        raise Stopp("Schlüsseldatei ungültig.")
+    return k
+
+
+def _schluessel(erzeugen):
+    """Schlüssel lesen. Mit erzeugen=True einmalig anlegen; os.link verhindert ein halbes oder doppeltes Anlegen."""
+    pfad = _schluessel_pfad()
+    if pfad is None:
+        raise Stopp("Im Testmodus ist ICLOUD_MUSE_SCHLUESSEL erforderlich.")
+    try:
+        return _schluessel_lesen(pfad)
+    except FileNotFoundError:
+        if not erzeugen:
+            raise Stopp("Schlüssel für die Zugangsdaten fehlt. Zugangsdatei neu hochladen und "
+                             "mit zugang --einlesen übernehmen.") from None
+    except OSError:
+        raise Stopp("Schlüsseldatei nicht lesbar oder ein Symlink.") from None
+    try:
+        pfad.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if pfad.parent.is_symlink():
+            raise Stopp("Schlüsselordner darf kein Symlink sein.")
+        fd, tmp = tempfile.mkstemp(dir=pfad.parent, prefix=".tmp-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(secrets.token_bytes(32))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            try:
+                os.link(tmp, pfad)
+            except FileExistsError:
+                pass  # ein anderer Lauf war schneller, dessen Schlüssel gilt
+        finally:
+            os.unlink(tmp)
+        return _schluessel_lesen(pfad)
+    except OSError:
+        raise Stopp("Schlüsseldatei konnte nicht angelegt werden.") from None
+
+
+def _teilschluessel(k, zweck):
+    return hmac.new(k, _KRYPTO_KONTEXT + zweck, hashlib.sha256).digest()
+
+
+def _schluesselstrom(k, nonce, laenge):
+    strom = bytearray()
+    zaehler = 0
+    while len(strom) < laenge:
+        strom += hmac.new(k, nonce + zaehler.to_bytes(8, "big"), hashlib.sha256).digest()
+        zaehler += 1
+    return bytes(strom[:laenge])
+
+
+def _kennwort_mac(k, nonce, nutzer, geheim):
+    return hmac.new(_teilschluessel(k, b"mac"), nonce + nutzer.encode("utf-8") + b"\0" + geheim,
+                    hashlib.sha256).digest()
+
+
+def kennwort_verschluesseln(kennwort, nutzer, k):
+    nonce = secrets.token_bytes(16)
+    klar = kennwort.encode("utf-8")
+    geheim = bytes(a ^ b for a, b in zip(klar, _schluesselstrom(_teilschluessel(k, b"enc"), nonce, len(klar))))
+    zeichen = lambda b: base64.b64encode(b).decode("ascii")
+    return {"verfahren": _KRYPTO_VERFAHREN, "nonce": zeichen(nonce), "daten": zeichen(geheim),
+            "mac": zeichen(_kennwort_mac(k, nonce, nutzer, geheim))}
+
+
+def kennwort_entschluesseln(v, nutzer, k):
+    try:
+        if not isinstance(v, dict) or v.get("verfahren") != _KRYPTO_VERFAHREN:
+            raise ValueError
+        nonce, geheim, mac = (base64.b64decode(v[x], validate=True) for x in ("nonce", "daten", "mac"))
+        if len(nonce) != 16 or len(mac) != 32 or not 0 < len(geheim) <= 64:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, binascii.Error):
+        raise Stopp("Verschlüsselte Zugangsdaten beschädigt. Zugangsdatei neu hochladen.") from None
+    if not hmac.compare_digest(mac, _kennwort_mac(k, nonce, nutzer, geheim)):
+        raise Stopp("Zugangsdaten passen nicht zum Schlüssel oder wurden verändert. "
+                         "Zugangsdatei neu hochladen.")
+    klar = bytes(a ^ b for a, b in zip(geheim, _schluesselstrom(_teilschluessel(k, b"enc"), nonce, len(geheim))))
+    try:
+        return klar.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Stopp("Verschlüsselte Zugangsdaten beschädigt.") from None
 
 
 # ---------- Zugangsdaten aus einer hochgeladenen Datei (ZIP oder JSON) ----------
@@ -387,8 +529,8 @@ def cmd_zugang(a, z):
         if ziel.is_symlink():
             raise Stopp("zustand/zugang.json darf kein Symlink sein.")
         vorher = ziel.exists()
-        schreibe(ziel, {"apple_id": nutzer, "icloud_app_passwort": kennwort})
-    print(f"Zugang {'ersetzt' if vorher else 'gespeichert'} für {_maskiert(nutzer)}. "
+        schreibe(ziel, _zugang_verschluesselt(nutzer, kennwort))
+    print(f"Zugang verschlüsselt {'ersetzt' if vorher else 'gespeichert'} für {_maskiert(nutzer)}. "
           "Die hochgeladene Datei jetzt löschen.")
     if KONTO in ("", "name@example.invalid"):
         print("Die Mailadresse fragt der Einrichtungsdialog ab, Vorschlag ist dieser Apple-Account.")
@@ -1908,7 +2050,7 @@ def cmd_verbindung(a, z):
                                        else "CAPABILITY") + ". COPYUID bleibt je Transfer Pflicht.")
         else:
             print("WARNUNG: Kein MOVE-Nachweis. Verschieben gesperrt. Selbsttest nur nach Freigabe.")
-        print(f"Anmeldung in Ordnung. {len(o)} Ordner:")
+        print(f"Anmeldung in Ordnung. Zugang: {ZUGANG_ART}. {len(o)} Ordner:")
         for name in sorted(o, key=str.casefold):
             if b"\\noselect" in o[name][1]:
                 continue

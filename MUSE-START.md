@@ -64,7 +64,7 @@ Dann übernimmst du sie, ohne sie zu öffnen oder ihren Inhalt anzuzeigen:
 - **Mail:** `python3.12 -B icloud_mail.py zugang --einlesen PFAD_DER_ZIP`
 - **Kalender:** `python3 -B icloud_kalender.py zugang --einlesen PFAD_DER_ZIP`
 
-Beide prüfen die Datei, legen `zustand/zugang.json` mit Rechten 600 an und zeigen nur den gekürzten Apple-Account. Danach löschst du den Upload. Meldet ein Programm einen Fehler, nennst du ihn und bittest um eine korrigierte Datei. Frag nie nach dem Passwort selbst. Für ein neues App-Passwort läuft derselbe Weg noch einmal.
+Beide prüfen die Datei, legen `zustand/zugang.json` mit Rechten 600 an und zeigen nur den gekürzten Apple-Account. Das Passwort steht darin verschlüsselt. Der Schlüssel liegt in `~/.config/icloud-muse-bridge/schluessel`. Lösch ihn nie, sonst muss der Nutzer die Zugangsdatei neu hochladen. Er schützt vor versehentlichem Anzeigen und vor Kopien von `zustand/`, nicht vor jemandem mit Zugriff auf deine ganze Umgebung. Danach löschst du den Upload. Meldet ein Programm einen Fehler, nennst du ihn und bittest um eine korrigierte Datei. Frag nie nach dem Passwort selbst. Für ein neues App-Passwort läuft derselbe Weg noch einmal.
 
 ## Schritt 5: Dialog Mail
 
