@@ -361,6 +361,64 @@ class Einrichtung(Basis):
 
 
 class Schreiben(Basis):
+    def test_umzug_ohne_put_bestaetigung_behaelt_original(self):
+        for status in (404, 412, 202, 207):
+            with self.subTest(status=status):
+                self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9)))
+                echt = self.server.anfrage
+
+                def antwort(sitzung, methode, *a, **kw):
+                    if methode == "PUT":
+                        return status, "", b""
+                    return echt(sitzung, methode, *a, **kw)
+                with mock.patch.object(self.server, "anfrage", antwort):
+                    code, _ = self.lauf("verschieben", "--kalender", "Privat", "--id", "A",
+                                        "--in-kalender", "Arbeit")
+                self.assertIn(HOST + HOME + "home/A.ics", self.server.res)
+                self.assertNotEqual(code, 0)
+
+    def test_umzug_ziel_vor_delete_noch_vorhanden(self):
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9)))
+        echt = self.server.anfrage
+
+        def anderer_client(sitzung, methode, url, *a, **kw):
+            ergebnis = echt(sitzung, methode, url, *a, **kw)
+            if methode == "PUT":
+                del self.server.res[url]
+            return ergebnis
+        with mock.patch.object(self.server, "anfrage", anderer_client):
+            code, _ = self.lauf("verschieben", "--kalender", "Privat", "--id", "A",
+                                "--in-kalender", "Arbeit")
+        self.assertIn(HOST + HOME + "home/A.ics", self.server.res)
+        self.assertNotEqual(code, 0)
+
+    def test_umzug_abbruch_vor_delete_keine_zweite_kopie(self):
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9)))
+        echt = self.server.anfrage
+
+        def abbruch(sitzung, methode, *a, **kw):
+            if methode == "DELETE":
+                raise k.Fehler("Abbruch", "netzwerk")
+            return echt(sitzung, methode, *a, **kw)
+        args = ("verschieben", "--kalender", "Privat", "--id", "A", "--in-kalender", "Arbeit")
+        with mock.patch.object(self.server, "anfrage", abbruch):
+            self.assertNotEqual(self.lauf(*args)[0], 0)
+        self.assertEqual(len(self.server.res), 2)
+        self.assertNotEqual(self.lauf(*args)[0], 0)
+        self.assertEqual(len(self.server.res), 2)
+        self.assertIn(HOST + HOME + "home/A.ics", self.server.res)
+
+    def test_loeschen_kein_erfolg_bei_unklarer_antwort(self):
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9)))
+        echt = self.server.anfrage
+
+        def unklar(sitzung, methode, *a, **kw):
+            if methode == "DELETE":
+                return 412, "", b""
+            return echt(sitzung, methode, *a, **kw)
+        with mock.patch.object(self.server, "anfrage", unklar):
+            self.assertNotEqual(self.lauf("loeschen", "--kalender", "Privat", "--id", "A")[0], 0)
+
     def neu(self, *extra):
         return self.ok("anlegen", "--kalender", "Privat", "--titel", "TEST", "--datum", "uebermorgen",
                        "--von", "06:10", "--dauer", "20", "--ort", "Test; Raum 1, EG", *extra)

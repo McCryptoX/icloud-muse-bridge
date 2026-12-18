@@ -95,7 +95,7 @@ SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
 VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
 EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
@@ -697,8 +697,7 @@ class Sitzung:
                                  "anmeldung", 401)
                 if (e.code in (404, 412) and methode in ("PUT", "DELETE")
                         and not wiederholung_frei):
-                    # Zweiter Versuch: Der erste kam doch an, nur die Antwort
-                    # ging verloren -> Aufrufer wertet das als Erfolg.
+                    # Erster Versuch ungewiss. Status für die strikte Schreibprüfung erhalten.
                     return e.code, "", b""
                 if e.code == 429 or e.code >= 500:
                     stoerung = Fehler(f"iCloud voruebergehend nicht verfuegbar "
@@ -1333,6 +1332,14 @@ def _nur_ein_termin(ics: str, kal: str) -> dict:
     return termine[0]
 
 
+def _schreiben(sitzung, methode, url, koerper=None, *, kopf):
+    """Auch nach einem Wiederholungsversuch ist nur eine eindeutige Bestätigung gültig."""
+    status, _, _ = sitzung.anfrage(methode, url, koerper, kopf=kopf)
+    if status not in ((200, 201, 204) if methode == "PUT" else (200, 204)):
+        raise Fehler(f"{methode} nicht eindeutig bestaetigt (HTTP {status}). "
+                     "Vor jeder weiteren Aktion Kalender pruefen.", "konflikt")
+
+
 def _schreibfehler(e: Fehler, kal: str) -> Fehler:
     if e.code == 412:
         return Fehler("Termin wurde zwischenzeitlich geaendert. Bitte neu lesen.",
@@ -1394,7 +1401,10 @@ def _aendern(sitzung: Sitzung, benutzer: str, args) -> dict:
         neue_url = url
         if ziel != kal:
             # Anderer Kalender: als neuer Termin anlegen, dann Original loeschen
-            neue_uid = str(uuid.uuid4()).upper()
+            # Gleiche Quelle und gleiches Ziel ergeben auch nach Abbruch dieselbe
+            # Adresse. If-None-Match verhindert dann eine zweite Zielkopie.
+            bindung = json.dumps([_konto_kennung(benutzer), kal, uid, ziel])
+            neue_uid = str(uuid.uuid5(uuid.NAMESPACE_URL, bindung)).upper()
             entfernen.add("UID")
             neu.insert(0, f"UID:{neue_uid}")
         neues_ics = _ics_umschreiben(ics, entfernen, neu)
@@ -1405,25 +1415,30 @@ def _aendern(sitzung: Sitzung, benutzer: str, args) -> dict:
 
         try:
             if ziel == kal:
-                sitzung.anfrage("PUT", url, neues_ics.encode("utf-8"), kopf={
+                _schreiben(sitzung, "PUT", url, neues_ics.encode("utf-8"), kopf={
                     "If-Match": etag, "Content-Type": "text/calendar; charset=utf-8"})
             else:
                 basis = nach_name[ziel]["url"].rstrip("/") + "/"
                 neue_url = urljoin(basis, f"{neue_uid}.ics")
                 ids_merken(benutzer, {neue_uid: {"kalender": ziel, "href": neue_url}})
-                sitzung.anfrage("PUT", neue_url,
+                _schreiben(sitzung, "PUT", neue_url,
                                 neues_ics.encode("utf-8"), kopf={
                                     "If-None-Match": "*",
                                     "Content-Type": "text/calendar; charset=utf-8"})
         except Fehler as e:
             raise _schreibfehler(e, ziel) from None
         if ziel != kal:
+            kopie = _multiget_suchen(sitzung, nach_name[ziel], [neue_url], neue_uid)
+            if (not kopie or kopie[0] != neue_url or not kopie[1]
+                    or _entfalten(kopie[2]) != _entfalten(neues_ics)):
+                raise Fehler("Zielkopie fehlt oder weicht ab. Original bleibt erhalten. "
+                             "Beide Kalender pruefen.", "konflikt")
             try:
-                sitzung.anfrage("DELETE", url, kopf={"If-Match": etag})
+                _schreiben(sitzung, "DELETE", url, kopf={"If-Match": etag})
             except Fehler as e:
-                raise Fehler(f"Termin wurde nach '{ziel}' kopiert, das Original in "
-                             f"'{kal}' konnte aber nicht geloescht werden ({e}). "
-                             "Bitte Original manuell loeschen.", e.art) from None
+                raise Fehler(f"Termin wurde nach '{ziel}' kopiert. "
+                             f"Loeschstatus in '{kal}' ist unklar ({e}). "
+                             "Beide Kalender pruefen. Nicht blind wiederholen.", "konflikt") from None
         if ziel != kal:
             ids_merken(benutzer, {uid: None})
         return {"geaendert": True, **ergebnis}
@@ -1446,7 +1461,7 @@ def _loeschen(sitzung: Sitzung, benutzer: str, args) -> dict:
         if args.probe:
             return {"probe": True, "geloescht": False, "termin": termin}
         try:
-            sitzung.anfrage("DELETE", url, kopf={"If-Match": etag})
+            _schreiben(sitzung, "DELETE", url, kopf={"If-Match": etag})
         except Fehler as e:
             raise _schreibfehler(e, kal) from None
         ids_merken(benutzer, {uid: None})
@@ -1658,8 +1673,7 @@ def _anlegen(sitzung: Sitzung, benutzer: str, args) -> dict:
         basis = k["url"] if k["url"].endswith("/") else k["url"] + "/"
         neue_url = urljoin(basis, f"{uid}.ics")
         try:
-            sitzung.anfrage(
-                "PUT", neue_url, ics.encode("utf-8"),
+            _schreiben(sitzung, "PUT", neue_url, ics.encode("utf-8"),
                 kopf={"If-None-Match": "*",
                       "Content-Type": "text/calendar; charset=utf-8"})
         except Fehler as e:
