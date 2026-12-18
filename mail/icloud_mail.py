@@ -36,13 +36,21 @@ Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere C
 import argparse, base64, binascii, contextlib, datetime as dt, email, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
 import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, urllib.parse, zipfile, zlib
 from html.parser import HTMLParser
+from time import sleep as _schlafen
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.15"
-AENDERUNGEN = """2026-12-18.15
+VERSION = "2026-12-18.16"
+AENDERUNGEN = """2026-12-18.16
+  Korrekturen nach zwei externen Prüfungen von .15: Prüfsumme mit Längenangaben (Verfahren /2, /1 wird
+  umgestellt). zugang.json wird streng gelesen (kein Misch- oder Fremdformat). Adresse mit einem
+  Passwort wird verworfen und nie vorgeschlagen. Schlüsselordner ohne Symlink, eigener Besitzer, 700.
+  Schlüssel nie neben zugang.json. Import und Umstellung unter gemeinsamer Sperre. Testmail auch am
+  Inhalt erkannt. Umzug-Abschluss prüft Löschmarkierung und Kopie im alten Ordner, --anlegen erst
+  nach der Wiederaufnahme. Zielordner-Kennung per STATUS direkt vor jedem MOVE. LZMA-ZIP ohne Traceback.
+2026-12-18.15
   App-Passwort in zustand/zugang.json verschlüsselt (HMAC-SHA256-Strom, Prüfsumme, an die Apple-ID
   gebunden). Schlüssel getrennt in ~/.config/icloud-muse-bridge/schluessel. Klartext-Dateien werden
   beim ersten Lauf umgestellt. verbindung zeigt die Art des Zugangs.
@@ -191,6 +199,10 @@ class Stopp(Exception):
     pass
 
 
+class ZielErsetzt(Stopp):
+    """Zielordner zwischen Prüfung und MOVE ersetzt. Beendet den ganzen Lauf."""
+
+
 # ---------- Dateien ----------
 def lade(pfad, ersatz):
     if pfad.is_symlink():
@@ -289,49 +301,83 @@ def einstellungen_laden(zustand):
 ZUGANG_ART = "unbekannt"
 
 
+def _zf(text):
+    return Stopp(text)
+
+
+def _zugang_roh(pfad):
+    """zugang.json ohne Symlink über einen Deskriptor lesen: eigene reguläre Datei, 600, ein Link, höchstens 4 KiB."""
+    if pfad.parent.is_symlink() or pfad.is_symlink() or not pfad.is_file():
+        raise Stopp("Kein App-Passwort. Zugangsdatei hochladen und mit zugang --einlesen übernehmen "
+                    "(oder ICLOUD_APP_PASSWORT setzen).")
+    with os.fdopen(os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        info = os.fstat(f.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 4096):
+            raise Stopp("Nur eine eigene reguläre zugang.json ohne weitere Links und mit Rechten 600 ist zulässig.")
+        return f.read(4097)
+
+
 def passwort(zustand):
     global ZUGANG_ART
     wert = os.environ.get("ICLOUD_APP_PASSWORT", "")
-    klartext = None
-    ZUGANG_ART = "ICLOUD_APP_PASSWORT" if wert else "unbekannt"
-    if not wert:
-        pfad = zustand / "zugang.json"
-        if pfad.is_symlink() or not pfad.is_file():
-            raise Stopp("Kein App-Passwort. Zugangsdatei hochladen und mit zugang --einlesen übernehmen "
-                        "(oder ICLOUD_APP_PASSWORT setzen).")
-        with os.fdopen(os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
-            info = os.fstat(f.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 4096):
-                raise Stopp("Nur eine eigene reguläre zugang.json ohne weitere Links und mit Rechten 600 ist zulässig.")
-            daten = json.load(f)
-        if not isinstance(daten, dict):
-            raise Stopp("zugang.json muss ein JSON-Objekt sein.")
-        nutzer = daten.get("apple_id") if isinstance(daten.get("apple_id"), str) else ""
-        if "app_kennwort_verschluesselt" in daten:
-            wert = kennwort_entschluesseln(daten["app_kennwort_verschluesselt"], nutzer, _schluessel(False))
-            ZUGANG_ART = "verschlüsselt"
-        else:
-            wert = daten.get("icloud_app_passwort") or daten.get("app_kennwort")
-            klartext = (pfad, nutzer)
-    if not isinstance(wert, str):
-        raise Stopp("Ungültiges App-Passwort.")
-    wert = re.sub(r"\s", "", wert)
-    if not re.fullmatch(r"[A-Za-z0-9-]{16,19}", wert):
-        raise Stopp("Erwartet wird ein app-spezifisches Passwort (16 bis 19 Zeichen), nicht das Apple-ID-Kennwort.")
-    if klartext is not None:
-        # Bestehende Klartext-Datei einmalig verschlüsselt ersetzen. Scheitert das, läuft alles weiter wie bisher.
-        pfad, nutzer = klartext
-        try:
-            schreibe(pfad, _zugang_verschluesselt(nutzer, wert))
-            ZUGANG_ART = "verschlüsselt (eben umgestellt)"
-        except (Stopp, OSError) as ex:
-            ZUGANG_ART = "Klartext"
-            print(f"Hinweis: zugang.json bleibt im Klartext ({ex}).", file=sys.stderr)
+    if wert:
+        # Hat Vorrang; eine vorhandene zugang.json wird dann weder gelesen noch umgestellt.
+        ZUGANG_ART = "ICLOUD_APP_PASSWORT"
+        wert = re.sub(r"\s", "", wert)
+        if not _APP_KENNWORT.fullmatch(wert):
+            raise Stopp("Erwartet wird ein app-spezifisches Passwort (16 bis 19 Zeichen), nicht das Apple-ID-Kennwort.")
+        return wert
+    ZUGANG_ART = "unbekannt"
+    pfad = zustand / "zugang.json"
+    roh = _zugang_roh(pfad)
+    try:
+        daten = json.loads(roh.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Stopp("zugang.json ist kein gültiges JSON.") from None
+    nutzer, wert, neu = _zugang_auswerten(daten, lambda: _schluessel(False))
+    klartext = "app_kennwort_verschluesselt" not in daten
+    ZUGANG_ART = "Klartext" if klartext else "verschlüsselt"
+    if neu:
+        _zugang_umstellen(pfad, roh, nutzer, wert, klartext)
     return wert
 
 
-def _zugang_verschluesselt(nutzer, kennwort):
+def _zugang_umstellen(pfad, roh, nutzer, kennwort, klartext):
+    """Klartext, Verfahren /1 oder eine Adresse mit Passwort einmalig neu verschlüsselt schreiben.
+
+    Nur unter der Zugangssperre und nur, wenn die Datei seit dem Lesen unverändert ist (sonst gilt der
+    neuere Import). Scheitert das, läuft alles weiter wie bisher.
+    """
+    global ZUGANG_ART
+    try:
+        with _zugang_sperre(pfad.parent):
+            if _zugang_roh(pfad) != roh:
+                ZUGANG_ART = "verschlüsselt (inzwischen neu eingelesen)"
+                return
+            neu = json.dumps(_zugang_verschluesselt(nutzer, kennwort, pfad), ensure_ascii=False, indent=1)
+            if len(neu.encode("utf-8")) > 4096:
+                raise Stopp("verschlüsselte Fassung wäre größer als 4 KiB")
+            schreibe(pfad, neu)
+        ZUGANG_ART = "verschlüsselt (eben umgestellt)"
+    except (Stopp, OSError) as ex:
+        try:
+            ersetzt = _zugang_roh(pfad) != roh
+        except (Stopp, OSError):
+            ersetzt = False
+        if ersetzt:
+            # Datei ist schon ersetzt, nur ein späterer Schritt (z. B. Verzeichnis-Sync) scheiterte.
+            ZUGANG_ART = "verschlüsselt (eben umgestellt)"
+        elif klartext:
+            ZUGANG_ART = "Klartext"
+            print(f"Hinweis: zugang.json bleibt im Klartext ({ex}).", file=sys.stderr)
+        else:
+            print(f"Hinweis: zugang.json nicht neu verschlüsselt ({ex}).", file=sys.stderr)
+
+
+def _zugang_verschluesselt(nutzer, kennwort, ziel=None):
+    if ziel is not None:
+        _schluessel_getrennt(ziel)
     return {"format": 2, "apple_id": nutzer,
             "app_kennwort_verschluesselt": kennwort_verschluesseln(kennwort, nutzer, _schluessel(True))}
 
@@ -339,8 +385,11 @@ def _zugang_verschluesselt(nutzer, kennwort):
 # ---------- App-Passwort verschlüsselt ablegen ----------
 # Schützt vor versehentlichem Anzeigen von zugang.json und vor Kopien von zustand/. Der Schlüssel
 # liegt getrennt davon im Benutzerprofil. Wer beide Dateien lesen kann, kann entschlüsseln.
-_KRYPTO_VERFAHREN = "hmac-sha256-ctr/1"
+_KRYPTO_VERFAHREN = "hmac-sha256-ctr/2"
+_KRYPTO_VERFAHREN_ALT = "hmac-sha256-ctr/1"  # nur noch lesen; wird beim nächsten Lauf auf /2 umgestellt
 _KRYPTO_KONTEXT = b"icloud-muse-bridge/zugang/1\0"
+_APP_KENNWORT = re.compile(r"[A-Za-z0-9-]{16,19}")
+_ADRESSE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
 def _schluessel_pfad():
@@ -352,16 +401,41 @@ def _schluessel_pfad():
     return Path.home() / ".config" / "icloud-muse-bridge" / "schluessel"
 
 
-def _schluessel_lesen(pfad):
-    fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def _schluesselordner(pfad, anlegen):
+    """Ordner der Schlüsseldatei ohne Symlink öffnen. Nur ein eigener Ordner; offene Rechte werden auf 700 gesetzt."""
+    if anlegen:
+        try:
+            pfad.parent.mkdir(mode=0o700, parents=True)
+        except FileExistsError:
+            pass
+    try:
+        dfd = os.open(pfad.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise _zf("Schlüsselordner ist ein Symlink oder nicht lesbar.") from None
+    try:
+        info = os.fstat(dfd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise _zf("Schlüsselordner gehört nicht diesem Benutzer.")
+        if info.st_mode & 0o077:
+            os.fchmod(dfd, 0o700)
+    except BaseException:
+        os.close(dfd)
+        raise
+    return dfd
+
+
+def _schluessel_lesen(dfd, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(f.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_mode & 0o077 or info.st_size != 32):
-            raise Stopp("Schlüsseldatei ungültig (eigene Datei, Rechte 600, genau 32 Byte).")
+            raise _zf("Schlüsseldatei ungültig (eigene Datei, Rechte 600, genau 32 Byte).")
         k = f.read(33)
     if len(k) != 32:
-        raise Stopp("Schlüsseldatei ungültig.")
+        raise _zf("Schlüsseldatei ungültig.")
     return k
 
 
@@ -369,35 +443,54 @@ def _schluessel(erzeugen):
     """Schlüssel lesen. Mit erzeugen=True einmalig anlegen; os.link verhindert ein halbes oder doppeltes Anlegen."""
     pfad = _schluessel_pfad()
     if pfad is None:
-        raise Stopp("Im Testmodus ist ICLOUD_MUSE_SCHLUESSEL erforderlich.")
+        raise _zf("Im Testmodus ist ICLOUD_MUSE_SCHLUESSEL erforderlich.")
+    fehlt = ("Schlüssel für die Zugangsdaten fehlt. Zugangsdatei neu hochladen und "
+             "mit zugang --einlesen übernehmen.")
     try:
-        return _schluessel_lesen(pfad)
+        dfd = _schluesselordner(pfad, erzeugen)
     except FileNotFoundError:
-        if not erzeugen:
-            raise Stopp("Schlüssel für die Zugangsdaten fehlt. Zugangsdatei neu hochladen und "
-                             "mit zugang --einlesen übernehmen.") from None
+        raise _zf(fehlt) from None
     except OSError:
-        raise Stopp("Schlüsseldatei nicht lesbar oder ein Symlink.") from None
+        raise _zf("Schlüsselordner konnte nicht angelegt werden.") from None
     try:
-        pfad.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if pfad.parent.is_symlink():
-            raise Stopp("Schlüsselordner darf kein Symlink sein.")
-        fd, tmp = tempfile.mkstemp(dir=pfad.parent, prefix=".tmp-")
         try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(secrets.token_bytes(32))
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp, 0o600)
+            return _schluessel_lesen(dfd, pfad.name)
+        except FileNotFoundError:
+            if not erzeugen:
+                raise _zf(fehlt) from None
+        except OSError:
+            raise _zf("Schlüsseldatei nicht lesbar oder ein Symlink.") from None
+        try:
+            tmp = ".tmp-" + secrets.token_hex(8)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
             try:
-                os.link(tmp, pfad)
-            except FileExistsError:
-                pass  # ein anderer Lauf war schneller, dessen Schlüssel gilt
-        finally:
-            os.unlink(tmp)
-        return _schluessel_lesen(pfad)
-    except OSError:
-        raise Stopp("Schlüsseldatei konnte nicht angelegt werden.") from None
+                with os.fdopen(fd, "wb") as f:
+                    f.write(secrets.token_bytes(32))
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.link(tmp, pfad.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except FileExistsError:
+                    pass  # ein anderer Lauf war schneller, dessen Schlüssel gilt
+            finally:
+                os.unlink(tmp, dir_fd=dfd)
+            os.fsync(dfd)
+            return _schluessel_lesen(dfd, pfad.name)
+        except OSError:
+            raise _zf("Schlüsseldatei konnte nicht angelegt werden.") from None
+    finally:
+        os.close(dfd)
+
+
+def _schluessel_getrennt(ziel):
+    """Der Schlüssel darf nie die Zugangsdatei sein oder neben ihr liegen (sonst überschreibt ein Import ihn)."""
+    p = _schluessel_pfad()
+    if p is None:
+        return
+    k, z = os.path.realpath(p), os.path.realpath(ziel)
+    if k == z or os.path.dirname(k) == os.path.dirname(z):
+        raise _zf("Der Schlüssel darf nicht im Ordner der Zugangsdaten liegen. ICLOUD_MUSE_SCHLUESSEL prüfen. "
+                  "Nichts geändert.")
 
 
 def _teilschluessel(k, zweck):
@@ -413,9 +506,13 @@ def _schluesselstrom(k, nonce, laenge):
     return bytes(strom[:laenge])
 
 
-def _kennwort_mac(k, nonce, nutzer, geheim):
-    return hmac.new(_teilschluessel(k, b"mac"), nonce + nutzer.encode("utf-8") + b"\0" + geheim,
-                    hashlib.sha256).digest()
+def _kennwort_mac(k, nonce, nutzer, geheim, verfahren=_KRYPTO_VERFAHREN):
+    n = nutzer.encode("utf-8")
+    if verfahren == _KRYPTO_VERFAHREN_ALT:
+        return hmac.new(_teilschluessel(k, b"mac"), nonce + n + b"\0" + geheim, hashlib.sha256).digest()
+    # /2: Felder mit Längenangabe, damit sich Apple-ID und Geheimtext nicht gegeneinander verschieben lassen.
+    inhalt = nonce + len(n).to_bytes(4, "big") + n + len(geheim).to_bytes(4, "big") + geheim
+    return hmac.new(_teilschluessel(k, b"mac/2"), inhalt, hashlib.sha256).digest()
 
 
 def kennwort_verschluesseln(kennwort, nutzer, k):
@@ -429,26 +526,104 @@ def kennwort_verschluesseln(kennwort, nutzer, k):
 
 def kennwort_entschluesseln(v, nutzer, k):
     try:
-        if not isinstance(v, dict) or v.get("verfahren") != _KRYPTO_VERFAHREN:
+        if (not isinstance(v, dict) or set(v) != {"verfahren", "nonce", "daten", "mac"}
+                or v["verfahren"] not in (_KRYPTO_VERFAHREN, _KRYPTO_VERFAHREN_ALT)):
             raise ValueError
         nonce, geheim, mac = (base64.b64decode(v[x], validate=True) for x in ("nonce", "daten", "mac"))
         if len(nonce) != 16 or len(mac) != 32 or not 0 < len(geheim) <= 64:
             raise ValueError
     except (KeyError, TypeError, ValueError, binascii.Error):
-        raise Stopp("Verschlüsselte Zugangsdaten beschädigt. Zugangsdatei neu hochladen.") from None
-    if not hmac.compare_digest(mac, _kennwort_mac(k, nonce, nutzer, geheim)):
-        raise Stopp("Zugangsdaten passen nicht zum Schlüssel oder wurden verändert. "
-                         "Zugangsdatei neu hochladen.")
+        raise _zf("Verschlüsselte Zugangsdaten beschädigt. Zugangsdatei neu hochladen.") from None
+    if not hmac.compare_digest(mac, _kennwort_mac(k, nonce, nutzer, geheim, v["verfahren"])):
+        raise _zf("Zugangsdaten passen nicht zum Schlüssel oder wurden verändert. "
+                  "Zugangsdatei neu hochladen.")
     klar = bytes(a ^ b for a, b in zip(geheim, _schluesselstrom(_teilschluessel(k, b"enc"), nonce, len(geheim))))
     try:
         return klar.decode("utf-8")
     except UnicodeDecodeError:
-        raise Stopp("Verschlüsselte Zugangsdaten beschädigt.") from None
+        raise _zf("Verschlüsselte Zugangsdaten beschädigt.") from None
 
 
 # ---------- Zugangsdaten aus einer hochgeladenen Datei (ZIP oder JSON) ----------
 _ZUGANG_NUTZER = ("apple_id", "benutzername", "konto")
 _ZUGANG_KENNWORT = ("app_kennwort", "icloud_app_passwort")
+_ZUGANG_ALLE_KENNWOERTER = (*_ZUGANG_KENNWORT, "app_kennwort_mail", "app_kennwort_kalender")
+try:
+    import lzma as _lzma
+    _ZIP_FEHLER = (_lzma.LZMAError,)
+except ImportError:
+    _ZIP_FEHLER = ()
+
+
+def _ohne_trenner(text):
+    return re.sub(r"[\s-]", "", text).casefold()
+
+
+def _adresse_mit_kennwort(nutzer, daten, kennwort):
+    """True, wenn die Adresse das gewählte oder irgendein anderes Passwort aus der Datei enthält."""
+    n = _ohne_trenner(nutzer)
+    for w in (kennwort, *(daten.get(feld) for feld in _ZUGANG_ALLE_KENNWOERTER)):
+        if isinstance(w, str) and len(_ohne_trenner(w)) >= 12 and _ohne_trenner(w) in n:
+            return True
+    return False
+
+
+def _nutzer_gueltig(nutzer):
+    return (isinstance(nutzer, str) and len(nutzer) <= 254 and nutzer.isprintable()
+            and (nutzer == "" or _ADRESSE.fullmatch(nutzer) is not None))
+
+
+def _zugang_auswerten(daten, schluessel):
+    """Gespeicherte zugang.json prüfen. Liefert (Apple-ID, Passwort, neu_schreiben).
+
+    Format 2 nur genau so, wie das Programm es schreibt. Klartext (Altformat) nur ohne Formatfeld.
+    Enthält die Adresse ein Passwort, wird sie verworfen (leer) und die Datei neu geschrieben.
+    """
+    if not isinstance(daten, dict):
+        raise _zf("zugang.json muss ein JSON-Objekt sein.")
+    felder = [x for x in _ZUGANG_NUTZER if x in daten]
+    if "format" in daten or "app_kennwort_verschluesselt" in daten:
+        if (type(daten.get("format")) is not int or daten["format"] != 2 or len(felder) != 1
+                or set(daten) != {"format", felder[0], "app_kennwort_verschluesselt"}
+                or not _nutzer_gueltig(daten[felder[0]])):
+            raise _zf("zugang.json hat ein unbekanntes oder gemischtes Format. Zugangsdatei neu hochladen.")
+        nutzer = daten[felder[0]]
+        v = daten["app_kennwort_verschluesselt"]
+        kennwort = kennwort_entschluesseln(v, nutzer, schluessel())
+        neu = v["verfahren"] != _KRYPTO_VERFAHREN
+        pruefen = {}
+    else:
+        nutzer = next((daten[x].strip() for x in _ZUGANG_NUTZER if isinstance(daten.get(x), str) and daten[x].strip()), "")
+        kennwort = next((daten[x] for x in _ZUGANG_KENNWORT if daten.get(x)), None)
+        if not isinstance(kennwort, str):
+            raise _zf("zugang.json enthält kein App-Passwort. Zugangsdatei neu hochladen.")
+        neu, pruefen = True, daten
+    kennwort = re.sub(r"\s", "", kennwort)
+    if not _APP_KENNWORT.fullmatch(kennwort):
+        raise _zf("Erwartet wird ein app-spezifisches Passwort (16 bis 19 Zeichen), nicht das Apple-ID-Kennwort.")
+    if _adresse_mit_kennwort(nutzer, pruefen, kennwort):
+        nutzer, neu = "", True
+    elif not _nutzer_gueltig(nutzer):
+        nutzer, neu = "", True
+    return nutzer, kennwort, neu
+
+
+@contextlib.contextmanager
+def _zugang_sperre(ordner):
+    """Import und Umstellung von zugang.json nie gleichzeitig (wartet bis zu 10 s)."""
+    fd = os.open(ordner / ".zugang.sperre", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        for _ in range(200):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                _schlafen(0.05)
+        else:
+            raise _zf("Zugangsdaten werden gerade von einem anderen Lauf geändert. Später erneut. Nichts geändert.")
+        yield
+    finally:
+        os.close(fd)
 
 
 def _zugang_upload_lesen(pfad, eigenes_kennwort):
@@ -460,14 +635,14 @@ def _zugang_upload_lesen(pfad, eigenes_kennwort):
     try:
         fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
-        raise Stopp("Upload fehlt, ist ein Symlink oder nicht lesbar.") from None
+        raise _zf("Upload fehlt, ist ein Symlink oder nicht lesbar.") from None
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
-            raise Stopp("Upload ist keine reguläre Datei oder zu groß.")
+            raise _zf("Upload ist keine reguläre Datei oder zu groß.")
         roh = f.read(65537)
     if len(roh) > 65536:
-        raise Stopp("Upload ist zu groß.")
+        raise _zf("Upload ist zu groß.")
     if roh[:4] == b"PK\x03\x04":
         try:
             with zipfile.ZipFile(io.BytesIO(roh)) as zf:
@@ -475,32 +650,33 @@ def _zugang_upload_lesen(pfad, eigenes_kennwort):
                          and not (i.filename.startswith("__MACOSX/") and Path(i.filename).name.startswith("._"))
                          and Path(i.filename).name != ".DS_Store"]
                 if len(teile) != 1 or not teile[0].filename.lower().endswith(".json"):
-                    raise Stopp("Die ZIP muss genau eine JSON-Datei enthalten.")
+                    raise _zf("Die ZIP muss genau eine JSON-Datei enthalten.")
                 eintrag = teile[0]
                 if eintrag.flag_bits & 0x1:
-                    raise Stopp("Verschlüsselte ZIP wird nicht unterstützt.")
+                    raise _zf("Verschlüsselte ZIP wird nicht unterstützt.")
                 if eintrag.file_size > 4096 or ".." in Path(eintrag.filename).parts:
-                    raise Stopp("Die JSON-Datei in der ZIP ist ungültig.")
+                    raise _zf("Die JSON-Datei in der ZIP ist ungültig.")
                 roh = zf.read(eintrag)
-        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError, ValueError, OSError):
-            raise Stopp("ZIP nicht lesbar.") from None
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError, ValueError, OSError,
+                *_ZIP_FEHLER):
+            raise _zf("ZIP nicht lesbar.") from None
     try:
         daten = json.loads(roh.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
-        raise Stopp("Zugangsdatei ist kein gültiges JSON.") from None
+        raise _zf("Zugangsdatei ist kein gültiges JSON.") from None
     if not isinstance(daten, dict):
-        raise Stopp("Zugangsdatei muss ein JSON-Objekt sein.")
+        raise _zf("Zugangsdatei muss ein JSON-Objekt sein.")
     nutzer = next((daten[x] for x in _ZUGANG_NUTZER if daten.get(x)), "")
     kennwort = next((daten[x] for x in (eigenes_kennwort, *_ZUGANG_KENNWORT) if daten.get(x)), "")
     nutzer = nutzer.strip() if isinstance(nutzer, str) else ""
-    if len(nutzer) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", nutzer):
-        raise Stopp("apple_id fehlt oder ist keine Mailadresse.")
+    if not nutzer or not _nutzer_gueltig(nutzer):
+        raise _zf("apple_id fehlt oder ist keine Mailadresse.")
     kennwort = re.sub(r"\s", "", kennwort) if isinstance(kennwort, str) else ""
-    if not re.fullmatch(r"[A-Za-z0-9-]{16,19}", kennwort):
-        raise Stopp("app_kennwort fehlt oder ist kein app-spezifisches Passwort "
+    if not _APP_KENNWORT.fullmatch(kennwort):
+        raise _zf("app_kennwort fehlt oder ist kein app-spezifisches Passwort "
                   "(16 Zeichen, oft xxxx-xxxx-xxxx-xxxx). Nie das Apple-Passwort verwenden.")
-    if kennwort.replace("-", "").casefold() in nutzer.replace("-", "").casefold():
-        raise Stopp("apple_id enthält das Passwort. Datei prüfen und neu hochladen.")
+    if _adresse_mit_kennwort(nutzer, daten, kennwort):
+        raise _zf("apple_id enthält ein Passwort. Datei prüfen und neu hochladen.")
     return nutzer, kennwort
 
 
@@ -512,24 +688,28 @@ def _maskiert(adresse):
 
 
 def _zugang_konto(z):
-    """Nur den Apple-Account aus zustand/zugang.json, als Vorschlag für die Kontofrage."""
+    """Nur den Apple-Account aus zustand/zugang.json, als Vorschlag für die Kontofrage.
+
+    Dieselben Prüfungen wie beim Anmelden (bei Format 2 samt Prüfsumme), ohne die Datei zu ändern.
+    Bei jedem Zweifel kein Vorschlag.
+    """
     try:
-        d = json.loads((z / "zugang.json").read_text(encoding="utf-8"))
-        wert = next((d[k] for k in _ZUGANG_NUTZER if isinstance(d.get(k), str) and d[k]), "")
-        return wert.strip() if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", wert.strip()) else ""
-    except (OSError, ValueError, AttributeError):
+        roh = _zugang_roh(z / "zugang.json")
+        nutzer, _, _ = _zugang_auswerten(json.loads(roh.decode("utf-8")), lambda: _schluessel(False))
+    except (Stopp, OSError, ValueError):
         return ""
+    return nutzer if _ADRESSE.fullmatch(nutzer) else ""
 
 
 def cmd_zugang(a, z):
     """Zugangsdaten aus der hochgeladenen Datei nach zustand/zugang.json (600). Gibt nie das Passwort aus."""
     nutzer, kennwort = _zugang_upload_lesen(a.einlesen, "app_kennwort_mail")
-    with sperre(z):
+    with sperre(z), _zugang_sperre(z):
         ziel = z / "zugang.json"
         if ziel.is_symlink():
             raise Stopp("zustand/zugang.json darf kein Symlink sein.")
         vorher = ziel.exists()
-        schreibe(ziel, _zugang_verschluesselt(nutzer, kennwort))
+        schreibe(ziel, _zugang_verschluesselt(nutzer, kennwort, ziel))
     print(f"Zugang verschlüsselt {'ersetzt' if vorher else 'gespeichert'} für {_maskiert(nutzer)}. "
           "Die hochgeladene Datei jetzt löschen.")
     if KONTO in ("", "name@example.invalid"):
@@ -1155,6 +1335,15 @@ def pruefe_ordner(o, target):
         if flags & {b"\\noselect", b"\\junk", b"\\trash", b"\\sent", b"\\drafts",
                     b"\\archive", b"\\all", b"\\flagged", b"\\important"}:
             raise Stopp("Ein Systemordner darf nicht als Filterziel verwendet werden.")
+
+
+def status_uidvalidity(c, ordner, name):
+    """UIDVALIDITY per STATUS, ohne den ausgewählten Ordner zu wechseln."""
+    daten = ok(c.status(zitat(ordner[name][0]), "(UIDVALIDITY)"), f"Status von {name}")
+    werte = {int(x) for d in daten if isinstance(d, bytes) for x in re.findall(rb"UIDVALIDITY (\d+)", d)}
+    if len(werte) != 1:
+        raise Stopp(f"UIDVALIDITY von „{name}“ nicht eindeutig. Nichts verschoben.")
+    return werte.pop()
 
 
 def oeffne(c, ordner, name, schreiben=False):
@@ -3010,6 +3199,9 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
         return "uebersprungen", f"Quellbestand vor MOVE in {quelle} nicht lesbar ({ex}). Nichts verschoben.", None
     if uid not in uids_vorher:
         return "uebersprungen", "Mail vor MOVE nicht mehr im Quellordner, nicht angefasst", None
+    if ziel_val_soll is not None and status_uidvalidity(c, o, ziel) != ziel_val_soll:
+        # Letzte Prüfung unmittelbar vor dem MOVE. Ein Restfenster bis zur Ausführung beim Server bleibt.
+        raise ZielErsetzt(f"Zielordner „{ziel}“ wurde während des Laufs ersetzt. Nichts verschoben.")
     _speichere_transfer(zustand, verlauf, h_key, phase="vor_move", sha256=soll_sha, **bindung)
     if status_info is not None:
         status_info["move_gesendet"] = True
@@ -3144,8 +3336,10 @@ def cmd_einrichten(a, z):
         fragen = _einrichtung_fragen(move_nachweis)
         for f in fragen:
             f["aktuell"] = aktuell[f["schluessel"]]
-            if f["schluessel"] == "konto" and _zugang_konto(z):
-                f["standard"] = _zugang_konto(z)
+            if f["schluessel"] == "konto":
+                vorschlag = _zugang_konto(z)
+                if vorschlag:
+                    f["standard"] = vorschlag
         print(json.dumps({"version": VERSION, "fragen": fragen}, ensure_ascii=False, indent=1))
         return 0
     if a.zeigen:
@@ -3210,6 +3404,9 @@ def _testmail_orte(c, o, namen, digest):
         for uid in _uid_suche(c, "Testmail suchen", "FROM", zitat(_TESTMAIL_MERKMALE[0][1])):
             hd = hole_detail(c, uid)
             if hd and sha(hd["roh"]) == digest:
+                if not hd["flags_ok"] or b"\\deleted" in hd["flags"]:
+                    raise Stopp(f"Testmail in „{name}“ ist zum Löschen markiert oder ihre Flags sind unklar. "
+                                "Ordner prüfen. Nichts geändert.")
                 treffer.append(uid)
         funde[name] = (val, treffer)
     return funde
@@ -3247,8 +3444,9 @@ def _testmail_umziehen(c, o, z):
         # Wiederaufnahme: zuerst nur lesend feststellen, wo die Testmail liegt.
         if u["phase"] == "verschoben":
             # Auch hier zuerst lesend bestätigen, dass die Testmail an der gemerkten Stelle liegt.
-            nach = _testmail_orte(c, o, (u["nach"],), digest)[u["nach"]]
-            if nach != (u["nach_val"], [u["neue_uid"]]):
+            funde = _testmail_orte(c, o, (u["von"], u["nach"]), digest)
+            von, nach = funde[u["von"]], funde[u["nach"]]
+            if nach != (u["nach_val"], [u["neue_uid"]]) or (von is not None and von[1]):
                 raise Stopp("Testmail nach abgebrochenem Umzug nicht an der erwarteten Stelle. "
                             "Ordner prüfen. Nichts geändert.")
             return _umzug_abschliessen(z, pfad, d, u["neue_uid"])
@@ -3301,7 +3499,9 @@ def cmd_zielordner(a, z):
         o = ordnerliste(c)
         pruefe_ziel(o)
         if a.umziehen:
-            if ZIEL not in o and a.anlegen:
+            nachweis = lade(z / "MoveNachweis.json", {})
+            umzug_offen = isinstance(nachweis, dict) and nachweis.get("umzug") is not None
+            if ZIEL not in o and a.anlegen and not umzug_offen:
                 o = ziel_anlegen(c, o)
             _testmail_umziehen(c, o, z)
             if ZIEL in o:
@@ -3403,6 +3603,8 @@ def cmd_verschieben(a, z):
                         zustand=z, verlauf=verlauf, h_key=h_key, status_info=info_move,
                         ziel_val_soll=ziel_soll,
                     )
+                except ZielErsetzt:
+                    raise
                 except (Stopp, imaplib.IMAP4.error, OSError) as ex:
                     status = "in_arbeit" if v.get("transfer") else "fehler"
                     grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
@@ -3530,6 +3732,8 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
         if roh is None:
             raise Stopp(f"UID {a.uid} gibt es in „{quell_real}“ nicht.")
         mail, h = email.message_from_bytes(roh, policy=email.policy.default), sha(roh)
+        if aktion == "zurueckholen":
+            _testmail_sperre(z, quell_real, val, a.uid, h)  # auch am Inhalt, falls die UID neu ist
         print(f"{kopf(mail, 'From')} | {maskiere_codes(kopf(mail, 'Subject'), kopf(mail, 'Subject'))}")
         if not a.ausfuehren:
             fid = _erstelle_freigabe(z, aktion, quell_real, val, a.uid, h, "INBOX")
@@ -3583,16 +3787,32 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
         return 1
 
 
-def _testmail_sperre(z, ordner, val, uid):
-    """Die Testmail des MOVE-Nachweises bewegt nur zielordner --umziehen."""
-    d = lade(z / "MoveNachweis.json", {})
-    if not isinstance(d, dict) or d.get("phase") != "bestaetigt":
+def _testmail_sperre(z, ordner, val, uid, digest=None):
+    """Die Testmail des MOVE-Nachweises bewegt nur zielordner --umziehen.
+
+    Erkannt wird sie an jeder Stelle, die der Nachweis kennt (offener Test, bestätigter Standort,
+    beide Seiten eines offenen Umzugs) und mit digest auch am Inhalt, etwa nach einer neuen UID.
+    """
+    p = z / "MoveNachweis.json"
+    if not p.exists() and not p.is_symlink():
         return
+    d = lade(p, {})
     try:
-        st = _standort(d)
-    except (KeyError, TypeError):
+        hashes = {d["sha256"], d.get("server_sha256", d["sha256"])}
+        orte = set()
+        if d.get("phase") in ("vor_hinweg", "append_bestaetigt"):
+            orte.add((testordner(), d["ziel_val"], d["append_uid"]))
+        elif d.get("phase") == "bestaetigt":
+            st = _standort(d)
+            orte.add((testordner(), st["ordner_val"], st["uid"]))
+        u = d.get("umzug")
+        if u is not None:
+            orte.add((u["von"], u["von_val"], u["uid"]))
+            if u.get("neue_uid") is not None:
+                orte.add((u["nach"], u["nach_val"], u["neue_uid"]))
+    except (KeyError, TypeError, AttributeError):
         raise Stopp("MOVE-Nachweis nicht lesbar. Nichts verschoben.") from None
-    if ordner == testordner() and (val, uid) == (st.get("ordner_val"), st.get("uid")):
+    if (ordner, val, uid) in orte or (digest is not None and digest in hashes):
         raise Stopp("Das ist die Testmail des MOVE-Nachweises. Sie wird nur mit zielordner --umziehen bewegt.")
 
 

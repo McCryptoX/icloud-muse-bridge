@@ -5,7 +5,7 @@
 - `zustand/` (in `mail/` und `kalender/`) ist privat: Zugangsdaten, persönliche Einstellungen, Prüflisten, Journale, Caches. Auch IDs, Adressen, Betreffzeilen und Prüfsummen erlauben Rückschlüsse auf Personen. Nie in ein Repository, einen Chat oder ein Issue geben.
 - Nur **app-spezifische Passwörter** verwenden. Mail: bevorzugt `ICLOUD_APP_PASSWORT` aus einem Geheimnisspeicher; `zustand/zugang.json` nur als ausdrücklich genehmigte Ausnahme. Kalender: `zustand/zugang.json`. Beide Dateien müssen eigene reguläre Dateien mit Rechten 600 sein, sonst verweigern die Programme den Start.
 - Die `.gitignore` arbeitet mit einer Positivliste: Neue Dateien werden nur versioniert, wenn sie dort ausdrücklich freigegeben sind. Zusätzlich sind `zustand/`, `zugang.json`, `einstellungen.json`, ZIPs und Logs gesperrt.
-- Die Programme verschlüsseln den Zustand nicht zusätzlich. Zustand außerhalb geteilter Ordner ablegen.
+- Verschlüsselt wird nur das App-Passwort in `zugang.json`, mit einem getrennt abgelegten Schlüssel (`~/.config/icloud-muse-bridge/schluessel`). Wer beide Dateien lesen kann, kann es entschlüsseln. Den übrigen Zustand verschlüsseln die Programme nicht. Zustand außerhalb geteilter Ordner ablegen.
 
 ## Bedrohungsmodell
 

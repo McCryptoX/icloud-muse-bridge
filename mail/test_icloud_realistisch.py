@@ -213,6 +213,12 @@ class RealSitzung(socketserver.StreamRequestHandler):
                 else:
                     s.boxes[neu_name] = Box(200 + len(s.boxes))
                     aus(t + " OK done")
+            elif cmd == "STATUS":
+                sname = re.search(r'"(.+)"', rest)[1]
+                if sname in s.boxes:
+                    aus(f'* STATUS "{sname}" (UIDVALIDITY {s.boxes[sname].val})'); aus(t + " OK done")
+                else:
+                    aus(t + " NO [NONEXISTENT] x")
             elif cmd == "NOOP":
                 aus(t + " OK done")
             elif cmd == "LOGOUT":
@@ -2505,7 +2511,7 @@ class TestZugangVerschluesselt(_ZugangBasis):
         self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 0, self.aus)
         self.assertIn("verschlüsselt", self.aus)
         self._ohne_klartext()
-        self.assertEqual(self._zugang()["app_kennwort_verschluesselt"]["verfahren"], "hmac-sha256-ctr/1")
+        self.assertEqual(self._zugang()["app_kennwort_verschluesselt"]["verfahren"], "hmac-sha256-ctr/2")
         self.assertEqual(self.schluessel.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.schluessel.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.schluessel.stat().st_size, 32)
@@ -2582,6 +2588,284 @@ class TestZugangVerschluesselt(_ZugangBasis):
         self.assertEqual(m.ZUGANG_ART, "Klartext")
         self.assertIn("bleibt im Klartext", fehler.getvalue())
         self.assertNotIn(self.KENNWORT, fehler.getvalue())
+
+
+class TestPruefbericht16Zugang(_ZugangBasis):
+    """Regressionstests aus den Prüfungen von .15 (Antigravity und ChatGPT): Zugang und Schlüssel."""
+    NEU = "qrst-uvwx-yzab-cdef"
+
+    def alt(self, **felder):
+        self.z.mkdir(mode=0o700, exist_ok=True)
+        m.schreibe(self.z / "zugang.json", {"apple_id": "a@example.invalid", "app_kennwort": self.KENNWORT, **felder})
+
+    def datei(self):
+        return json.loads((self.z / "zugang.json").read_text(encoding="utf-8"))
+
+    def test_R1_adresse_mit_passwort_wird_verworfen_und_nie_vorgeschlagen(self):
+        self.alt(apple_id=self.KENNWORT + "@example.invalid")
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertNotIn(self.KENNWORT, (self.z / "zugang.json").read_text())
+        self.assertEqual(self.datei()["apple_id"], "")
+        self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)   # lauf() prüft: kein Passwort in der Ausgabe
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+
+    def test_R1b_alte_format2_datei_mit_passwort_in_der_adresse(self):
+        self.z.mkdir(mode=0o700)
+        m.schreibe(self.z / "zugang.json", m._zugang_verschluesselt(self.KENNWORT + "@example.invalid", self.KENNWORT))
+        self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertEqual(self.datei()["apple_id"], "")
+
+    def test_R2_upload_prueft_adresse_gegen_alle_passwoerter(self):
+        p = self.upload / "a.json"
+        p.write_text(json.dumps({"apple_id": self.KENNWORT + "@example.invalid", "app_kennwort": self.KENNWORT,
+                                 "app_kennwort_mail": self.NEU, "app_kennwort_kalender": self.NEU}))
+        self.assertEqual(self.lauf("zugang", "--einlesen", p), 1, self.aus)
+        self.assertIn("enthält ein Passwort", self.aus)
+        self.assertFalse((self.z / "zugang.json").exists())
+
+    def test_R3_veraenderte_apple_id_wird_nicht_vorgeschlagen(self):
+        self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe("a@example.invalid")), 0, self.aus)
+        d = self.datei()
+        d["apple_id"] = "fremd@example.invalid"
+        m.schreibe(self.z / "zugang.json", d)
+        with self.assertRaises(m.Stopp):
+            m.passwort(self.z)
+        self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)
+        self.assertNotIn("fremd@example.invalid", self.aus)
+
+    def test_R4_format2_nur_genau_wie_geschrieben(self):
+        self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 0, self.aus)
+        gut = self.datei()
+        faelle = {
+            "Klartext statt verschlüsselt": {k: v for k, v in gut.items() if k != "app_kennwort_verschluesselt"}
+                                            | {"app_kennwort": self.NEU},
+            "Klartext daneben": {**gut, "app_kennwort": self.NEU},
+            "unbekanntes Format": {**gut, "format": 99},
+            "verschlüsselt ohne Format": {k: v for k, v in gut.items() if k != "format"},
+            "zwei Adressfelder": {**gut, "benutzername": "b@example.invalid"},
+            "Steuerzeichen in der Adresse": {**gut, "apple_id": "a\x00b@example.invalid"},
+        }
+        for name, d in faelle.items():
+            with self.subTest(name):
+                m.schreibe(self.z / "zugang.json", d)
+                with self.assertRaises(m.Stopp):
+                    m.passwort(self.z)
+                self.assertEqual(self.datei(), d)   # nichts umgestellt
+
+    def test_R5_schluessel_nie_im_ordner_der_zugangsdaten(self):
+        self.z.mkdir(mode=0o700)
+        with mock.patch.dict(os.environ, {"ICLOUD_MUSE_SCHLUESSEL": str(self.z / "zugang.json")}):
+            self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 1, self.aus)
+        self.assertIn("nicht im Ordner der Zugangsdaten", self.aus)
+        self.assertFalse((self.z / "zugang.json").exists())
+
+    def test_R6_umstellung_ueberschreibt_keinen_neueren_import(self):
+        self.alt()
+        echt = m._zugang_sperre
+
+        @contextlib.contextmanager
+        def import_dazwischen(ordner):
+            # Ein zweiter Lauf liest gerade eine neue Zugangsdatei ein, bevor die Umstellung die Sperre bekommt.
+            m.schreibe(ordner / "zugang.json", m._zugang_verschluesselt("a@example.invalid", self.NEU))
+            with echt(ordner):
+                yield
+        with mock.patch.object(m, "_zugang_sperre", import_dazwischen):
+            self.assertEqual(m.passwort(self.z), self.KENNWORT)   # dieser Lauf nutzt, was er gelesen hat
+        self.assertEqual(m.passwort(self.z), self.NEU)            # der neue Import bleibt
+
+    def test_R6b_import_wartet_auf_laufende_umstellung(self):
+        import fcntl
+        self.z.mkdir(mode=0o700)
+        fd = os.open(self.z / ".zugang.sperre", os.O_WRONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with mock.patch.object(m, "_schlafen", lambda s: None):
+            self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe()), 1, self.aus)
+        self.assertIn("gerade von einem anderen Lauf", self.aus)
+        self.assertFalse((self.z / "zugang.json").exists())
+
+    def test_R7_schluesselordner_ohne_symlink_und_privat(self):
+        m._schluessel(True)
+        ordner = self.schluessel.parent
+        ordner.rename(ordner.with_name("echt"))
+        ordner.symlink_to(ordner.with_name("echt"), target_is_directory=True)
+        for erzeugen in (False, True):
+            with self.subTest(erzeugen=erzeugen), self.assertRaises(m.Stopp):
+                m._schluessel(erzeugen)
+        ordner.unlink()
+        ordner.mkdir()
+        ordner.chmod(0o777)
+        m._schluessel(True)
+        self.assertEqual(ordner.stat().st_mode & 0o777, 0o700)
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1), self.assertRaises(m.Stopp):
+            m._schluessel(False)
+
+    def test_R7b_gleichzeitiger_erster_start_behaelt_den_ersten_schluessel(self):
+        echt = os.link
+        fremd = b"F" * 32
+
+        def schneller(src, dst, **kw):
+            # Ein anderer Lauf legt seinen Schlüssel genau vor diesem an.
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=kw["dst_dir_fd"])
+            os.write(fd, fremd); os.close(fd)
+            return echt(src, dst, **kw)
+        with mock.patch.object(os, "link", schneller):
+            self.assertEqual(m._schluessel(True), fremd)
+        self.assertEqual(self.schluessel.read_bytes(), fremd)
+        self.assertEqual([p.name for p in self.schluessel.parent.iterdir()], ["schluessel"])
+
+    def test_R8_pruefsumme_trennt_apple_id_und_geheimtext(self):
+        # Geheimtext mit Nullbyte suchen: Bei /1 ergab „Adresse + \0 + Anfang“ dieselbe Prüfsumme.
+        schl, nutzer, klar = b"\x01" * 32, "a@example.invalid", self.KENNWORT.encode()
+        for n in (59394, 165352):   # Fundstellen für die beiden Test-Passwörter (Suche wie unten)
+            nonce = n.to_bytes(16, "big")
+            geheim = bytes(a ^ b for a, b in zip(klar, m._schluesselstrom(m._teilschluessel(schl, b"enc"), nonce, len(klar))))
+            j = geheim.find(b"\0", 1)
+            if 0 < j < len(geheim) - 1:
+                rest = geheim[j + 1:]
+                falsch = bytes(a ^ b for a, b in zip(rest, m._schluesselstrom(m._teilschluessel(schl, b"enc"), nonce, len(rest))))
+                try:
+                    anfang = geheim[:j].decode("utf-8")
+                    falsch.decode("utf-8")   # bei /1 käme ein falsches, aber lesbares Passwort heraus
+                    break
+                except UnicodeDecodeError:
+                    pass
+        else:
+            self.fail("Keine passende Nonce gefunden.")
+        z64 = lambda b: base64.b64encode(b).decode()
+        v = {"verfahren": m._KRYPTO_VERFAHREN, "nonce": z64(nonce), "daten": z64(geheim[j + 1:]),
+             "mac": z64(m._kennwort_mac(schl, nonce, nutzer, geheim))}
+        with self.assertRaises(m.Stopp):
+            m.kennwort_entschluesseln(v, nutzer + "\x00" + anfang, schl)
+
+    def test_R8b_verfahren_1_wird_gelesen_und_auf_2_umgestellt(self):
+        self.z.mkdir(mode=0o700)
+        k = m._schluessel(True)
+        nonce = os.urandom(16)
+        klar = self.KENNWORT.encode()
+        geheim = bytes(a ^ b for a, b in zip(klar, m._schluesselstrom(m._teilschluessel(k, b"enc"), nonce, len(klar))))
+        z64 = lambda b: base64.b64encode(b).decode()
+        v1 = {"verfahren": "hmac-sha256-ctr/1", "nonce": z64(nonce), "daten": z64(geheim),
+              "mac": z64(m._kennwort_mac(k, nonce, "a@example.invalid", geheim, "hmac-sha256-ctr/1"))}
+        m.schreibe(self.z / "zugang.json", {"format": 2, "apple_id": "a@example.invalid", "app_kennwort_verschluesselt": v1})
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertEqual(self.datei()["app_kennwort_verschluesselt"]["verfahren"], "hmac-sha256-ctr/2")
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        # /1 mit Nullbyte in der Adresse (die frühere Lücke) wird abgelehnt
+        m.schreibe(self.z / "zugang.json", {"format": 2, "apple_id": "a\x00@example.invalid", "app_kennwort_verschluesselt": v1})
+        with self.assertRaises(m.Stopp):
+            m.passwort(self.z)
+
+    def test_R9_zu_grosse_altdatei_bleibt_lesbar(self):
+        self.alt(apple_id="a" * 3850 + "@example.invalid")
+        self.assertLess((self.z / "zugang.json").stat().st_size, 4096)
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+
+    def test_R10_kaputte_lzma_zip_ohne_traceback(self):
+        import zipfile
+        datei = self.upload / "a.zip"
+        with zipfile.ZipFile(datei, "w", zipfile.ZIP_LZMA) as zf:
+            zf.writestr("a.json", json.dumps({"apple_id": "a@example.invalid", "app_kennwort": self.KENNWORT}))
+        roh = bytearray(datei.read_bytes())
+        roh[45] ^= 0x80
+        datei.write_bytes(bytes(roh))
+        self.assertEqual(self.lauf("zugang", "--einlesen", datei), 1, self.aus)
+        self.assertIn("ZIP nicht lesbar", self.aus)
+
+    def test_R11_sync_fehler_nach_ersetzen_meldet_keinen_klartext(self):
+        import stat as st
+        self.alt()
+        m._schluessel(True)   # Schlüssel besteht schon; scheitern soll nur der Sync nach dem Ersetzen
+        echt = os.fsync
+
+        def sync(fd):
+            if st.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("Verzeichnis nicht synchronisiert")
+            echt(fd)
+        fehler = io.StringIO()
+        with mock.patch.object(os, "fsync", sync), contextlib.redirect_stderr(fehler):
+            self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertNotIn("Klartext", fehler.getvalue())
+        self.assertEqual(m.ZUGANG_ART, "verschlüsselt (eben umgestellt)")
+        self.assertNotIn(self.KENNWORT, (self.z / "zugang.json").read_text())
+
+
+class TestPruefbericht16Umzug(_EinrichtungMixIn):
+    """Regressionstests aus den Prüfungen von .15: Testmail, Umzug und MOVE."""
+    _ziel = TestPruefberichtUmzug._ziel
+
+    def _abbruch_nach_move(self):
+        self._ziel()
+        echt = m.schreibe
+
+        def stop(p, d):
+            if p == self.protokoll and "umzug" not in d:
+                raise m.Stopp("Abbruch simuliert")
+            echt(p, d)
+        with mock.patch.object(m, "schreibe", stop):
+            self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertEqual(m.lade(self.protokoll, {})["umzug"]["phase"], "verschoben")
+        self.s.befehle.clear()
+
+    def test_U7_kopie_im_alten_ordner_stoppt_den_abschluss(self):
+        self._abbruch_nach_move()
+        roh = next(iter(self.s.boxes["Aussortiert"].mails.values()))["roh"]
+        self.s.neu("Gefiltert", roh)
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertIn("umzug", m.lade(self.protokoll, {}))
+
+    def test_U8_geloescht_markierte_testmail_stoppt_den_abschluss(self):
+        self._abbruch_nach_move()
+        uid = next(iter(self.s.boxes["Aussortiert"].mails))
+        self.s.aendere("Aussortiert", uid, add=[r"\Deleted"])
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertIn("zum Löschen markiert", self.aus)
+
+    def test_U9_anlegen_erst_nach_wiederaufnahme(self):
+        self._abbruch_nach_move()
+        del self.s.boxes["Aussortiert"]
+        self.assertEqual(self.lauf("zielordner", "--anlegen", "--umziehen"), 1, self.aus)
+        self.assertNotIn("Aussortiert", self.s.boxes)
+        self.assertFalse([b for _, b in self.s.befehle if b.startswith("CREATE")])
+
+    def test_N3_testmail_mit_neuer_uid_bleibt_gesperrt(self):
+        self._ziel()
+        alt = self.s.boxes["Gefiltert"].mails
+        roh = alt.pop(next(iter(alt)))["roh"]
+        uid = self.s.neu("Gefiltert", roh)
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Gefiltert", "--uid", uid), 1, self.aus)
+        self.assertIn("Testmail des MOVE-Nachweises", self.aus)
+        self.assertFalse(m.lade(self.z / "Freigaben.json", {}))
+
+    def test_N4_sperre_bei_offenem_test_und_umzug(self):
+        self.starten()
+        self.altstand()
+        d = m.lade(self.protokoll, {})
+        self.assertIn(d["phase"], ("vor_hinweg", "append_bestaetigt"))
+        with self.assertRaises(m.Stopp):
+            m._testmail_sperre(self.z, m.testordner(), d["ziel_val"], d["append_uid"])
+        self._abbruch_nach_move()
+        u = m.lade(self.protokoll, {})["umzug"]
+        for ort in ((u["von"], u["von_val"], u["uid"]), (u["nach"], u["nach_val"], u["neue_uid"])):
+            with self.subTest(ort=ort), self.assertRaises(m.Stopp):
+                m._testmail_sperre(self.z, *ort)
+
+    def test_P9_ziel_ersetzt_zwischen_quellpruefung_und_move(self):
+        self._ziel()
+        a, b, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung"), (b, "aussortieren", "werbung")), 0)
+
+        def wechsel(server, cmd, name):
+            if name == "INBOX" and cmd.startswith("UID FETCH"):
+                server.nach.remove(wechsel)
+                server.boxes["Aussortiert"] = Box(777)
+        self.s.nach.append(wechsel)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertIn("ersetzt", self.aus)
+        self.assertFalse(self.moves())
+        self.assertFalse(self.s.boxes["Aussortiert"].mails)
 
 
 if __name__ == "__main__":

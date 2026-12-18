@@ -11,6 +11,7 @@ Aufruf: python3 -B -m unittest -q   (im Ordner kalender/)
 from __future__ import annotations
 
 import atexit
+import base64
 import shutil
 import contextlib
 import email.message
@@ -652,6 +653,139 @@ class ZugangVerschluesselt(Basis):
         Path(os.environ["ICLOUD_MUSE_SCHLUESSEL"]).unlink()
         d = self.fehler("konfiguration", "verbindung")
         self.assertIn("Schlüssel", d["fehler"] if "fehler" in d else json.dumps(d, ensure_ascii=False))
+
+
+class ZugangPruefbericht16(Basis):
+    """Regressionstests aus den Prüfungen von 1.7.0 (Antigravity und ChatGPT)."""
+    KENNWORT = "abcd-efgh-ijkl-mnop"
+    NEU = "qrst-uvwx-yzab-cdef"
+
+    def schreibe(self, d):
+        k.ZUGANG.write_text(json.dumps(d))
+        k.ZUGANG.chmod(0o600)
+
+    def test_symlinktes_zustand_wird_abgelehnt(self):
+        link = self.tmp / "verlinkt"
+        link.symlink_to(self.zustand, target_is_directory=True)
+        with mock.patch.object(k, "ZUGANG", link / "zugang.json"), self.assertRaises(k.Fehler):
+            k.zugang_laden()
+        self.assertIn(self.KENNWORT, k.ZUGANG.read_text())   # nichts umgestellt
+
+    def test_format2_nur_genau_wie_geschrieben(self):
+        k.zugang_laden()
+        gut = json.loads(k.ZUGANG.read_text())
+        faelle = {
+            "Klartext statt verschlüsselt": {"format": 2, "benutzername": gut["benutzername"], "app_kennwort": self.NEU},
+            "Klartext daneben": {**gut, "app_kennwort": self.NEU},
+            "unbekanntes Format": {**gut, "format": 99},
+            "Steuerzeichen in der Adresse": {**gut, "benutzername": "a\x00b@example.invalid"},
+        }
+        for name, d in faelle.items():
+            with self.subTest(name):
+                self.schreibe(d)
+                with self.assertRaises(k.Fehler):
+                    k.zugang_laden()
+                self.assertEqual(json.loads(k.ZUGANG.read_text()), d)
+
+    def test_passwort_wird_auf_apple_format_geprueft(self):
+        self.schreibe({"benutzername": "konto@example.invalid", "app_kennwort": "a" * 65})
+        with self.assertRaises(k.Fehler):
+            k.zugang_laden()
+
+    def test_adresse_mit_passwort_wird_verworfen(self):
+        self.schreibe({"benutzername": self.KENNWORT + "@example.invalid", "app_kennwort": self.KENNWORT})
+        with self.assertRaises(k.Fehler) as ctx:
+            k.zugang_laden()
+        self.assertNotIn(self.KENNWORT, str(ctx.exception))
+        self.assertNotIn(self.KENNWORT, k.ZUGANG.read_text())   # Passwort ist trotzdem nicht mehr im Klartext
+
+    def test_upload_prueft_adresse_gegen_alle_passwoerter(self):
+        q = self.tmp / "upload.json"
+        q.write_text(json.dumps({"apple_id": self.KENNWORT + "@example.invalid", "app_kennwort": self.KENNWORT,
+                                 "app_kennwort_mail": self.NEU, "app_kennwort_kalender": self.NEU}))
+        vorher = k.ZUGANG.read_text()
+        with self.assertRaises(k.Fehler):
+            k._zugang_einlesen(q)
+        self.assertEqual(k.ZUGANG.read_text(), vorher)
+
+    def test_schluessel_nie_im_ordner_der_zugangsdaten(self):
+        # Fehlkonfiguration: Schlüsselpfad zeigt auf die (noch fehlende) Kalender-Zugangsdatei.
+        k.ZUGANG.unlink()
+        schluessel = b"S" * 32
+        k.ZUGANG.write_bytes(schluessel)
+        k.ZUGANG.chmod(0o600)
+        q = self.tmp / "upload.json"
+        q.write_text(json.dumps({"apple_id": "a@example.invalid", "app_kennwort": self.NEU}))
+        with mock.patch.dict(os.environ, {"ICLOUD_MUSE_SCHLUESSEL": str(k.ZUGANG)}):
+            with self.assertRaises(k.Fehler):
+                k._zugang_einlesen(q)
+        self.assertEqual(k.ZUGANG.read_bytes(), schluessel)
+
+    def test_umstellung_ueberschreibt_keinen_neueren_import(self):
+        echt = k._zugang_sperre
+        q = self.tmp / "upload.json"
+        q.write_text(json.dumps({"apple_id": "konto@example.invalid", "app_kennwort": self.NEU}))
+
+        @contextlib.contextmanager
+        def import_dazwischen(ordner):
+            with echt(ordner):
+                k._zugang_schreiben("konto@example.invalid", self.NEU)
+            with echt(ordner):
+                yield
+        with mock.patch.object(k, "_zugang_sperre", import_dazwischen):
+            self.assertEqual(k.zugang_laden()[1], self.KENNWORT)
+        self.assertEqual(k.zugang_laden()[1], self.NEU)
+
+    def test_schluesselordner_ohne_symlink_und_privat(self):
+        k._schluessel(True)
+        pfad = Path(os.environ["ICLOUD_MUSE_SCHLUESSEL"])
+        ordner = pfad.parent
+        ordner.rename(ordner.with_name("echt"))
+        ordner.symlink_to(ordner.with_name("echt"), target_is_directory=True)
+        for erzeugen in (False, True):
+            with self.subTest(erzeugen=erzeugen), self.assertRaises(k.Fehler):
+                k._schluessel(erzeugen)
+        ordner.unlink()
+        ordner.mkdir()
+        ordner.chmod(0o777)
+        k._schluessel(True)
+        self.assertEqual(ordner.stat().st_mode & 0o777, 0o700)
+
+    def test_pruefsumme_trennt_benutzer_und_geheimtext(self):
+        # Geheimtext mit Nullbyte suchen: Bei /1 ergab „Adresse + \0 + Anfang“ dieselbe Prüfsumme.
+        schl, nutzer, klar = b"\x01" * 32, "a@example.invalid", self.KENNWORT.encode()
+        for n in (59394, 165352):   # Fundstellen für die beiden Test-Passwörter (Suche wie unten)
+            nonce = n.to_bytes(16, "big")
+            geheim = bytes(a ^ b for a, b in zip(klar, k._schluesselstrom(k._teilschluessel(schl, b"enc"), nonce, len(klar))))
+            j = geheim.find(b"\0", 1)
+            if 0 < j < len(geheim) - 1:
+                rest = geheim[j + 1:]
+                falsch = bytes(a ^ b for a, b in zip(rest, k._schluesselstrom(k._teilschluessel(schl, b"enc"), nonce, len(rest))))
+                try:
+                    anfang = geheim[:j].decode("utf-8")
+                    falsch.decode("utf-8")   # bei /1 käme ein falsches, aber lesbares Passwort heraus
+                    break
+                except UnicodeDecodeError:
+                    pass
+        else:
+            self.fail("Keine passende Nonce gefunden.")
+        z64 = lambda b: base64.b64encode(b).decode()
+        v = {"verfahren": k._KRYPTO_VERFAHREN, "nonce": z64(nonce), "daten": z64(geheim[j + 1:]),
+             "mac": z64(k._kennwort_mac(schl, nonce, nutzer, geheim))}
+        with self.assertRaises(k.Fehler):
+            k.kennwort_entschluesseln(v, nutzer + "\x00" + anfang, schl)
+
+    def test_kaputte_lzma_zip_ist_konfigurationsfehler(self):
+        import zipfile
+        datei = self.tmp / "a.zip"
+        with zipfile.ZipFile(datei, "w", zipfile.ZIP_LZMA) as zf:
+            zf.writestr("a.json", json.dumps({"apple_id": "a@example.invalid", "app_kennwort": self.NEU}))
+        roh = bytearray(datei.read_bytes())
+        roh[45] ^= 0x80
+        datei.write_bytes(bytes(roh))
+        with self.assertRaises(k.Fehler) as ctx:
+            k._zugang_upload_lesen(datei, "app_kennwort_kalender")
+        self.assertEqual((ctx.exception.art, str(ctx.exception)), ("konfiguration", "ZIP nicht lesbar."))
 
 
 if __name__ == "__main__":

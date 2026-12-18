@@ -305,6 +305,12 @@ class Sitzung(socketserver.StreamRequestHandler):
                         aktuell["mails"].pop(u, None)
                     pruefe_abbruch("expunge_nach")
                     aus(t + " OK fertig")
+            elif b == "STATUS":
+                n = re.search(r'"(.+)"', rest)[1]
+                if n in s.ordner:
+                    aus(f'* STATUS "{n}" (UIDVALIDITY {s.ordner[n]["val"]})'); aus(t + " OK fertig")
+                else:
+                    aus(t + " NO fehlt")
             elif b == "LOGOUT":
                 return
             else:
