@@ -361,6 +361,48 @@ class MailTestBasis(unittest.TestCase):
 
 
 class Test(MailTestBasis):
+    def test_widerspruch_im_selben_json_objekt(self):
+        self.start()
+        self.s.neu("INBOX", mail("a@example.invalid", "Test"))
+        self.assertEqual(self.lauf("pruefen"), 0)
+        eintrag = {"instanz_id": self.liste()[0]["instanz_id"], "entscheidung": "aussortieren",
+                   "art": "werbung", "grund": "Test"}
+        p = self.z / "antwort.json"
+        p.write_text(json.dumps([eintrag]).replace("{", '{"entscheidung":"behalten",', 1))
+        self.assertEqual(self.lauf("entscheiden", "--datei", p), 1)
+        self.assertFalse(m.lade(self.z / "Verlauf.json", {}))
+
+    def _arbeitskopie(self):
+        self.start()
+        self.s.neu("INBOX", mail("a@example.invalid", "Test", anhang="Test.pdf"))
+        self.assertEqual(self.lauf("pruefen"), 0)
+        self.assertEqual(self.entscheide((self.liste()[0], "behalten", "rechnung")), 0)
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0, self.aus)
+        e = json.loads(self.aus.split("\nHinweis")[0])[0]
+        p = self.z / "beleg.json"
+        m.schreibe(p, {"sha256": e["sha256"], "status": "nicht_noetig", "grund": "Test"})
+        return Path(e["datei"]), p
+
+    def test_journalfehler_behaelt_arbeitskopie(self):
+        datei, p = self._arbeitskopie()
+        with mock.patch.object(m, "schreibe", side_effect=OSError("Abbruch")):
+            self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 1)
+        self.assertTrue(datei.exists())
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 0)
+        self.assertFalse(datei.exists())
+
+    def test_doppelte_felder_im_beleg_keine_loeschung(self):
+        datei, p = self._arbeitskopie()
+        p.write_text(p.read_text().replace("{", '{"status":"unklar",', 1))
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 1)
+        self.assertTrue(datei.exists())
+
+    def test_grund_muss_text_sein(self):
+        datei, p = self._arbeitskopie()
+        m.schreibe(p, {**m.lade(p, {}), "grund": True})
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 1)
+        self.assertTrue(datei.exists())
+
     def test_01_verbindung_nur_lesend(self):
         self.start(move=True, uidplus=True)
         self.s.neu("INBOX", mail("A <a@x.test>", "1"))

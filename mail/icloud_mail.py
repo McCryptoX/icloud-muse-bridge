@@ -2617,7 +2617,7 @@ def cmd_suchen(a, z):
 
 
 def cmd_entscheiden(a, z):
-    neu = json.loads(Path(a.datei).read_text(encoding="utf-8"))
+    neu = inventar.read(Path(a.datei))
     with sperre(z):
         pruefliste = lade(z / "Pruefliste.json", {"eintraege": []})
         if pruefliste.get("konto_hash") != _konto_hash():
@@ -3005,7 +3005,7 @@ def cmd_anhaenge(a, z):
         print("Hinweis: ohne --bestand wurde nur gegen das eigene Journal geprüft, nicht gegen ganz Dropbox.")
 
 
-def _loesche_eigene_arbeitsdatei(basis_dir, sub_name, datei_name, soll_sha, soll_bytes):
+def _loesche_eigene_arbeitsdatei(basis_dir, sub_name, datei_name, soll_sha, soll_bytes, *, nur_pruefen=False):
     """Löscht ausschließlich die eigene unveränderte Arbeitsdatei über kontrollierte Verzeichnis-FDs."""
     if not re.fullmatch(r"[a-f0-9]{64}", soll_sha) or sub_name != soll_sha[:16]:
         raise Stopp("Ungültige Anhangkennung.")
@@ -3039,6 +3039,8 @@ def _loesche_eigene_arbeitsdatei(basis_dir, sub_name, datei_name, soll_sha, soll
                 os.close(f_fd)
             if len(daten) != soll_bytes or sha(daten) != soll_sha:
                 raise Stopp(f"Arbeitsdatei {fname} wurde verändert – aus Sicherheit nicht gelöscht.")
+            if nur_pruefen:
+                return
             # Erst in ein eigenes privates Verzeichnis verschieben, dann Identität
             # erneut prüfen. Keine ersetzte Datei über den ursprünglichen Pfad löschen.
             isoliert = ".pruefung-" + secrets.token_hex(12)
@@ -3066,7 +3068,7 @@ def cmd_anhang_fertig(a, z):
     """Datei: Liste von {"sha256","status","grund"} und bei "abgelegt"/"schon_in_dropbox" zusätzlich
     "dropbox_pfad","size" und ("dropbox_id" oder "rev") aus der Dropbox-Antwort NACH dem Upload.
     "content_hash" muss vom Connector stammen. Falls er fehlt, separat zurückladen und --rueckdownload nutzen."""
-    neu = json.loads(Path(a.datei).read_text(encoding="utf-8"))
+    neu = inventar.read(Path(a.datei))
     neu = neu if isinstance(neu, list) else [neu]
     if not neu or any(not isinstance(n, dict) or not isinstance(n.get("sha256"), str) for n in neu):
         raise Stopp("Ungültige Anhangbelege.")
@@ -3076,6 +3078,7 @@ def cmd_anhang_fertig(a, z):
     if download and (len(neu) != 1 or neu[0].get("status") not in ("abgelegt", "schon_in_dropbox")):
         raise Stopp("Rückdownload nur für genau einen Ablagebeleg.")
     probleme = 0
+    aufraeumen = []
     with sperre(z):
         verlauf, journal = lade(z / "Verlauf.json", {}), lade(z / "AnhangJournal.json", {})
         for n in neu:
@@ -3090,7 +3093,7 @@ def cmd_anhang_fertig(a, z):
                 fehlt = "beschädigter Anhang kann nicht als erledigt gelten"
             elif st not in ENDGUELTIG + ("unklar",):
                 fehlt = "status fehlt oder ist unbekannt"
-            elif st in ("nicht_noetig", "unklar") and not str(n.get("grund") or "").strip():
+            elif st in ("nicht_noetig", "unklar") and (not isinstance(n.get("grund"), str) or not n["grund"].strip()):
                 fehlt = "grund fehlt"
             elif st in ("abgelegt", "schon_in_dropbox"):
                 ch = n.get("content_hash")
@@ -3123,10 +3126,15 @@ def cmd_anhang_fertig(a, z):
                         if isinstance(n.get(k), str) and n[k].strip()})
             print(f"{st}: {j['name']}" + (f" -> {pfad_db}" if pfad_db else f" ({n.get('grund')})"))
             if st in ENDGUELTIG:
-                _loesche_eigene_arbeitsdatei(z / "anhaenge", n["sha256"][:16], j.get("arbeitsdatei"), n["sha256"], j["bytes"])
+                datei = (z / "anhaenge", n["sha256"][:16], j.get("arbeitsdatei"), n["sha256"], j["bytes"])
+                _loesche_eigene_arbeitsdatei(*datei, nur_pruefen=True)
+                aufraeumen.append(datei)
         anhaenge_nachziehen(verlauf, journal)
         schreibe(z / "AnhangJournal.json", journal)
         schreibe(z / "Verlauf.json", verlauf)
+        # Erst nach beiden Journalen löschen. Datei nach dem Schreiben erneut prüfen.
+        for datei in aufraeumen:
+            _loesche_eigene_arbeitsdatei(*datei)
     return 1 if probleme else 0
 
 
