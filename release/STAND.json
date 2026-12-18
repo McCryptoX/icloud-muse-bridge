@@ -1,43 +1,48 @@
 {
  "format": 1,
- "release": 4,
+ "release": 5,
  "datum": "2026-12-18",
- "commit": "629179969173cc38d595cb6865e78713917abe79",
+ "commit": "e8f2c41c7e5e7bf583107c80400f8e81e0ab9cf0",
  "pakete": {
   "mail": {
-   "version": "2026-12-18.21",
+   "version": "2026-12-18.22",
    "dateien": {
-    "icloud_mail.py": "a52ac86cf610805a5da0ff571b028cb282006108e2a34263ef0cef7747ce8a02",
+    "icloud_mail.py": "e33724fb8cca4d8769f190882906ea3a8dc01f016b16720f4722248d4dff3378",
     "bestand.py": "c616a95a876d933bd4e6a70e96f13b1eef8e7c0a9606268d0c5cdf17821e254a",
     "header_fixtures.json": "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2",
-    "test_icloud_mail.py": "7d8c31e4fce751d90dacd2a2c091f4201be12833b1589bbbd003bdf5785c011b",
-    "test_icloud_realistisch.py": "a7600ec5e61df185b2d881bd908c4f8223cee51b56cb7c4b5147beb1995bf883",
-    "BETRIEB.md": "eeef5adbc518c0961b52adda9caeded1e3ff50228635bfa15cbadc330289466e",
+    "test_icloud_mail.py": "1510cc7aebbbe1d0e86dac85f2fe56c1dc08f06e99b17066887a88894e26f30d",
+    "test_icloud_realistisch.py": "16ff6b9cedcda27682f030f9ca0681f4b9109c4fbf7ae7166f39990b379498a4",
+    "BETRIEB.md": "8ee301a1d576985b84bb5c788d6e435058921184d9c5ad7e5f7247aef5c5d7eb",
     "MUSE-PROMPT.txt": "580fb57cec0836ffab0198540f92a4a64a5c4338b1fc34be57df7511977e1d08",
     "einstellungen.example.json": "802a83641bb12e61aa6e7d00ef8d44cd39570fec1a3e4ce6d3785871a097056f"
    }
   },
   "kalender": {
-   "version": "1.7.2",
+   "version": "1.8.0",
    "dateien": {
-    "icloud_kalender.py": "b27f3899ded521deab7e82aa187c98cc004e6a89d530c0bd59580750b5bc1ff2",
-    "test_icloud_kalender.py": "febac98ad814f987e223251fa3dba0ec019829b3533c9e2e2f2e7f3b3161670a",
-    "BETRIEB.md": "1403c00de99df24691271b5cc0357b6b707de1d4206c89fcbce32675617cfebb",
+    "icloud_kalender.py": "c266ce215efaac23749201d31faf5df0bd40eced1d01bd3d872c2089e2af2f61",
+    "test_icloud_kalender.py": "374569ebfad3321a1c2c16b3d1726da4cf99231a291781613b887ad657ccd4fd",
+    "BETRIEB.md": "eee0eaa1e7f1a6d60009b7263be9d9d2e4afb011e5c59fc4cbf37c839934f5cf",
     "MUSE-PROMPT.txt": "21bab7d9bf6a6b86dd580aede4c888d4b3b1ad7f8ec3ad1267896cd80d302fb7",
     "einstellungen.example.json": "bb21aab6e5a1fdef4d90217e49348bc094679af8f15ff7cc64f4419a0f613118",
     "zugang.example.json": "3b71c98ecf8456b354b41521dee6d69d209c0941949b54bf33da7a55a3ed7099"
    }
   },
   "update": {
-   "version": "1.0.0",
+   "version": "1.1.0",
    "dateien": {
-    "muse_update.py": "156d12625348e8e3498794776044b056a73d595bfa3a3ce4ba51100111d09968",
-    "test_muse_update.py": "4201bdf60983657c0f0dd1efd03011b9b9f63241c7b73e4e77e4ab9ce11152eb",
-    "BETRIEB.md": "71a5554cd1c13e9940351e9c8c1cc3ba8e1a4314d9c685e705a43a585f6728c9"
+    "muse_update.py": "aef37d67990526968b65615e25ad01229344c63ad6bacbda346a90cb38842dfa",
+    "test_muse_update.py": "31c9f1980cfb4ead4b1cabc1c1788f6a13e1cbb6a13e8cfbefdc15c821393059",
+    "BETRIEB.md": "81df4b0aabcf560d6b11f1a6a51b1a0a1dcd4dff6883083cb29deede13e4b3ff"
    }
   }
  },
  "aenderungen": [
-  "Mail .21: Anhänge von Mails mit Beleg apple-relay („Mit Apple anmelden“) dürfen bereitgelegt und abgelegt werden. Lernregeln und Abmeldung über das Programm bleiben für sie gesperrt. Auffällige Mails, auch Hide My Email unter icloud.com, bleiben ganz gesperrt."
+  "Mail .22: Fehler aus der externen Prüfung behoben. Relay-Adressen mit kodierter Ursprungsdomain gelten nicht mehr durch Apples eigene Nachweise als belegt. korrigieren trifft nach einem Wechsel der Ordnerkennung keine andere Mail mehr.",
+  "Mail .22: UID-Index ans Konto gebunden. Wiederholtes entscheiden zählt nicht doppelt. Ein Suchfehler vor dem Verschieben endet mit Fehler, die Vormerkung bleibt. Testmail-Umzug nur bei genau einer Testmail. Auffällige Mails tragen beleg keiner.",
+  "Kalender 1.8.0: Teilfehler einzelner Termine in einer Sammelantwort stoppen, statt als leer zu gelten (kein doppeltes Anlegen). Ganze Tage in DURATION zählen in der Zeitzone des Beginns.",
+  "Kalender 1.8.0: Unbekannte Zeitzonen werden gekennzeichnet. Ein Termin ohne Ende bleibt beim Verschieben ohne Ende.",
+  "Update 1.1.0: Zustandsordner darf sich nicht mit Mail oder Kalender überschneiden. Jede Datei wird direkt vor dem Einsetzen und nach den Tests erneut gegen die Signatur geprüft. Keine Rückstufung nach einer Teilinstallation.",
+  "Update 1.1.0: zurueck prüft Sicherung, Pfade und Mail-Lauf vor der ersten Änderung. Lokale Schreibfehler hinterlassen einen Rückweg. Im Modus automatisch beginnt die Meldung mit AUTOMATISCH."
  ]
 }
