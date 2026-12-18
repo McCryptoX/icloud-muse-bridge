@@ -23,11 +23,15 @@ cd mail && python3.12 -B icloud_mail.py --vorab && python3.12 -B -m unittest -q 
 cd kalender && python3 -B -m unittest -q && cd ..
 ```
 
-**Mail:** `mail/zustand/einstellungen.json` nach [`einstellungen.example.json`](mail/einstellungen.example.json) anlegen (Konto, Name, Schutzlisten), App-Passwort über `ICLOUD_APP_PASSWORT` bereitstellen, dann `python3.12 icloud_mail.py verbindung`. Alles Weitere: [`mail/BETRIEB.md`](mail/BETRIEB.md).
+**Mail:** Einstellungen mit `python3.12 icloud_mail.py einrichten --fragen` / `--speichern` anlegen (Konto, Name, Sortieren, Zielordner, Schutzlisten), App-Passwort über `ICLOUD_APP_PASSWORT` bereitstellen, dann `python3.12 icloud_mail.py verbindung`. Alles Weitere: [`mail/BETRIEB.md`](mail/BETRIEB.md).
 
-**Kalender:** `kalender/zustand/zugang.json` nach [`zugang.example.json`](kalender/zugang.example.json) anlegen (Rechte 600), optional `einstellungen.json` für die Kalenderliste, dann `python3 icloud_kalender.py verbindung`. Alles Weitere: [`kalender/BETRIEB.md`](kalender/BETRIEB.md).
+**Kalender:** `kalender/zustand/zugang.json` nach [`zugang.example.json`](kalender/zugang.example.json) anlegen (Rechte 600), dann `python3 icloud_kalender.py verbindung` und die Kalenderauswahl mit `einrichten` treffen. Alles Weitere: [`kalender/BETRIEB.md`](kalender/BETRIEB.md).
 
 ## Mit Muse
+
+Den Link zu diesem Repository an Muse geben. Muse folgt [`MUSE-START.md`](MUSE-START.md): Holen, Offline-Tests, Installation, dann ein kurzer Dialog. Darin geht es darum, ob und was aussortiert wird, wohin aussortierte Post kommt und welche Kalender gelesen oder beschrieben werden. Zugangsdaten nie in den Chat geben.
+
+Alternativ als Paket:
 
 ```sh
 python3 build_release.py

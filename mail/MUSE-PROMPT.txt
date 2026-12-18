@@ -9,7 +9,7 @@ Grenzen: Keine echten Mails verschieben, keine Abmeldungen auslösen, nichts lö
    python3 -B -m unittest -q
    Erwarte die Version aus SHA256SUMS, 6/6 Headerfälle und keine Fehler. Bei Abweichung stoppen.
 3. Lies BETRIEB.md vollständig. Es ist die verbindliche Betriebsanleitung.
-4. Kopiere die Programmdateien in den Arbeitsordner. Lege zustand/ (Rechte 700) und zustand/einstellungen.json (Rechte 600) nach einstellungen.example.json an. Frag mich nach Konto, Anzeigename, den Absendern, die nie aussortiert werden (immer_behalten), und den Dropbox-Ordnern, in die nie abgelegt wird. Trag nichts ein, was ich nicht genannt habe.
+4. Kopiere die Programmdateien in den Arbeitsordner und lege zustand/ (Rechte 700) an. Hole die Fragen mit einrichten --fragen und stell sie mir einzeln. Speichere erst nach meinem Ja mit einrichten --speichern. Trag nichts ein, was ich nicht genannt habe. Fehlt der Zielordner, frag mich, bevor du zielordner --anlegen ausführst.
 5. Das App-Passwort kommt aus ICLOUD_APP_PASSWORT in deinem Geheimnisspeicher. Frag mich nie im Chat danach. Nur mit meinem ausdrücklichen Ja die Ausnahme zustand/zugang.json (Rechte 600) nutzen.
 6. Einmal lesend: python3 -B icloud_mail.py verbindung. Berichte Ordner, Anzahlen und den MOVE-Status.
 

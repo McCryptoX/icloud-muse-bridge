@@ -41,8 +41,13 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-17.10"
-AENDERUNGEN = """2026-12-17.10
+VERSION = "2026-12-18.11"
+AENDERUNGEN = """2026-12-18.11
+  Einrichtung per Dialog: einrichten --fragen/--zeigen/--speichern. Neue Einstellungen sortieren
+  (aus/vorschlagen/automatisch), aussortieren (Arten) und zielordner (eigener Name, auch mit Umlauten).
+  zielordner [--anlegen] übernimmt einen vorhandenen Ordner oder legt ihn an. Nach dem MOVE-Test bleibt
+  der Zielordner fest. Ohne die neuen Schlüssel gilt das bisherige Verhalten.
+2026-12-17.10
   Echtheit bei direkter Zustellung: SPF darf für eine Bounce-Subdomain oder einen Weiterleiter (SRS)
   bestehen, wenn DKIM exakt für die From-Domain besteht. Vorher Fehlalarm, z. B. Bank-Newsletter, Apple über Weiterleitung.
   bestand/bestand-hash übernehmen dropbox_ausschluss aus einstellungen.json (in .9 fehlte das; anhaenge lehnte die Liste dann ab).
@@ -91,7 +96,8 @@ AENDERUNGEN = """2026-12-17.10
 KONTO = "name@example.invalid"
 NUTZER = "Nutzer"  # Name in Meldungen, z. B. "wartet auf <Name>"
 HOST, PORT = "imap.mail.me.com", 993
-ZIEL = "Gefiltert"
+ZIEL_STANDARD = "Gefiltert"
+ZIEL = ZIEL_STANDARD
 QUELLEN = ("INBOX", "Junk")
 UEBERWACHT = ("INBOX", "Junk", ZIEL, "Deleted Messages")
 MAX_VERSCHIEBEN = 20
@@ -126,6 +132,30 @@ def _behalten_muster(namen):
 
 
 IMMER_BEHALTEN = _behalten_muster(IMMER_BEHALTEN_STANDARD)
+
+# Aussortieren steuern. Einstellbar über "sortieren", "aussortieren" und "zielordner".
+#   aus          nur lesen und berichten, nichts wird zum Verschieben vorgemerkt
+#   vorschlagen  Vorschläge werden vorgemerkt, verschoben wird nur einzeln mit --nur-instanz
+#   automatisch  vorgemerkte Mails werden im Lauf verschoben (bisheriges Verhalten)
+SORTIER_MODI = ("aus", "vorschlagen", "automatisch")
+SORTIEREN = "automatisch"
+AUSSORTIERBAR = frozenset(ARTEN - BEHALTEN_ARTEN)
+AUSSORTIEREN = AUSSORTIERBAR
+_RESERVIERTE_ORDNER = {"inbox", "junk", "spam", "deleted messages", "trash", "papierkorb",
+                       "sent messages", "sent", "gesendet", "drafts", "entwürfe", "archive",
+                       "archiv", "notes", "notizen", "outbox"}
+
+
+def zielname_pruefen(name):
+    """Nur einfache Ordner auf oberster Ebene: Buchstaben, Ziffern, Leerzeichen, - und _."""
+    if not isinstance(name, str):
+        raise Stopp("zielordner muss ein Text sein.")
+    if not re.fullmatch(r"[0-9A-Za-zÄÖÜäöüß_-](?:[0-9A-Za-zÄÖÜäöüß _-]{0,62}[0-9A-Za-zÄÖÜäöüß_-])?", name):
+        raise Stopp("zielordner: 1 bis 64 Zeichen, nur Buchstaben, Ziffern, Leerzeichen, - und _, "
+                    "ohne Unterordner und ohne Leerzeichen am Anfang oder Ende.")
+    if name.casefold() in _RESERVIERTE_ORDNER:
+        raise Stopp(f"„{name}“ ist ein Systemordner und kann nicht Zielordner sein.")
+    return name
 APPLE_AUTH_HOSTS = ("icloud.com", "me.com", "apple.com")
 _TEST_TRANSPORT = None  # Nur die lokale Testsuite setzt eine Testverbindung ein.
 imaplib._MAXLINE = max(imaplib._MAXLINE, 10_000_000)
@@ -175,8 +205,8 @@ def sperre(zustand):
 
 
 def einstellungen_anwenden(daten):
-    """Übernimmt persönliche Einstellungen (Konto, Name, Schutzlisten)."""
-    global KONTO, NUTZER, IMMER_BEHALTEN, _DROPBOX
+    """Übernimmt persönliche Einstellungen (Konto, Name, Schutzlisten, Aussortieren)."""
+    global KONTO, NUTZER, IMMER_BEHALTEN, _DROPBOX, ZIEL, UEBERWACHT, SORTIEREN, AUSSORTIEREN
     if not isinstance(daten, dict):
         raise Stopp("einstellungen.json muss ein JSON-Objekt sein.")
     if daten.get("konto"):
@@ -192,6 +222,19 @@ def einstellungen_anwenden(daten):
         if not isinstance(liste, list) or not all(isinstance(x, list) for x in liste):
             raise Stopp("dropbox_ausschluss muss eine Liste von Pfadlisten sein.")
         _DROPBOX = _dropbox_spec(liste)
+    if "zielordner" in daten:
+        ZIEL = zielname_pruefen(daten["zielordner"])
+        UEBERWACHT = ("INBOX", "Junk", ZIEL, "Deleted Messages")
+    if "sortieren" in daten:
+        if daten["sortieren"] not in SORTIER_MODI:
+            raise Stopp("sortieren muss " + ", ".join(SORTIER_MODI) + " sein.")
+        SORTIEREN = daten["sortieren"]
+    if "aussortieren" in daten:
+        liste = daten["aussortieren"]
+        if (not isinstance(liste, list) or not all(isinstance(x, str) for x in liste)
+                or not set(liste) <= AUSSORTIERBAR):
+            raise Stopp("aussortieren erlaubt nur: " + ", ".join(sorted(AUSSORTIERBAR)) + ".")
+        AUSSORTIEREN = frozenset(liste)
 
 
 def einstellungen_laden(zustand):
@@ -733,6 +776,28 @@ def utf7_lesen(b):
         z = m[1].replace(",", "/")
         return base64.b64decode(z + "=" * (-len(z) % 4)).decode("utf-16-be") if z else "&"
     return re.sub(r"&([^\-]*)-", teil, b.decode("ascii"))
+
+
+def utf7_schreiben(text):
+    """Ordnername in IMAP-UTF-7 (RFC 3501, Abschnitt 5.1.3)."""
+    aus, puffer = [], []
+
+    def leeren():
+        if puffer:
+            roh = "".join(puffer).encode("utf-16-be")
+            aus.append("&" + base64.b64encode(roh).decode("ascii").rstrip("=").replace("/", ",") + "-")
+            puffer.clear()
+    for zeichen in text:
+        if 0x20 <= ord(zeichen) <= 0x7e:
+            leeren()
+            aus.append("&-" if zeichen == "&" else zeichen)
+        else:
+            puffer.append(zeichen)
+    leeren()
+    roh = "".join(aus).encode("ascii")
+    if utf7_lesen(roh) != text:
+        raise Stopp("Ordnername lässt sich nicht eindeutig kodieren.")
+    return roh
 
 
 LISTE = re.compile(rb'^\(([^)]*)\) (NIL|"(?:[^"\\]|\\.)*") (.+)$')
@@ -2025,6 +2090,12 @@ def cmd_entscheiden(a, z):
                 if n["art"] in BEHALTEN_ARTEN:
                     probleme.append(f"{kurz}: Widerspruch – Art „{n['art']}“ darf nicht aussortiert werden")
                     continue
+                if SORTIEREN == "aus":
+                    probleme.append(f"{kurz}: Aussortieren ist abgeschaltet (Einstellung sortieren: aus)")
+                    continue
+                if n["art"] not in AUSSORTIEREN:
+                    probleme.append(f"{kurz}: Art „{n['art']}“ ist in den Einstellungen nicht zum Aussortieren freigegeben")
+                    continue
             fertig.append((n, e, e_iid))
         fertig = [(n, e, e_iid) for n, e, e_iid in fertig if gesehene_iids_stapel.get(e_iid) is True]
         for n, e, e_iid in fertig:
@@ -2663,10 +2734,140 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
 def ziel_anlegen(c, o):
     pruefe_ziel(o)
     if ZIEL not in o:
-        ok(c.create(zitat(ZIEL.encode())), f"Ordner {ZIEL} anlegen")
+        ok(c.create(zitat(utf7_schreiben(zielname_pruefen(ZIEL)))), f"Ordner {ZIEL} anlegen")
         o = ordnerliste(c)
         pruefe_ziel(o)
+        if ZIEL not in o:
+            raise Stopp(f"Ordner „{ZIEL}“ angelegt, aber nicht in der Ordnerliste. Nichts verschoben.")
     return o
+
+
+# ---------- Einrichtung ----------
+_EINRICHTUNG_SCHLUESSEL = ("konto", "name", "sortieren", "aussortieren", "zielordner",
+                           "immer_behalten", "dropbox_ausschluss")
+
+
+def _einstellungen_datei(z):
+    pfad = z / "einstellungen.json"
+    if pfad.is_symlink():
+        raise Stopp("einstellungen.json darf kein Symlink sein.")
+    if not pfad.is_file():
+        return pfad, {}
+    try:
+        daten = json.loads(pfad.read_text(encoding="utf-8"))
+    except ValueError:
+        raise Stopp("einstellungen.json ist kein gültiges JSON.") from None
+    if not isinstance(daten, dict):
+        raise Stopp("einstellungen.json muss ein JSON-Objekt sein.")
+    return pfad, daten
+
+
+def _wirksame_einstellungen(datei):
+    return {
+        "konto": KONTO if KONTO != "name@example.invalid" else "",
+        "name": NUTZER,
+        "sortieren": SORTIEREN,
+        "aussortieren": sorted(AUSSORTIEREN),
+        "zielordner": ZIEL,
+        "immer_behalten": list(datei.get("immer_behalten", IMMER_BEHALTEN_STANDARD)),
+        "dropbox_ausschluss": [list(x) for x in _DROPBOX.exclude],
+    }
+
+
+def _einrichtung_fragen(move_nachweis):
+    return [
+        {"schluessel": "konto", "typ": "text", "pflicht": True,
+         "frage": "Welche iCloud-Mailadresse soll ich verwenden? (Das App-Passwort kommt nie in den Chat.)"},
+        {"schluessel": "name", "typ": "text", "standard": "Nutzer",
+         "frage": "Wie soll ich dich in Meldungen nennen?"},
+        {"schluessel": "sortieren", "typ": "auswahl", "optionen": list(SORTIER_MODI), "standard": "vorschlagen",
+         "frage": "Darf ich Post aussortieren? aus: ich lese nur und berichte. vorschlagen: ich schlage vor, "
+                  "verschoben wird nur, was du einzeln freigibst. automatisch: eindeutige Fälle verschiebe ich "
+                  "im Lauf selbst, höchstens " + str(MAX_VERSCHIEBEN) + " pro Lauf. Gelöscht wird nie etwas."},
+        {"schluessel": "aussortieren", "typ": "mehrfach", "optionen": sorted(AUSSORTIERBAR),
+         "standard": sorted(WERBUNG), "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]},
+         "frage": "Welche Arten darf ich aussortieren? Rechnungen, Verträge, Behördenpost, Fristen und "
+                  "persönliche Mails bleiben immer im Posteingang."},
+        {"schluessel": "zielordner", "typ": "text", "standard": ZIEL_STANDARD,
+         "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": not move_nachweis,
+         "frage": "In welchen Ordner soll aussortierte Post? Gibt es ihn schon, übernehme ich ihn. Sonst lege "
+                  "ich ihn nach deinem Ja an. Später nicht mehr änderbar, sobald der MOVE-Test gelaufen ist."},
+        {"schluessel": "immer_behalten", "typ": "liste", "standard": list(IMMER_BEHALTEN_STANDARD),
+         "frage": "Welche Absender sollen nie aussortiert werden? Teile der Absenderdomain, z. B. finanzamt "
+                  "oder der Name deiner Bank."},
+        {"schluessel": "dropbox_ausschluss", "typ": "pfadliste", "standard": [],
+         "frage": "In welche Dropbox-Ordner dürfen nie Anhänge abgelegt werden? Jeder Pfad als Liste von "
+                  "Ordnernamen, z. B. [\"archiv\", \"sicherungen\"]. Leer lassen, wenn du keine Dropbox nutzt."},
+    ]
+
+
+def cmd_einrichten(a, z):
+    """Fragen ausgeben, wirksame Einstellungen zeigen oder Antworten prüfen und speichern. Ohne Anmeldung."""
+    pfad, datei = _einstellungen_datei(z)
+    move_nachweis = (z / "MoveNachweis.json").exists() or (z / "MoveNachweis.json").is_symlink()
+    aktuell = _wirksame_einstellungen(datei)
+    if a.fragen:
+        fragen = _einrichtung_fragen(move_nachweis)
+        for f in fragen:
+            f["aktuell"] = aktuell[f["schluessel"]]
+        print(json.dumps({"version": VERSION, "fragen": fragen}, ensure_ascii=False, indent=1))
+        return 0
+    if a.zeigen:
+        print(json.dumps({**aktuell, "move_nachweis": move_nachweis,
+                          "zielordner_aenderbar": not move_nachweis}, ensure_ascii=False, indent=1))
+        return 0
+    quelle = Path(a.speichern)
+    if quelle.is_symlink() or not quelle.is_file() or quelle.stat().st_size > 65536:
+        raise Stopp("Antwortdatei fehlt oder ist zu groß.")
+    try:
+        neu = json.loads(quelle.read_text(encoding="utf-8"))
+    except ValueError:
+        raise Stopp("Antwortdatei ist kein gültiges JSON.") from None
+    if not isinstance(neu, dict) or not neu:
+        raise Stopp("Antwortdatei muss ein JSON-Objekt mit mindestens einer Antwort sein.")
+    fremd = sorted(set(neu) - set(_EINRICHTUNG_SCHLUESSEL))
+    if fremd:
+        raise Stopp("Unbekannte Einstellung: " + ", ".join(fremd) + ".")
+    if "konto" in neu and (not isinstance(neu["konto"], str)
+                           or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", neu["konto"].strip())):
+        raise Stopp("konto muss eine Mailadresse sein.")
+    if "name" in neu and (not isinstance(neu["name"], str) or not neu["name"].strip() or len(neu["name"]) > 60):
+        raise Stopp("name muss ein kurzer Text sein.")
+    zusammen = {**datei, **neu}
+    neues_ziel = zielname_pruefen(zusammen["zielordner"]) if "zielordner" in zusammen else ZIEL_STANDARD
+    with sperre(z):
+        if neues_ziel != ZIEL:
+            if move_nachweis:
+                raise Stopp(f"Zielordner ist seit dem MOVE-Test an „{ZIEL}“ gebunden und bleibt so. Nichts gespeichert.")
+            for name in ("Verlauf.json", "Freigaben.json"):
+                if any(isinstance(v, dict) and (v.get("status") in ("offen", "in_arbeit", "unklar")
+                                                or v.get("transfer") is not None)
+                       for v in lade(z / name, {}).values()):
+                    raise Stopp("Offene Vormerkungen oder Transfers. Zielordner jetzt nicht änderbar. Nichts gespeichert.")
+        einstellungen_anwenden(zusammen)  # prüft alle Werte; bei Fehler wird nichts geschrieben
+        schreibe(pfad, zusammen)
+    print("Einstellungen gespeichert.")
+    print(json.dumps(_wirksame_einstellungen(zusammen), ensure_ascii=False, indent=1))
+    if not zusammen.get("konto") and not os.environ.get("ICLOUD_KONTO"):
+        print("Hinweis: Konto fehlt noch.")
+    return 0
+
+
+def cmd_zielordner(a, z):
+    """Zielordner prüfen: vorhandenen übernehmen oder mit --anlegen neu anlegen. Es wird keine Mail bewegt."""
+    zielname_pruefen(ZIEL)
+    with sperre(z), sitzung(z) as c:
+        o = ordnerliste(c)
+        pruefe_ziel(o)
+        if ZIEL in o:
+            print(f"Zielordner „{ZIEL}“ ist vorhanden und wird übernommen. Nichts geändert.")
+            return 0
+        if not a.anlegen:
+            print(f"Zielordner „{ZIEL}“ fehlt. Mit zielordner --anlegen lege ich ihn an. Es wird nichts verschoben.")
+            return 0
+        ziel_anlegen(c, o)
+        print(f"Zielordner „{ZIEL}“ angelegt. Es wurde nichts verschoben.")
+    return 0
 
 
 def cmd_verschieben(a, z):
@@ -2710,6 +2911,20 @@ def cmd_verschieben(a, z):
             for _, v in offen:
                 print(f"  {v['ordner']} | {v['von'][:60]} | {v['betreff'][:80]}")
             return 0
+        if SORTIEREN != "automatisch" and not (SORTIEREN == "vorschlagen" and auswahl is not None):
+            # Nur ein bereits begonnener Transfer darf noch geklärt werden.
+            offen = [(k, v) for k, v in offen if v.get("transfer") is not None]
+            if not offen:
+                raise Stopp(f"Verschieben laut Einstellungen gesperrt (sortieren: {SORTIEREN}). "
+                            + ("Einzeln nach Freigabe mit --nur-instanz möglich."
+                               if SORTIEREN == "vorschlagen" else "Nichts verschoben."))
+        nicht_frei = [(k, v) for k, v in offen
+                      if v.get("transfer") is None and v.get("art") in ARTEN and v["art"] not in AUSSORTIEREN]
+        if nicht_frei:
+            print(f"{len(nicht_frei)} vorgemerkte Mail(s) übersprungen: Art laut Einstellungen nicht mehr freigegeben.")
+            offen = [x for x in offen if x not in nicht_frei]
+            if not offen:
+                return 0
         fehler = 0
         deleted_uebersprungen = {}
         with sitzung(z) as c:
@@ -3363,6 +3578,10 @@ def main(argv=None):
     x.add_argument("--fortsetzen", action="store_true",
                    help="Nur vorhandene Testmail prüfen. Ohne --ausfuehren rein lesend. Nie ein neues APPEND.")
     s.add_parser("verbindung")
+    x = s.add_parser("einrichten"); g = x.add_mutually_exclusive_group(required=True)
+    g.add_argument("--fragen", action="store_true"); g.add_argument("--zeigen", action="store_true")
+    g.add_argument("--speichern", metavar="DATEI")
+    x = s.add_parser("zielordner"); x.add_argument("--anlegen", action="store_true")
     x = s.add_parser("pruefen"); x.add_argument("--max", type=int, default=60)
     x = s.add_parser("lesen"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True); x.add_argument("--anhaenge")
     x = s.add_parser("suchen"); x.add_argument("--max", type=int, default=50)
@@ -3416,7 +3635,13 @@ def main(argv=None):
                 if p_nachweis.is_symlink() or not p_nachweis.is_file():
                     raise Stopp("Kein regulärer MOVE-Nachweis zur Wiederaufnahme. Kein APPEND.")
             z.mkdir(parents=True, mode=0o700, exist_ok=True)
-            einstellungen_laden(z)
+            try:
+                einstellungen_laden(z)
+            except Stopp as ex:
+                if a.befehl != "einrichten":
+                    raise
+                # Eine fehlerhafte Datei soll sich über den Dialog reparieren lassen.
+                print(f"Hinweis: Bisherige Einstellungen unvollständig gelesen ({ex}).", file=sys.stderr)
         return globals()["cmd_" + a.befehl.replace("-", "_")](a, z) or 0
     except (Stopp, inventar.Fehler) as ex:
         print("GESTOPPT:", ex, file=sys.stderr)

@@ -1,7 +1,7 @@
 Du hast Zugriff auf meine iCloud-Kalender über das Script icloud_kalender.py.
 S = python3 /PFAD/icloud_kalender.py
-Welche Kalender gelesen und beschrieben werden dürfen, steht in zustand/einstellungen.json
-(Standard: lesen Privat, Familie, Arbeit, Abfallkalender – schreiben Privat, Familie, Arbeit).
+Welche Kalender gelesen und beschrieben werden dürfen, steht in zustand/einstellungen.json.
+Die Auswahl zeigt "einrichten --zeigen". Ändern nur nach meinem Ja mit "einrichten --speichern".
 
 Aufrufe:
   S termine --datum <heute|morgen|uebermorgen|YYYY-MM-DD> [--tage 1-7] [--kalender A,B]
@@ -18,7 +18,7 @@ Regeln:
 - Gib Termine mit uhrzeit, titel und ort wieder. Nutze bei ganztägigen Terminen ende_inklusiv. erinnerungen_min zeigt die Erinnerungen.
 - bereits_vorhanden → nicht neu anlegen, mir den vorhandenen Termin nennen.
 - abgesagt → als abgesagt nennen. auch_in → den Termin nur einmal nennen. serie → Teil einer Serie, nicht änderbar.
-- Abfall: --kalender Abfallkalender --tage 2.
+- Ohne --tage nimmt das Script je Kalender die eingestellten vorschau_tage (sonst 1 Tag).
 
 Bei "ok": false richte dich nach fehlerart:
 - anmeldung → nicht wiederholen, mich informieren

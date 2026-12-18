@@ -46,6 +46,11 @@ def ics(uid, start, ende=None, titel="Termin", extra="", ganz=False):
             f"UID:{uid}\r\n{zeit}SUMMARY:{titel}\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n")
 
 
+# Entspricht einem eingerichteten Konto (frueher die festen Standardwerte).
+STANDARD_EINSTELLUNGEN = {"lesen": ["Privat", "Familie", "Arbeit", "Abfallkalender"],
+                          "schreiben": ["Privat", "Familie", "Arbeit"]}
+
+
 class ICloudNachbau:
     """Minimaler CalDAV-Server im Speicher."""
 
@@ -157,6 +162,7 @@ class Basis(unittest.TestCase):
         zugang.write_text(json.dumps({"benutzername": "konto@example.invalid",
                                       "app_kennwort": "abcd-efgh-ijkl-mnop"}))
         zugang.chmod(0o600)
+        (zustand / "einstellungen.json").write_text(json.dumps(STANDARD_EINSTELLUNGEN))
         self.server = ICloudNachbau()
         server = self.server
         self.patches = [
@@ -166,6 +172,7 @@ class Basis(unittest.TestCase):
             mock.patch.object(k, "EINSTELLUNGEN", zustand / "einstellungen.json"),
             mock.patch.object(k, "ERLAUBTE_KALENDER", set(k.ERLAUBTE_KALENDER)),
             mock.patch.object(k, "SCHREIB_KALENDER", set(k.SCHREIB_KALENDER)),
+            mock.patch.object(k, "VORSCHAU_TAGE", dict(k.VORSCHAU_TAGE)),
             mock.patch.object(k.Sitzung, "anfrage",
                               lambda self_, *a, **kw: server.anfrage(self_, *a, **kw)),
         ]
@@ -273,6 +280,74 @@ class Lesen(Basis):
         self.fehler("aufruf", "anlegen", "--kalender", "Arbeit", "--titel", "X", "--datum", "morgen")
         k.EINSTELLUNGEN.write_text(json.dumps({"lesen": ["Privat"], "schreiben": ["Arbeit"]}))
         self.fehler("konfiguration", "verbindung")
+
+
+class Einrichtung(Basis):
+    def antwort(self, **daten):
+        pfad = self.tmp / "antwort.json"
+        pfad.write_text(json.dumps(daten, ensure_ascii=False), encoding="utf-8")
+        return pfad
+
+    def test_ohne_einstellungen_nur_verbindung(self):
+        k.EINSTELLUNGEN.unlink()
+        d = self.ok("verbindung")
+        self.assertFalse(d["eingerichtet"])
+        self.assertEqual(d["kalender_erlaubt"], [])
+        self.assertIn("Geburtstage", d["kalender_gesamt"])
+        self.assertIn("einrichten", self.fehler("konfiguration", "termine", "--datum", "heute")["fehler"])
+        self.fehler("konfiguration", "anlegen", "--kalender", "Privat", "--titel", "X", "--datum", "morgen")
+        self.assertFalse(any(x.startswith("PUT") for x in self.server.log))
+
+    def test_fragen_brauchen_aktuelle_liste(self):
+        k.EINSTELLUNGEN.unlink()
+        self.fehler("konfiguration", "einrichten", "--fragen")
+        self.ok("verbindung")
+        d = self.ok("einrichten", "--fragen")
+        self.assertEqual([f["schluessel"] for f in d["fragen"]], ["lesen", "schreiben", "vorschau_tage"])
+        self.assertEqual(d["kalender_vorhanden"], sorted(d["kalender_vorhanden"]))
+        self.assertIn("Geburtstage", d["fragen"][0]["optionen"])
+
+    def test_auswahl_speichern_und_wirksam(self):
+        k.EINSTELLUNGEN.unlink()
+        self.ok("verbindung")
+        d = self.ok("einrichten", "--speichern", self.antwort(lesen=["Privat", "Geburtstage"], schreiben=["Privat"]))
+        self.assertEqual((d["lesen"], d["schreiben"]), (["Geburtstage", "Privat"], ["Privat"]))
+        self.assertEqual(k.EINSTELLUNGEN.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(k.EINSTELLUNGEN.read_text()), {"lesen": ["Geburtstage", "Privat"],
+                                                                   "schreiben": ["Privat"]})
+        self.fehler("aufruf", "termine", "--datum", "heute", "--kalender", "Familie")
+        self.fehler("aufruf", "anlegen", "--kalender", "Arbeit", "--titel", "X", "--datum", "morgen")
+        d = self.ok("verbindung")
+        self.assertEqual((d["kalender_erlaubt"], d["kalender_schreiben"]), (["Privat", "Geburtstage"], ["Privat"]))
+        z = self.ok("einrichten", "--zeigen")
+        self.assertTrue(z["eingerichtet"])
+
+    def test_falsche_auswahl_speichert_nichts(self):
+        self.ok("verbindung")
+        vorher = k.EINSTELLUNGEN.read_bytes()
+        for falsch in ({"lesen": ["Gibtsnicht"]}, {"lesen": ["Privat"], "schreiben": ["Arbeit"]},
+                       {"lesen": []}, {"lesen": "Privat"}, {"lesen": ["Privat"], "extra": 1},
+                       {"lesen": ["Privat"], "vorschau_tage": {"Privat": 9}},
+                       {"lesen": ["Privat"], "vorschau_tage": {"Arbeit": 2}}):
+            with self.subTest(falsch):
+                code, d = self.lauf("einrichten", "--speichern", self.antwort(**falsch))
+                self.assertNotEqual(code, 0, d)
+                self.assertFalse(d["ok"])
+                self.assertEqual(k.EINSTELLUNGEN.read_bytes(), vorher)
+
+    def test_vorschau_tage_je_kalender(self):
+        self.ok("verbindung")
+        self.ok("einrichten", "--speichern", self.antwort(vorschau_tage={"Abfallkalender": 2}))
+        self.assertEqual(self.ok("termine", "--datum", "heute", "--kalender", "Abfallkalender")["tage"], 2)
+        self.assertEqual(self.ok("termine", "--datum", "heute", "--kalender", "Privat")["tage"], 1)
+        self.assertEqual(self.ok("termine", "--datum", "heute", "--kalender", "Abfallkalender", "--tage", "1")["tage"], 1)
+
+    def test_kaputte_datei_ueber_einrichten_ersetzbar(self):
+        self.ok("verbindung")
+        k.EINSTELLUNGEN.write_text('{"lesen": ["Privat"], "schreiben": ["Arbeit"]}')
+        self.fehler("konfiguration", "termine", "--datum", "heute")
+        self.ok("einrichten", "--speichern", self.antwort(lesen=["Privat"], schreiben=["Privat"]))
+        self.ok("termine", "--datum", "heute")
 
 
 class Schreiben(Basis):

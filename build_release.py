@@ -38,7 +38,7 @@ PAKETE = {
         "einstellungen.example.json", "zugang.example.json",
     ), r'^VERSION = "([^"]+)"'),
 }
-WEITERE = ("README.md", "SECURITY.md", "LICENSE", ".gitignore", "build_release.py",
+WEITERE = ("README.md", "MUSE-START.md", "SECURITY.md", "LICENSE", ".gitignore", "build_release.py",
            ".github/workflows/test.yml")
 
 

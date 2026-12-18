@@ -206,6 +206,13 @@ class RealSitzung(socketserver.StreamRequestHandler):
                     aus(f"{t} OK {cu if s.copyuid in ('tagged', 'beide', 'widerspruch') else ''} x".replace("  ", " "))
                 else:
                     aus(t + " BAD")
+            elif cmd == "CREATE":
+                neu_name = re.search(r'"(.+)"', rest)[1]
+                if neu_name in s.boxes:
+                    aus(t + " NO [ALREADYEXISTS] x")
+                else:
+                    s.boxes[neu_name] = Box(200 + len(s.boxes))
+                    aus(t + " OK done")
             elif cmd == "NOOP":
                 aus(t + " OK done")
             elif cmd == "LOGOUT":
@@ -1785,6 +1792,227 @@ class TestBestandMitEinstellungen(unittest.TestCase):
             finally:
                 m.einstellungen_anwenden({"dropbox_ausschluss": [list(x) for x in alt.exclude]})
             self.assertEqual(gesehen, [(("archiv", "sicherungen"),)])
+
+
+_EINSTELLUNGS_GLOBALS = ("KONTO", "NUTZER", "IMMER_BEHALTEN", "_DROPBOX", "ZIEL", "UEBERWACHT",
+                         "SORTIEREN", "AUSSORTIEREN")
+
+
+class _EinrichtungMixIn(_TestMixIn):
+    def setUp(self):
+        p = mock.patch.multiple(m, **{k: getattr(m, k) for k in _EINSTELLUNGS_GLOBALS})
+        p.start(); self.addCleanup(p.stop)
+
+    def speichern(self, **antworten):
+        (self.z / "antwort.json").write_text(json.dumps(antworten, ensure_ascii=False), encoding="utf-8")
+        return self.lauf("einrichten", "--speichern", self.z / "antwort.json")
+
+    def _drei_werbemails(self):
+        uids = [self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", f"Rabatt {i}")) for i in "ABC"]
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        return [next(x for x in self._liste() if x["uid"] == u) for u in uids]
+
+
+class TestEinrichtungEinstellungen(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.multiple(m, **{k: getattr(m, k) for k in _EINSTELLUNGS_GLOBALS})
+        p.start(); self.addCleanup(p.stop)
+
+    def test_E1_ohne_neue_schluessel_bisheriges_verhalten(self):
+        m.einstellungen_anwenden(basis.TEST_EINSTELLUNGEN)
+        self.assertEqual((m.ZIEL, m.SORTIEREN, m.AUSSORTIEREN), ("Gefiltert", "automatisch", m.AUSSORTIERBAR))
+        self.assertEqual(m.AUSSORTIERBAR, frozenset(m.ARTEN - m.BEHALTEN_ARTEN))
+
+    def test_E2_zielname(self):
+        for gut in ("Gefiltert", "Aussortiert", "Werbung 2026", "Müll_und-Co", "Ä"):
+            with self.subTest(gut):
+                self.assertEqual(m.zielname_pruefen(gut), gut)
+        for schlecht in ("", " Gefiltert", "Gefiltert ", "A/B", "A.B", "INBOX", "junk", "Deleted Messages",
+                         "Papierkorb", "Archive", "x" * 65, "A\nB", "A&B", 5, None, "Werbung*"):
+            with self.subTest(schlecht):
+                with self.assertRaises(m.Stopp):
+                    m.zielname_pruefen(schlecht)
+
+    def test_E3_utf7_hin_und_zurueck(self):
+        for name in ("Gefiltert", "Aussortiert Ü", "Müll", "äöüß", "A&B", "日本"):
+            with self.subTest(name):
+                roh = m.utf7_schreiben(name)
+                self.assertTrue(roh.isascii())
+                self.assertEqual(m.utf7_lesen(roh), name)
+        self.assertEqual(m.utf7_schreiben("Müll"), b"M&APw-ll")
+
+    def test_E4_ungueltige_werte_sperren(self):
+        for daten in ({"sortieren": "immer"}, {"sortieren": True}, {"aussortieren": ["rechnung"]},
+                      {"aussortieren": "werbung"}, {"aussortieren": ["werbung", "vertrag"]},
+                      {"zielordner": "INBOX"}, {"zielordner": ["Gefiltert"]}):
+            with self.subTest(daten):
+                with self.assertRaises(m.Stopp):
+                    m.einstellungen_anwenden(daten)
+
+    def test_E5_ueberwachte_ordner_folgen_dem_ziel(self):
+        m.einstellungen_anwenden({"zielordner": "Aussortiert"})
+        self.assertIn("Aussortiert", m.UEBERWACHT)
+        self.assertNotIn("Gefiltert", m.UEBERWACHT)
+
+
+class TestEinrichtungDialog(_EinrichtungMixIn):
+    def test_D1_fragen_vollstaendig_und_ohne_anmeldung(self):
+        self.starten()
+        self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)
+        daten = json.loads(self.aus)
+        self.assertEqual([f["schluessel"] for f in daten["fragen"]], list(m._EINRICHTUNG_SCHLUESSEL))
+        self.assertFalse(self.s.befehle)
+        frage = {f["schluessel"]: f for f in daten["fragen"]}
+        self.assertEqual(frage["sortieren"]["standard"], "vorschlagen")
+        self.assertTrue(set(frage["aussortieren"]["optionen"]).isdisjoint(m.BEHALTEN_ARTEN))
+        self.assertTrue(frage["zielordner"]["aenderbar"])
+
+    def test_D2_speichern_rechte_und_zusammenfuehren(self):
+        self.starten()
+        self.assertEqual(self.speichern(konto="neu@example.invalid", sortieren="aus"), 0, self.aus)
+        self.assertEqual(self.speichern(name="Alex"), 0, self.aus)
+        pfad = self.z / "einstellungen.json"
+        self.assertEqual(pfad.stat().st_mode & 0o777, 0o600)
+        daten = json.loads(pfad.read_text())
+        self.assertEqual(daten, {"konto": "neu@example.invalid", "sortieren": "aus", "name": "Alex"})
+
+    def test_D3_fehler_speichert_nichts(self):
+        self.starten()
+        self.assertEqual(self.speichern(sortieren="vorschlagen"), 0, self.aus)
+        vorher = (self.z / "einstellungen.json").read_bytes()
+        for falsch in ({"zielordner": "Junk"}, {"aussortieren": ["rechnung"]}, {"unbekannt": 1},
+                       {"konto": "keine-adresse"}, {"sortieren": "vorschlagen", "zielordner": "A/B"}):
+            with self.subTest(falsch):
+                self.assertEqual(self.speichern(**falsch), 1, self.aus)
+                self.assertEqual((self.z / "einstellungen.json").read_bytes(), vorher)
+
+    def test_D4_zielordner_nach_move_test_fest(self):
+        self._mit_move_nachweis()
+        self.assertEqual(self.speichern(zielordner="Aussortiert"), 1, self.aus)
+        self.assertIn("gebunden", self.aus)
+        self.assertFalse((self.z / "einstellungen.json").exists())
+        self.assertEqual(self.speichern(zielordner="Gefiltert", sortieren="vorschlagen"), 0, self.aus)
+        self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)
+        frage = {f["schluessel"]: f for f in json.loads(self.aus)["fragen"]}
+        self.assertFalse(frage["zielordner"]["aenderbar"])
+        # Der Nachweis gilt weiter: Bindung unverändert.
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
+        self.assertIn("bereits bestätigt", self.aus)
+
+    def test_D5_kaputte_datei_ueber_dialog_reparierbar(self):
+        self.starten()
+        (self.z / "einstellungen.json").write_text(json.dumps({"konto": "a@example.invalid", "sortieren": "x"}))
+        self.assertEqual(self.lauf("verbindung"), 1, self.aus)
+        self.assertEqual(self.speichern(sortieren="aus"), 0, self.aus)
+        self.assertEqual(json.loads((self.z / "einstellungen.json").read_text())["sortieren"], "aus")
+
+
+class TestZielordner(_EinrichtungMixIn):
+    def test_Z1_vorhandener_ordner_wird_uebernommen(self):
+        self.starten()
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        self.assertIn("vorhanden und wird übernommen", self.aus)
+        self.assertFalse([b for _, b in self.s.befehle if b.startswith("CREATE")])
+
+    def test_Z2_neuer_ordner_mit_umlaut_erst_nach_anlegen(self):
+        self.starten()
+        self.assertEqual(self.speichern(zielordner="Aussortiert Ü"), 0, self.aus)
+        self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+        self.assertIn("fehlt", self.aus)
+        self.assertFalse([b for _, b in self.s.befehle if b.startswith("CREATE")])
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        self.assertIn("angelegt", self.aus)
+        self.assertEqual([b for _, b in self.s.befehle if b.startswith("CREATE")], ['CREATE "Aussortiert &ANw-"'])
+        self.assertIn("Aussortiert &ANw-", self.s.boxes)
+        self.assertFalse(self.moves())
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        self.assertIn("übernommen", self.aus)
+        self.assertFalse([b for _, b in self.s.befehle if b.startswith("CREATE")])
+
+    def test_Z3_systemordner_und_andere_schreibweise_sperren(self):
+        self.starten()
+        self.s.boxes["Ablage"] = Box(150, ["\\Archive"])
+        self.s.boxes["werbung"] = Box(151)
+        for name in ("Ablage", "Werbung"):
+            with self.subTest(name):
+                self.assertEqual(self.speichern(zielordner=name), 0, self.aus)
+                self.s.befehle.clear()
+                self.assertEqual(self.lauf("zielordner", "--anlegen"), 1, self.aus)
+                self.assertFalse([b for _, b in self.s.befehle if b.startswith("CREATE")])
+
+    def test_Z4_verschieben_in_eigenen_zielordner(self):
+        self.starten()
+        self.assertEqual(self.speichern(zielordner="Aussortiert"), 0, self.aus)
+        self.s.boxes["Aussortiert"] = self.s.boxes["Gefiltert"]
+        self.altstand()
+        del self.s.boxes["Gefiltert"]
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.s.boxes["Aussortiert"].mails.clear()
+        e = self._drei_werbemails()
+        self.assertEqual(self._entscheide((e[0], "aussortieren", "newsletter")), 0, self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertEqual(len(self.s.boxes["Aussortiert"].mails), 1)
+
+
+class TestSortierModus(_EinrichtungMixIn):
+    def test_S1_vorschlagen_nur_einzeln(self):
+        self._mit_move_nachweis()
+        self.assertEqual(self.speichern(sortieren="vorschlagen"), 0, self.aus)
+        a, b, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung"), (b, "aussortieren", "werbung")), 0, self.aus)
+        self.assertIn("2 Entscheidungen übernommen", self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertIn("sortieren: vorschlagen", self.aus)
+        self.assertFalse(self.moves())
+        self.assertEqual(self.lauf("verschieben"), 0, self.aus)
+        self.assertIn("2 Mails würden", self.aus)
+        self.assertEqual(self.lauf("verschieben", "--nur-instanz", a["instanz_id"], "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.moves()), 1)
+
+    def test_S2_aus_merkt_nichts_vor(self):
+        self._mit_move_nachweis()
+        self.assertEqual(self.speichern(sortieren="aus"), 0, self.aus)
+        a, b, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung"), (b, "behalten", "werbung")), 1, self.aus)
+        self.assertIn("1 Entscheidungen übernommen: 1 behalten, 0 aussortieren", self.aus)
+        self.assertIn("abgeschaltet", self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--nur-instanz", a["instanz_id"], "--ausfuehren"), 1, self.aus)
+        self.assertFalse(self.moves())
+
+    def test_S3_nur_freigegebene_arten(self):
+        self._mit_move_nachweis()
+        self.assertEqual(self.speichern(aussortieren=["newsletter"]), 0, self.aus)
+        a, b, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung"), (b, "aussortieren", "newsletter")), 1, self.aus)
+        self.assertIn("nicht zum Aussortieren freigegeben", self.aus)
+        self.assertIn("1 aussortieren", self.aus)
+
+    def test_S4_spaeter_eingeschraenkt_bleibt_liegen(self):
+        self._mit_move_nachweis()
+        a, b, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung"), (b, "aussortieren", "newsletter")), 0, self.aus)
+        self.assertEqual(self.speichern(aussortieren=["newsletter"]), 0, self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertIn("1 vorgemerkte Mail(s) übersprungen", self.aus)
+        self.assertEqual(len(self.moves()), 1)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[a["instanz_id"]]["status"], "offen")
+        self.assertIn(a["uid"], self.s.boxes["INBOX"].mails)
+
+    def test_S5_automatisch_wie_bisher(self):
+        self._mit_move_nachweis()
+        self.assertEqual(self.speichern(sortieren="automatisch"), 0, self.aus)
+        a, b, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung"), (b, "aussortieren", "spam")), 0, self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.moves()), 2)
 
 
 if __name__ == "__main__":

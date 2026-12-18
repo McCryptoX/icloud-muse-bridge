@@ -10,11 +10,11 @@ MKCALENDAR). Schreibzugriffe sind abgesichert:
   - Serientermine und Einladungen (ORGANIZER/ATTENDEE) werden nie geaendert
     oder geloescht, damit iCloud keine Nachrichten an Teilnehmer verschickt.
   - Jede Schreibaktion kann mit --probe vorab angezeigt werden.
-Gelesen werden nur "Privat", "Familie", "Arbeit" und "Abfallkalender",
-geschrieben nur in "Privat", "Familie" und "Arbeit". Alle anderen Kalender
-werden ignoriert. Beide Listen lassen sich in zustand/einstellungen.json
-mit "lesen" und "schreiben" anpassen (siehe einstellungen.example.json);
-"schreiben" muss eine Teilmenge von "lesen" sein.
+Gelesen und beschrieben werden nur die Kalender, die in
+zustand/einstellungen.json unter "lesen" und "schreiben" stehen. "schreiben"
+muss eine Teilmenge von "lesen" sein. Ohne Einstellungen ist nur
+"verbindung" (Kalender auflisten) und "einrichten" moeglich. Die Auswahl
+trifft man mit "einrichten --fragen" und "einrichten --speichern DATEI".
 
 Zugangsdaten kommen aus zustand/zugang.json (Rechte 600) mit den Schluesseln
 "benutzername" und "app_kennwort" (app-spezifisches Passwort). Der Wert wird
@@ -80,10 +80,12 @@ SUCHE_TAGE_ZURUECK = 365
 SUCHE_TAGE_VOR = 730
 START_HOST = "caldav.icloud.com"
 ERLAUBTE_METHODEN = {"PROPFIND", "REPORT", "PUT", "DELETE"}
-ERLAUBTE_KALENDER = {"Privat", "Familie", "Arbeit", "Abfallkalender"}
-SCHREIB_KALENDER = {"Privat", "Familie", "Arbeit"}
+ERLAUBTE_KALENDER: set[str] = set()   # aus einstellungen.json "lesen"
+SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
+VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
+EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
@@ -112,34 +114,121 @@ def _url_erlaubt(url: str) -> bool:
     return teil.scheme == "https" and host_erlaubt(teil.hostname or "")
 
 
-def einstellungen_laden() -> None:
-    """Optionale Kalenderlisten aus zustand/einstellungen.json uebernehmen."""
-    global ERLAUBTE_KALENDER, SCHREIB_KALENDER
-    if EINSTELLUNGEN.is_symlink():
-        raise Fehler("einstellungen.json darf kein Symlink sein.", "konfiguration")
-    if not EINSTELLUNGEN.is_file():
-        return
-    try:
-        daten = json.loads(EINSTELLUNGEN.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        raise Fehler("einstellungen.json ist kein gueltiges JSON.", "konfiguration") from None
+def einstellungen_pruefen(daten) -> tuple[set[str], set[str], dict[str, int]]:
+    """Prueft lesen/schreiben/vorschau_tage und gibt sie zurueck. Aendert nichts."""
     if not isinstance(daten, dict):
         raise Fehler("einstellungen.json muss ein JSON-Objekt sein.", "konfiguration")
+    fremd = sorted(set(daten) - set(EINSTELLUNGS_SCHLUESSEL))
+    if fremd:
+        raise Fehler("Unbekannte Einstellung: " + ", ".join(fremd), "konfiguration")
 
-    def liste(schluessel: str, vorgabe: set[str]) -> set[str]:
-        wert = daten.get(schluessel)
-        if wert is None:
-            return vorgabe
-        if not isinstance(wert, list) or not all(isinstance(x, str) and x.strip() for x in wert):
+    def liste(schluessel: str) -> set[str]:
+        wert = daten.get(schluessel, [])
+        if (not isinstance(wert, list) or len(wert) > 50
+                or not all(isinstance(x, str) and x.strip() and len(x) <= 100 for x in wert)):
             raise Fehler(f'"{schluessel}" muss eine Liste von Kalendernamen sein.',
                          "konfiguration")
         return {x.strip() for x in wert}
 
-    lesen = liste("lesen", ERLAUBTE_KALENDER)
-    schreiben = liste("schreiben", SCHREIB_KALENDER & lesen)
+    lesen, schreiben = liste("lesen"), liste("schreiben")
+    if not lesen:
+        raise Fehler('"lesen" braucht mindestens einen Kalender.', "konfiguration")
     if not schreiben <= lesen:
         raise Fehler('"schreiben" darf nur Kalender aus "lesen" enthalten.', "konfiguration")
-    ERLAUBTE_KALENDER, SCHREIB_KALENDER = lesen, schreiben
+    tage = daten.get("vorschau_tage", {})
+    if (not isinstance(tage, dict) or not set(tage) <= lesen
+            or not all(type(v) is int and 1 <= v <= 7 for v in tage.values())):
+        raise Fehler('"vorschau_tage" braucht Kalender aus "lesen" mit 1 bis 7 Tagen.',
+                     "konfiguration")
+    return lesen, schreiben, dict(tage)
+
+
+def _einstellungen_roh() -> dict | None:
+    if EINSTELLUNGEN.is_symlink():
+        raise Fehler("einstellungen.json darf kein Symlink sein.", "konfiguration")
+    if not EINSTELLUNGEN.is_file():
+        return None
+    try:
+        return json.loads(EINSTELLUNGEN.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        raise Fehler("einstellungen.json ist kein gueltiges JSON.", "konfiguration") from None
+
+
+def einstellungen_laden() -> bool:
+    """Kalenderauswahl aus zustand/einstellungen.json uebernehmen. False = noch nicht eingerichtet."""
+    global ERLAUBTE_KALENDER, SCHREIB_KALENDER, VORSCHAU_TAGE
+    daten = _einstellungen_roh()
+    if daten is None:
+        ERLAUBTE_KALENDER, SCHREIB_KALENDER, VORSCHAU_TAGE = set(), set(), {}
+        return False
+    ERLAUBTE_KALENDER, SCHREIB_KALENDER, VORSCHAU_TAGE = einstellungen_pruefen(daten)
+    return True
+
+
+def _einrichten(benutzer: str, args) -> dict:
+    """Fragen, Anzeige oder Speichern der Kalenderauswahl. Kein Netzzugriff."""
+    zwischen = cache_laden(benutzer)
+    vorhanden = sorted({k["name"] for k in zwischen[0]}) if zwischen else []
+    doppelt = sorted({k["name"] for k in zwischen[0]
+                      if [x["name"] for x in zwischen[0]].count(k["name"]) > 1}) if zwischen else []
+    roh = _einstellungen_roh()
+    aktuell = {"lesen": sorted(ERLAUBTE_KALENDER), "schreiben": sorted(SCHREIB_KALENDER),
+               "vorschau_tage": dict(VORSCHAU_TAGE)}
+    if args.zeigen:
+        return {"ok": True, "eingerichtet": roh is not None, **aktuell, "kalender_vorhanden": vorhanden}
+    if not vorhanden:
+        raise Fehler("Keine aktuelle Kalenderliste. Zuerst 'verbindung' ausfuehren.", "konfiguration")
+    if args.fragen:
+        return {"ok": True, "version": VERSION, "kalender_vorhanden": vorhanden, "fragen": [
+            {"schluessel": "lesen", "typ": "mehrfach", "optionen": vorhanden, "pflicht": True,
+             "aktuell": aktuell["lesen"],
+             "frage": "Welche Kalender soll ich lesen? Alle anderen ignoriere ich vollstaendig."},
+            {"schluessel": "schreiben", "typ": "mehrfach", "optionen": "aus lesen",
+             "aktuell": aktuell["schreiben"],
+             "frage": "In welche davon darf ich auch Termine eintragen, aendern oder loeschen? "
+                      "Aendern und Loeschen zeige ich dir immer vorher."},
+            {"schluessel": "vorschau_tage", "typ": "zuordnung", "werte": "1-7", "standard": {},
+             "aktuell": aktuell["vorschau_tage"],
+             "frage": "Soll ich bei einem Kalender standardmaessig mehrere Tage zeigen? "
+                      "Zum Beispiel Abfall: 2 Tage. Sonst zeige ich einen Tag."},
+        ]}
+    quelle = Path(args.speichern)
+    if quelle.is_symlink() or not quelle.is_file() or quelle.stat().st_size > 65536:
+        raise Fehler("Antwortdatei fehlt oder ist zu gross.", "aufruf")
+    try:
+        neu = json.loads(quelle.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        raise Fehler("Antwortdatei ist kein gueltiges JSON.", "aufruf") from None
+    if not isinstance(neu, dict):
+        raise Fehler("Antwortdatei muss ein JSON-Objekt sein.", "aufruf")
+    zusammen = {**(roh if isinstance(roh, dict) else {}), **neu}
+    lesen, schreiben, tage = einstellungen_pruefen(zusammen)
+    unbekannt = sorted(lesen - set(vorhanden))
+    if unbekannt:
+        raise Fehler("Diese Kalender gibt es nicht: " + ", ".join(unbekannt)
+                     + ". Namen genau wie bei 'verbindung' angeben.", "konfiguration")
+    mehrdeutig = sorted(lesen & set(doppelt))
+    if mehrdeutig:
+        raise Fehler("Mehrere Kalender heissen gleich: " + ", ".join(mehrdeutig)
+                     + ". Bitte in der Kalender-App umbenennen.", "konfiguration")
+    gespeichert = {"lesen": sorted(lesen), "schreiben": sorted(schreiben)}
+    if tage:
+        gespeichert["vorschau_tage"] = tage
+    tmp = EINSTELLUNGEN.with_name(EINSTELLUNGEN.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(gespeichert, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, EINSTELLUNGEN)
+    return {"ok": True, "gespeichert": True, **gespeichert}
+
+
+def _einstellungen_tolerant() -> bool:
+    """Fuer 'einrichten': eine fehlerhafte Datei soll sich ueberschreiben lassen."""
+    try:
+        return einstellungen_laden()
+    except Fehler:
+        return False
 
 
 def zugang_laden() -> tuple[str, str]:
@@ -1027,11 +1116,14 @@ def _mit_kalendern(sitzung: Sitzung, benutzer: str, wunsch: set[str], aktion):
 
 def _termine(sitzung: Sitzung, benutzer: str, args) -> dict:
     tag = _datum_lesen(args.datum)
-    tage = max(1, min(args.tage, 7))
     if args.kalender:
         angefragt = {x.strip() for x in args.kalender.split(",") if x.strip()}
     else:
         angefragt = set(ERLAUBTE_KALENDER)
+    if args.tage is None:
+        tage = VORSCHAU_TAGE.get(next(iter(angefragt)), 1) if len(angefragt) == 1 else 1
+    else:
+        tage = max(1, min(args.tage, 7))
     nicht_erlaubt = sorted(angefragt - ERLAUBTE_KALENDER)
     wunsch = angefragt & ERLAUBTE_KALENDER
     if not wunsch:
@@ -1206,16 +1298,21 @@ def main() -> int:
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="befehl", required=True)
     sub.add_parser("verbindung", help="Verbindung testen und Kalenderliste neu holen")
+    p_ein = sub.add_parser("einrichten", help="Kalenderauswahl abfragen, zeigen oder speichern")
+    g_ein = p_ein.add_mutually_exclusive_group(required=True)
+    g_ein.add_argument("--fragen", action="store_true")
+    g_ein.add_argument("--zeigen", action="store_true")
+    g_ein.add_argument("--speichern", metavar="DATEI")
     p_term = sub.add_parser("termine")
     p_term.add_argument("--datum", required=True,
                         help="YYYY-MM-DD oder heute/morgen/uebermorgen/gestern "
                              "(Europe/Berlin)")
-    p_term.add_argument("--tage", type=int, default=1,
-                        help="Anzahl Tage ab --datum (1-7, Standard 1; Abfallkalender: 2)")
+    p_term.add_argument("--tage", type=int, default=None,
+                        help="Anzahl Tage ab --datum (1-7, Standard 1 oder vorschau_tage)")
     p_term.add_argument("--kalender", default="",
-                        help="Kommaliste als Filter, z. B. 'Privat,Familie' oder 'Abfallkalender'")
+                        help="Kommaliste als Filter, z. B. 'Privat,Familie'")
     p_neu = sub.add_parser("anlegen", help="Neuen Termin anlegen")
-    p_neu.add_argument("--kalender", required=True, help="Privat, Familie oder Arbeit")
+    p_neu.add_argument("--kalender", required=True, help="ein Kalender aus \"schreiben\"")
     p_neu.add_argument("--titel", required=True)
     p_neu.add_argument("--datum", required=True,
                        help="YYYY-MM-DD oder heute/morgen/uebermorgen")
@@ -1263,19 +1360,28 @@ def main() -> int:
         if BERLIN is None:
             raise Fehler("Zeitzone Europe/Berlin nicht verfuegbar "
                          "(Python >= 3.9 und Paket 'tzdata' erforderlich).", "konfiguration")
-        einstellungen_laden()
+        eingerichtet = einstellungen_laden() if befehl != "einrichten" else _einstellungen_tolerant()
+        if not eingerichtet and befehl not in ("verbindung", "einrichten"):
+            raise Fehler("Noch keine Kalender ausgewaehlt. Zuerst 'verbindung', dann "
+                         "'einrichten --fragen' und 'einrichten --speichern'.", "konfiguration")
         if getattr(args, "datum", ""):
             _datum_lesen(args.datum)  # Aufruffehler vor jedem Netzzugriff melden
         benutzer, kennwort = zugang_laden()
         sitzung = Sitzung(benutzer, kennwort)
+
+        if befehl == "einrichten":
+            print(json.dumps(_einrichten(benutzer, args), ensure_ascii=False))
+            return 0
 
         if befehl == "verbindung":
             kalender, _ = kalender_ermitteln(sitzung, benutzer, frisch=True)
             erlaubt = [k for k in kalender if k["name"] in ERLAUBTE_KALENDER]
             print(json.dumps({
                 "ok": True,
+                "eingerichtet": eingerichtet,
                 "kalender_gesamt": [k["name"] for k in kalender],
                 "kalender_erlaubt": [k["name"] for k in erlaubt],
+                "kalender_schreiben": sorted(SCHREIB_KALENDER & {k["name"] for k in erlaubt}),
                 "kalender_fehlend": sorted(ERLAUBTE_KALENDER - {k["name"] for k in erlaubt}),
             }, ensure_ascii=False))
             return 0
