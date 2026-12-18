@@ -2567,6 +2567,17 @@ class TestPruefberichtUmzug(_EinrichtungMixIn):
         self.assertIn("ersetzt", self.aus)
         self.assertIn("Transfer unklar", self.aus)
 
+    def test_umzug_mit_vorhandener_kopie_im_neuen_ziel_stoppt(self):
+        # Prüfbericht 14: liegt die Testmail schon im neuen Zielordner, entstünde eine zweite.
+        self._ziel()
+        quelle = next(mm for mm in self.s.boxes["Gefiltert"].mails.values())
+        self.s.neu("Aussortiert", quelle["roh"], quelle["flags"])
+        vorher = {n: sorted(b.mails) for n, b in self.s.boxes.items()}
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertIn("nicht eindeutig", self.aus)
+        self.assertFalse(self.moves())
+        self.assertEqual({n: sorted(b.mails) for n, b in self.s.boxes.items()}, vorher)
+
     def test_P2_zurueckholen_nicht_aus_systemordner(self):
         self._ziel()
         self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
@@ -3040,8 +3051,14 @@ class TestPruefbericht16Umzug(_EinrichtungMixIn):
 
     def test_umzug_ziel_nach_quellpruefung_ersetzt(self):
         self._ziel()
+        schreibend = []
+
         def wechsel(server, cmd, name):
-            if name == "Gefiltert" and cmd.startswith("UID FETCH"):
+            # Erst in der Quellprüfung unmittelbar vor dem MOVE (drittes schreibendes Öffnen der Quelle),
+            # nach der lesenden Vorprüfung beider Ordner.
+            if name == "Gefiltert" and cmd.startswith("SELECT"):
+                schreibend.append(1)
+            if len(schreibend) >= 3 and name == "Gefiltert" and cmd.startswith("UID FETCH"):
                 server.nach.remove(wechsel)
                 server.boxes["Aussortiert"] = Box(777)
         self.s.nach.append(wechsel)

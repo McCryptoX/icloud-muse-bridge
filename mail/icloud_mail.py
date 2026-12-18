@@ -3743,7 +3743,17 @@ def _testmail_umziehen(c, o, z):
     ok_del, grund = _pruefe_keine_deleted(c, alt)
     if not ok_del:
         raise Stopp(grund)
+    # Nur lesend: genau eine Testmail an der gemerkten Stelle, keine Kopie im neuen Zielordner.
+    funde = _testmail_orte(c, o, (alt, neu), digest)
+    if funde[alt] != (von_val, [st["uid"]]) or funde[neu] is None or funde[neu][1]:
+        raise Stopp(f"Testmail nicht eindeutig: Sie muss genau einmal in „{alt}“ liegen und darf in „{neu}“ "
+                    "noch nicht vorkommen. Beide Ordner prüfen. Nichts verschoben.")
+    von_val = oeffne(c, o, alt, schreiben=True)
+    if von_val != st["ordner_val"]:
+        raise Stopp(f"Kennung von „{alt}“ geändert. Nichts verschoben.")
     nach_val = oeffne(c, o, neu)
+    if nach_val != funde[neu][0]:
+        raise Stopp(f"Kennung von „{neu}“ geändert. Nichts verschoben.")
     u = {"phase": "vor_move", "von": alt, "nach": neu, "von_val": von_val, "nach_val": nach_val,
          "uid": st["uid"], "neue_bindung": _bindung(c, neu), "zeit_utc": jetzt()}
 
