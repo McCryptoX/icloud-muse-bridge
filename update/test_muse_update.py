@@ -522,5 +522,143 @@ class Ablauf(unittest.TestCase):
         self.assertIn("mail: 1", text)
 
 
+class Pruefbericht(Ablauf):
+    """Regressionsfälle aus dem Prüfbericht zu Release 4 (Nummern im Testnamen)."""
+
+    def kalender_b(self, version):
+        b = self.tmp / "kalender-b"
+        b.mkdir()
+        for name, daten in dateien("kalender", version).items():
+            (b / name).write_bytes(daten)
+        return b
+
+    def test_02_gemeinsamer_zustand_mit_mail_wird_abgelehnt(self):
+        zm = self.inst["mail"] / "zustand"
+        (zm / "arbeit").mkdir()
+        (zm / "arbeit" / "beleg.txt").write_text("fremd")
+        (zm / "sicherungen" / "vor-update").mkdir(parents=True)
+        (zm / "sicherungen" / "vor-update" / "Verlauf.json").write_text("{}")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = u.main(["--zustand", str(zm), "einrichten", "--mail", str(self.inst["mail"])])
+        self.assertEqual(code, 1)
+        self.assertEqual((zm / "arbeit" / "beleg.txt").read_text(), "fremd")
+        self.assertTrue((zm / "sicherungen" / "vor-update" / "Verlauf.json").exists())
+        self.assertFalse((zm / "update.json").exists())
+
+    def test_02_fremde_ordner_im_eigenen_zustand_bleiben(self):
+        (self.z / "arbeit").mkdir()
+        (self.z / "arbeit" / "fremd.txt").write_text("x")
+        self.veroeffentlichen(2, {"kalender": "2"})
+        self.assertIn("gehört nicht dem Updater", self.stopp("installieren", "--release", "2"))
+        self.assertTrue((self.z / "arbeit" / "fremd.txt").exists())
+        shutil.rmtree(self.z / "arbeit")
+        (self.z / "sicherungen" / "fremd").mkdir(parents=True)
+        for r in range(2, 7):
+            self.veroeffentlichen(r, {"kalender": str(r)})
+            self.ok("installieren", "--release", str(r))
+        self.assertTrue((self.z / "sicherungen" / "fremd").is_dir())
+        self.assertEqual(len([p for p in (self.z / "sicherungen").iterdir() if p.name != "fremd"]), u.SICHERUNGEN_BEHALTEN)
+
+    def test_04_nach_vorabtest_veraenderte_arbeitskopie_wird_nicht_eingesetzt(self):
+        alt = self.schnappschuss(self.inst["kalender"])
+        original = u.Updater.tests
+
+        def tests(upd, paket, ordner, python, version):
+            original(upd, paket, ordner, python, version)
+            if "arbeit" in Path(ordner).parts:
+                with open(Path(ordner) / HAUPT[paket], "ab") as f:
+                    f.write(b"\n")
+        self.veroeffentlichen(2, {"kalender": "2"})
+        with mock.patch.object(u.Updater, "tests", tests):
+            self.assertIn("weicht vom signierten Manifest ab", self.stopp("installieren", "--release", "2"))
+        self.assertEqual(self.schnappschuss(self.inst["kalender"]), alt)
+
+    def test_05_teilinstallation_wird_nicht_zurueckgestuft(self):
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        self.veroeffentlichen(3, {"mail": "3", "kalender": "3"})
+        self.stopp("installieren", "--release", "3")
+        self.assertEqual(self.version("mail"), "3")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").unlink()
+        self.ok("modus", "automatisch")
+        self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
+        self.assertIn("älter", self.ok("pruefen", "--jetzt"))
+        self.stopp("installieren", "--release", "2")
+        self.assertEqual((self.version("mail"), self.version("kalender")), ("3", "1"))
+
+    def test_05_neu_eingerichtete_neuere_version_wird_nicht_zurueckgestuft(self):
+        for name, daten in dateien("mail", "4").items():
+            (self.inst["mail"] / name).write_bytes(daten)
+        self.ok("modus", "automatisch")
+        self.veroeffentlichen(3, {"mail": "3"})
+        self.assertIn("ältere Version", self.lauf("pruefen", "--jetzt")[1])
+        self.assertEqual(self.version("mail"), "4")
+
+    def test_06_zurueck_nach_pfadwechsel_schreibt_nicht_in_die_andere_installation(self):
+        self.veroeffentlichen(2, {"kalender": "2"})
+        self.ok("installieren", "--release", "2")
+        b = self.kalender_b("8")
+        vorher = self.schnappschuss(b)
+        self.ok("einrichten", "--kalender", str(b))
+        self.assertIn("Nichts zurückgesetzt", self.stopp("zurueck"))
+        self.assertEqual(self.schnappschuss(b), vorher)
+        self.assertEqual(self.version("kalender"), "2")
+
+    def test_07_lokaler_schreibfehler_hinterlaesst_rueckweg(self):
+        original = u._schreibe_atomar
+        ziel = (self.inst["kalender"] / HAUPT["kalender"]).resolve()
+        gescheitert = []
+
+        def schreiben(pfad, daten, rechte=0o600):
+            if Path(pfad).resolve() == ziel and not gescheitert:
+                gescheitert.append(1)
+                raise PermissionError("simuliert")
+            return original(pfad, daten, rechte)
+        self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
+        with mock.patch.object(u, "_schreibe_atomar", schreiben):
+            text = self.stopp("installieren", "--release", "2")
+        self.assertIn("Lokaler Dateifehler", text)
+        self.assertEqual((self.version("mail"), self.version("kalender")), ("2", "1"))
+        z = self.zustand()
+        self.assertEqual(z["letzte_installation"]["pakete"], ["mail"])
+        self.assertIn(2, z["fehlgeschlagen"])
+        self.assertIn("ZURUECKGESETZT: mail 1", self.ok("zurueck"))
+
+    def test_11_beschaedigte_sicherung_wird_nicht_zurueckgeschrieben(self):
+        self.veroeffentlichen(2, {"kalender": "2"})
+        self.ok("installieren", "--release", "2")
+        li = self.zustand()["letzte_installation"]
+        (self.z / "sicherungen" / li["ordner"] / "kalender" / HAUPT["kalender"]).write_bytes(b"")
+        self.assertIn("beschädigt", self.stopp("zurueck"))
+        self.assertEqual(self.version("kalender"), "2")
+        self.assertEqual(self.zustand()["letzte_installation"], li)
+
+    def test_12_aktiver_maillauf_stoppt_zurueck_vor_jeder_aenderung(self):
+        import fcntl
+        self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
+        self.ok("installieren", "--release", "2")
+        with open(self.inst["mail"] / "zustand" / "lauf.sperre", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.stopp("zurueck")
+        self.assertEqual((self.version("mail"), self.version("kalender")), ("2", "2"))
+        self.assertEqual(self.zustand()["release"], 2)
+
+    def test_13_beschaedigte_update_json_wird_beim_einrichten_nicht_ueberschrieben(self):
+        (self.z / "update.json").write_bytes(b"{")
+        self.assertIn("beschädigt", self.stopp("einrichten", "--kalender", str(self.inst["kalender"])))
+        self.assertEqual((self.z / "update.json").read_bytes(), b"{")
+
+    def test_21_automatik_meldet_sich_nicht_mit_neu(self):
+        self.ok("modus", "automatisch")
+        self.veroeffentlichen(2, {"mail": "2"})
+        text = self.ok("pruefen", "--jetzt")
+        self.assertTrue(text.startswith("AUTOMATISCH: Release 2"), text)
+        self.assertNotIn("NEU:", text)
+
+
+
+# Die geerbten Abläufe laufen schon in Ablauf, nicht ein zweites Mal.
+for _name in [n for n in vars(Ablauf) if n.startswith("test_")]:
+    setattr(Pruefbericht, _name, None)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
