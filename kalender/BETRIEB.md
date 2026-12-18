@@ -1,4 +1,4 @@
-# Kalenderbetrieb · 1.8.0
+# Kalenderbetrieb · 1.8.1
 
 Lesen, Anlegen, Ändern/Verschieben und Löschen von iCloud-Terminen per CalDAV. Nur Python-Standardbibliothek, Python ≥ 3.9 mit Zeitzonendaten (`tzdata`).
 
@@ -22,7 +22,7 @@ python3 -B icloud_kalender.py einrichten --speichern A.json # Auswahl prüfen un
 python3 -B icloud_kalender.py einrichten --zeigen
 ```
 
-Erwartet werden 81 Offline-Tests.
+Alle Offline-Tests müssen mit OK enden. Die Anzahl nennt `unittest` selbst.
 
 Der Upload liegt außerhalb von `zustand/`. Er enthält eine JSON-Datei oder eine ZIP mit genau einer JSON-Datei. Mac-Beidateien (`__MACOSX/._*` und `.DS_Store`) zählen nicht mit. Die Datei enthält `apple_id` und `app_kennwort`. Ein eigenes `app_kennwort_kalender` hat Vorrang. Erlaubt sind 16 bis 19 Buchstaben aus dem ASCII-Alphabet, Ziffern oder Bindestriche nach Entfernen von Leerraum. Die Adresse darf höchstens 254 Zeichen lang sein und kein Passwort der Datei enthalten. Beim Import erscheint nur ihr erstes Zeichen und bei Apple-Adressen die Domain. Das Passwort wird nie ausgegeben.
 
@@ -65,7 +65,7 @@ Ein Termin ohne Ende hat `ende: null` und bleibt beim Verschieben ohne Ende, sol
 | `fehlerart` | Bedeutung | Reaktion |
 | --- | --- | --- |
 | `anmeldung` | Zugang abgelehnt (401) | nicht wiederholen, Nutzer informieren |
-| `netzwerk`, `server` | Verbindung oder iCloud gestört, auch ein Teilfehler einzelner Termine in einer Sammelantwort | Lesezugriffe höchstens einmal später wiederholen. Nach Schreibfehlern zuerst den Stand prüfen. Bei einem Teilfehler legt `anlegen` nichts an |
+| `netzwerk`, `server` | Verbindung oder iCloud gestört, auch ein Teilfehler einzelner Termine oder Kalender in einer Sammelantwort | Lesezugriffe höchstens einmal später wiederholen. Nach Schreibfehlern zuerst den Stand prüfen. Bei einem Teilfehler legt `anlegen` nichts an |
 | `konflikt` | Konflikt oder unklarer Schreibstatus | neu lesen, neu fragen |
 | `nicht_gefunden` | `id` existiert in diesem Kalender nicht | mit `termine` neu suchen |
 | `nicht_erlaubt` | Serie, Einladung, unklare Struktur oder unbekannte Zeitzone | nur in der Kalender-App ändern |

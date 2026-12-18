@@ -485,6 +485,26 @@ class Schreiben(Basis):
                 "<response><href>/x.ics</href><propstat><prop><C:calendar-data/></prop>"
                 "<status>HTTP/1.1 500 Internal Server Error</status></propstat></response>"))
 
+    def test_teilfehler_in_der_kalenderliste_stoppt(self):
+        # Prüfbericht Release 5, B4: Ein Kalender mit Fehlerstatus fehlt sonst still.
+        echt = self.server.anfrage
+        kaputt = ('<response><href>/123456/calendars/b/</href><propstat><prop><displayname/>'
+                  '<resourcetype/></prop><status>HTTP/1.1 500 Internal Server Error</status></propstat></response>')
+
+        def anfrage(sitzung, methode, url, koerper=None, tiefe=None, kopf=None):
+            code, kopfzeilen, daten = echt(sitzung, methode, url, koerper, tiefe, kopf)
+            if methode == "PROPFIND" and url.endswith("/calendars/"):
+                daten = daten.replace(b"</multistatus>", kaputt.encode() + b"</multistatus>")
+            return code, kopfzeilen, daten
+        with mock.patch.object(self.server, "anfrage", anfrage):
+            d = self.fehler("server", "verbindung")
+        self.assertIn("Teilfehler", d["fehler"])
+        # Eine einzelne nicht lesbare oder fehlende Eigenschaft ist kein Teilfehler.
+        for code in ("403 Forbidden", "404 Not Found"):
+            k._multistatus_pruefen(self.server._ms(
+                f"<response><href>/x/</href><propstat><prop><displayname/></prop>"
+                f"<status>HTTP/1.1 {code}</status></propstat></response>"), eigenschaft_ok=(403, 404))
+
     def test_sommerzeit_dauer_ist_echte_zeit(self):
         for tag in ("2099-03-29", "2099-10-25"):
             with self.subTest(tag=tag):

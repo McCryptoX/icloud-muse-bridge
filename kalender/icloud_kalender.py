@@ -95,7 +95,7 @@ SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
 VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
 EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
@@ -751,18 +751,20 @@ def _xml(daten: bytes):
         raise Fehler("Antwort des Servers ist kein gueltiges XML.", "server") from None
 
 
-def _multistatus_pruefen(daten: bytes, *, fehlend_ok: bool = False) -> None:
+def _multistatus_pruefen(daten: bytes, *, fehlend_ok: bool = False,
+                         eigenschaft_ok: tuple[int, ...] = (404,)) -> None:
     """Eine 207-Antwort ist nur vollständig, wenn keine Ressource einen Fehler meldet.
 
-    Erlaubt sind 2xx, 404 für eine einzelne fehlende Eigenschaft und, nur bei
+    Erlaubt sind 2xx, für eine einzelne Eigenschaft die Codes aus eigenschaft_ok (404,
+    bei PROPFIND auch 403 für eine nicht lesbare Eigenschaft) und, nur bei
     calendar-multiget, 404 für eine angefragte Adresse, die es nicht gibt."""
     for antwort in _xml(daten).iter("{DAV:}response"):
-        stati = [(x.text or "", fehlend_ok) for x in antwort.findall("D:status", NS)]
-        stati += [(x.text or "", True) for x in antwort.findall("D:propstat/D:status", NS)]
-        for text, nicht_da_ok in stati:
+        stati = [(x.text or "", (404,) if fehlend_ok else ()) for x in antwort.findall("D:status", NS)]
+        stati += [(x.text or "", eigenschaft_ok) for x in antwort.findall("D:propstat/D:status", NS)]
+        for text, erlaubt in stati:
             m = re.search(r"HTTP/\d(?:\.\d)?\s+(\d{3})", text)
             code = int(m[1]) if m else None
-            if code is not None and (200 <= code < 300 or (code == 404 and nicht_da_ok)):
+            if code is not None and (200 <= code < 300 or code in erlaubt):
                 continue
             raise Fehler(f"Kalender meldet einen Teilfehler ({text.strip() or 'Status unlesbar'}). "
                          "Ergebnis unvollständig, nichts geändert.", "server", code)
@@ -802,6 +804,8 @@ def kalender_liste(sitzung: Sitzung, home_url: str) -> list[dict]:
                b'<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
                b'<D:prop><D:displayname/><D:resourcetype/></D:prop></D:propfind>')
     _, _, daten = sitzung.anfrage("PROPFIND", home_url, koerper, tiefe="1")
+    # Sonst fehlte ein Kalender mit Teilfehler still in der Liste.
+    _multistatus_pruefen(daten, eigenschaft_ok=(403, 404))
     ergebnis = []
     for antwort in _xml(daten).iter("{DAV:}response"):
         href = _text(antwort, "D:href")
