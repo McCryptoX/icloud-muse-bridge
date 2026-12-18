@@ -656,9 +656,233 @@ class Pruefbericht(Ablauf):
 
 
 
+class Pruefbericht6(Pruefbericht):
+    """Regressionsfälle aus dem Prüfbericht zu Release 6 (U-Nummern im Testnamen)."""
+
+    def sicherung(self, paket):
+        li = self.zustand()["letzte_installation"]
+        return self.z / "sicherungen" / li.get("sicherungen", {}).get(paket, li["ordner"]) / paket
+
+    def test_u1_alter_rueckweg_ohne_pfad_trifft_nach_einrichten_nicht_den_neuen_ordner(self):
+        self.veroeffentlichen(2, {"kalender": "2"})
+        self.ok("installieren", "--release", "2")
+        # So schreibt 1.0.0 Rückweg und Sicherung: ohne pfade, sicherungen, pfad und sha256.
+        z = self.zustand()
+        for feld in ("pfade", "sicherungen"):
+            z["letzte_installation"].pop(feld, None)
+        (self.z / "update.json").write_text(json.dumps(z), encoding="utf-8")
+        info = self.sicherung("kalender") / "SICHERUNG.json"
+        alt = json.loads(info.read_text())
+        info.write_text(json.dumps({"dateien": alt["dateien"], "vorhanden": alt["vorhanden"]}))
+        b = self.kalender_b("2")
+        vorher = self.schnappschuss(b)
+        self.ok("einrichten", "--kalender", str(b))
+        self.assertIn("Nichts zurückgesetzt", self.stopp("zurueck"))
+        self.assertEqual(self.schnappschuss(b), vorher)
+        self.assertEqual(self.version("kalender"), "2")
+
+    def test_u3_veraenderte_arbeitskopie_startet_update_bereit_nicht(self):
+        original_tests, original_run = u.Updater.tests, u.subprocess.run
+        starts, umgebungen = [], []
+
+        def tests(upd, paket, ordner, python, version):
+            original_tests(upd, paket, ordner, python, version)
+            if "arbeit" in Path(ordner).parts and getattr(self, "aendern", False):
+                with open(Path(ordner) / HAUPT[paket], "ab") as f:
+                    f.write(b"\n")
+
+        def run(befehl, *a, **kw):
+            if "update-bereit" in befehl:
+                starts.append(befehl)
+                umgebungen.append(kw.get("env"))
+            return original_run(befehl, *a, **kw)
+        self.veroeffentlichen(2, {"mail": "2"})
+        with mock.patch.object(u.Updater, "tests", tests), mock.patch.object(u.subprocess, "run", run):
+            self.aendern = True
+            self.assertIn("weicht vom signierten Manifest ab", self.stopp("installieren", "--release", "2"))
+            self.assertEqual(starts, [])
+            self.assertEqual(self.version("mail"), "1")
+            # Unverändert startet es, ohne ICLOUD-Variablen.
+            self.aendern = False
+            self.ok("installieren", "--release", "2")
+        self.assertEqual(len(starts), 1)
+        self.assertFalse([k for k in umgebungen[0] if k.startswith("ICLOUD_")])
+        self.assertEqual(self.version("mail"), "2")
+
+    def test_u4_abschlussfehler_laesst_den_rueckweg_auffindbar(self):
+        original = u.Updater.speichern
+
+        def speichern(upd, d):
+            if d.get("release") == 2:
+                raise PermissionError("simuliert")
+            return original(upd, d)
+        self.veroeffentlichen(2, {"kalender": "2"})
+        with mock.patch.object(u.Updater, "speichern", speichern):
+            self.assertEqual(self.lauf("installieren", "--release", "2")[0], 1)
+        self.assertEqual(self.version("kalender"), "2")
+        self.assertIn("ZURUECKGESETZT: kalender 1", self.ok("zurueck"))
+
+    def test_u4_gescheiterte_wiederherstellung_laesst_den_rueckweg_auffindbar(self):
+        original = u._schreibe_atomar
+        ordner = self.inst["kalender"]
+        alt = self.schnappschuss(ordner)
+
+        def schreiben(pfad, daten, rechte=0o600):
+            if Path(pfad).parent.resolve() == ordner.resolve() and Path(pfad).name == "test_paket.py":
+                os.chmod(ordner, 0o500)
+                raise PermissionError("simuliert")
+            return original(pfad, daten, rechte)
+        self.addCleanup(os.chmod, ordner, 0o700)
+        self.veroeffentlichen(2, {"kalender": "2"})
+        with mock.patch.object(u, "_schreibe_atomar", schreiben):
+            text = self.stopp("installieren", "--release", "2")
+        self.assertIn("Gemischter Stand", text)
+        self.assertNotIn("Nichts installiert", text)
+        os.chmod(ordner, 0o700)
+        self.assertEqual(self.zustand()["letzte_installation"]["pakete"], ["kalender"])
+        self.ok("zurueck")
+        self.assertEqual(self.schnappschuss(ordner), alt)
+
+    def test_u5_fehlender_name_in_vorhanden_stoppt_vor_jeder_aenderung(self):
+        self.u5("vorhanden")
+
+    def test_u5_fehlende_einzelpruefsumme_stoppt_vor_jeder_aenderung(self):
+        self.u5("summe")
+
+    def u5(self, variante):
+                self.veroeffentlichen(2, {"kalender": "2"})
+                self.ok("installieren", "--release", "2")
+                info_pfad = self.sicherung("kalender") / "SICHERUNG.json"
+                info = json.loads(info_pfad.read_text())
+                if variante == "vorhanden":
+                    info["vorhanden"].remove(HAUPT["kalender"])
+                else:
+                    info["sha256"].pop(HAUPT["kalender"])
+                    with open(self.sicherung("kalender") / HAUPT["kalender"], "ab") as f:
+                        f.write(b"\n")
+                info_pfad.write_text(json.dumps(info))
+                vorher = self.schnappschuss(self.inst["kalender"])
+                self.stopp("zurueck")
+                self.assertEqual(self.schnappschuss(self.inst["kalender"]), vorher)
+
+    def test_u6_schreibgeschuetztes_ziel_stoppt_zurueck_vor_der_ersten_ersetzung(self):
+        self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
+        self.ok("installieren", "--release", "2")
+        os.chmod(self.inst["mail"], 0o500)
+        self.addCleanup(os.chmod, self.inst["mail"], 0o700)
+        self.assertIn("Nichts zurückgesetzt", self.stopp("zurueck"))
+        self.assertEqual((self.version("mail"), self.version("kalender")), ("2", "2"))
+        self.assertEqual(self.zustand()["release"], 2)
+        self.assertFalse([p for p in self.inst["kalender"].iterdir() if p.name.startswith(".tmp-update")])
+        os.chmod(self.inst["mail"], 0o700)
+        self.ok("zurueck")
+        self.assertEqual((self.version("mail"), self.version("kalender")), ("1", "1"))
+
+    def test_u7_zweiter_versuch_behaelt_die_erste_teilsicherung(self):
+        mail_alt, kal_alt = self.schnappschuss(self.inst["mail"]), self.schnappschuss(self.inst["kalender"])
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
+        self.stopp("installieren", "--release", "2")
+        self.assertEqual((self.version("mail"), self.version("kalender")), ("2", "1"))
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").unlink()
+        # Derselbe Zeitstempel wie beim ersten Versuch: der zweite bekommt einen eigenen Ordner.
+        erster = self.zustand()["letzte_installation"]["sicherungen"]["mail"]
+        stempel = erster.split("-r")[0]
+        with mock.patch.object(u, "_zeitmarke", lambda: stempel):
+            self.ok("installieren", "--release", "2")
+        li = self.zustand()["letzte_installation"]
+        self.assertEqual(li["pakete"], ["mail", "kalender"])
+        self.assertEqual(li["sicherungen"]["mail"], erster)
+        self.assertEqual(li["sicherungen"]["kalender"], erster + "-1")
+        self.ok("zurueck")
+        self.assertEqual(self.schnappschuss(self.inst["mail"]), mail_alt)
+        self.assertEqual(self.schnappschuss(self.inst["kalender"]), kal_alt)
+        self.assertEqual(self.zustand()["release"], 0)
+
+    def test_u8_einrichten_waehrend_installation_wird_abgelehnt(self):
+        original = u.Updater.tests
+        b = self.kalender_b("1")
+        parallel = []
+
+        def tests(upd, paket, ordner, python, version):
+            if not parallel:
+                parallel.append(self.lauf("einrichten", "--kalender", str(b)))
+            return original(upd, paket, ordner, python, version)
+        self.veroeffentlichen(2, {"kalender": "2"})
+        with mock.patch.object(u.Updater, "tests", tests):
+            self.ok("installieren", "--release", "2")
+        code, text = parallel[0]
+        self.assertEqual(code, 1, text)
+        self.assertIn("anderer Update-Lauf", text)
+        self.assertEqual(self.zustand()["installationen"]["kalender"]["pfad"], str(self.inst["kalender"].resolve()))
+        # Danach geht es.
+        self.ok("einrichten", "--kalender", str(b))
+        self.assertEqual(self.zustand()["installationen"]["kalender"]["pfad"], str(b.resolve()))
+
+    def test_u9_relativer_zustand_funktioniert_auch_fuer_mail(self):
+        alt = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, alt)
+        self.veroeffentlichen(2, {"mail": "2"})
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = u.main(["--zustand", self.z.name, "installieren", "--release", "2"])
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(self.version("mail"), "2")
+
+    def test_u10_unvollstaendige_update_json_bleibt_unveraendert(self):
+        for feld, wert in (("modus", None), ("installationen", {"mail": {"python": "x"}}),
+                           ("letzte_installation", {"release": 2}), ("uebersprungen", "3")):
+            with self.subTest(feld=feld):
+                z = json.loads((self.z / "update.json").read_text(encoding="utf-8"))
+                if wert is None:
+                    z.pop(feld)
+                else:
+                    z[feld] = wert
+                roh = json.dumps(z).encode()
+                sicher = (self.z / "update.json").read_bytes()
+                (self.z / "update.json").write_bytes(roh)
+                self.assertIn("unvollständig", self.stopp("einrichten", "--kalender", str(self.inst["kalender"])))
+                self.assertEqual((self.z / "update.json").read_bytes(), roh)
+                (self.z / "update.json").write_bytes(sicher)
+
+    def test_u11_abgelehnte_rueckstufung_wird_am_selben_tag_nicht_wiederholt(self):
+        for name, daten in dateien("kalender", "3").items():
+            (self.inst["kalender"] / name).write_bytes(daten)
+        self.ok("modus", "automatisch")
+        self.veroeffentlichen(2, {"kalender": "2"})
+        manifest_abrufe = lambda: len([a for a in self.abrufe if a in (u.MANIFEST_URL, u.SIGNATUR_URL)])
+        self.assertIn("ältere Version", self.lauf("pruefen")[1])
+        self.assertEqual(manifest_abrufe(), 2)
+        self.assertIn("HEUTE-SCHON-GEPRUEFT", self.ok("pruefen"))
+        self.assertEqual(manifest_abrufe(), 2)
+        self.assertIn(2, self.zustand()["fehlgeschlagen"])
+        self.assertEqual(self.version("kalender"), "3")
+        # Mit --jetzt kommt ein Angebot statt eines weiteren automatischen Versuchs.
+        self.assertIn("FEHLGESCHLAGEN", self.ok("pruefen", "--jetzt"))
+
+    def test_u14_zwei_pakete_im_selben_ordner_werden_abgelehnt(self):
+        for name, daten in dateien("kalender", "1").items():
+            if name != "test_paket.py":
+                (self.inst["mail"] / name).write_bytes(daten)
+        vorher = (self.z / "update.json").read_bytes()
+        self.assertIn("selben Ordner", self.stopp("einrichten", "--kalender", str(self.inst["mail"])))
+        self.assertEqual((self.z / "update.json").read_bytes(), vorher)
+        # Auch ein schon so eingetragener Zustand installiert nichts.
+        z = self.zustand()
+        z["installationen"]["kalender"]["pfad"] = str(self.inst["mail"]) + "/."
+        (self.z / "update.json").write_text(json.dumps(z), encoding="utf-8")
+        mail_vorher = self.schnappschuss(self.inst["mail"])
+        self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
+        self.assertIn("selben Ordner", self.stopp("installieren", "--release", "2"))
+        self.assertEqual(self.schnappschuss(self.inst["mail"]), mail_vorher)
+
+
+
 # Die geerbten Abläufe laufen schon in Ablauf, nicht ein zweites Mal.
 for _name in [n for n in vars(Ablauf) if n.startswith("test_")]:
     setattr(Pruefbericht, _name, None)
+for _name in [n for n in vars(Pruefbericht) if n.startswith("test_")]:
+    setattr(Pruefbericht6, _name, None)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

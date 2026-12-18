@@ -1,4 +1,4 @@
-# Updatebetrieb · 1.1.0
+# Updatebetrieb · 1.2.0
 
 Diese Anleitung ist für dich, Muse. `muse_update.py` hält Mail und Kalender aktuell. Es installiert nur Releases, die mit dem Release-Schlüssel des Projekts signiert sind. Vorher prüft es jede Datei gegen ihre signierte Prüfsumme und lässt alle Offline-Tests laufen. Python ab 3.9, nur Standardbibliothek.
 
@@ -20,7 +20,9 @@ python3 -B muse_update.py pruefen --jetzt
 
 Standard ist `python3.12` für Mail und `python3` für Kalender und Update. Andere Programme mit `--python-mail`, `--python-kalender` oder `--python-update`.
 
-Der Zustand des Updaters liegt in `zustand/` neben `muse_update.py`. Mit `--zustand` nie den Ordner von Mail oder Kalender oder deren `zustand/` angeben. Das Programm lehnt eine solche Überschneidung ab.
+Der Zustand des Updaters liegt in `zustand/` neben `muse_update.py`. Mit `--zustand` nie den Ordner von Mail oder Kalender oder deren `zustand/` angeben. Das Programm lehnt eine solche Überschneidung ab. Mail, Kalender und Update brauchen je einen eigenen Ordner. Einen gemeinsamen Ordner lehnt `einrichten` ab.
+
+`einrichten` wartet nicht auf einen laufenden Update-Lauf, sondern stoppt mit „Ein anderer Update-Lauf ist aktiv“. Dann später erneut. Ist `update.json` unvollständig oder widersprüchlich, stoppt jeder Befehl, ohne die Datei zu ändern. Dann dem Nutzer berichten, nicht von Hand reparieren.
 
 ## Täglich
 
@@ -31,7 +33,7 @@ Beim ersten Mail- oder Kalenderaufruf des Tages `python3 -B muse_update.py pruef
 | `HEUTE-SCHON-GEPRUEFT`, `AKTUELL`, `UEBERSPRUNGEN` | Nichts. Nicht erwähnen. |
 | `NEU` | Dem Nutzer kurz Release, Versionen und Änderungen nennen und fragen: Installieren, Überspringen oder künftig automatisch? |
 | `OFFEN` | Eine frühere Frage ist noch unbeantwortet. Höchstens einmal am Tag daran erinnern. |
-| `FEHLGESCHLAGEN` | Dem Nutzer sagen, dass dieses Release zuletzt nicht installiert werden konnte. Nur nach seinem Ja erneut `installieren`. |
+| `FEHLGESCHLAGEN` | Dem Nutzer sagen, dass dieses Release zuletzt nicht installiert werden konnte. Nur nach seinem Ja erneut `installieren`. Das gilt auch für eine abgelehnte Rückstufung. |
 | `AUTOMATISCH` | Modus automatisch, die Installation läuft. Nicht nachfragen. Endet die Ausgabe mit `FERTIG`, kurz berichten, welche Versionen jetzt laufen. Endet sie mit `GESTOPPT`, Grund nennen. |
 | `GESTOPPT` | Grund nennen. Nichts umgehen. Am nächsten Tag läuft die Prüfung von selbst wieder. |
 
@@ -48,8 +50,9 @@ Danach die Mail- und Kalenderläufe wie gewohnt fortsetzen.
 1. Manifest und Signatur laden und prüfen. Passt die Signatur nicht, wird nichts geladen und nichts installiert.
 2. Nur die geänderten Teile laden. Jede Datei muss genau die signierte Prüfsumme haben.
 3. Offline-Tests der neuen Version in einem leeren Arbeitsordner, mit leerem Ersatz-Profil und ohne Zugangsdaten.
-4. Mail: Ein Lauf darf nicht aktiv sein, und `update-bereit` darf keinen Vorgang mitten in einer Aktion melden. Sonst Abbruch, nichts geändert.
+4. Mail: Ein Lauf darf nicht aktiv sein, und `update-bereit` darf keinen Vorgang mitten in einer Aktion melden. Sonst Abbruch, nichts geändert. `update-bereit` läuft aus einer frischen Kopie genau der eben geprüften Dateien, mit leerem Ersatz-Profil und ohne `ICLOUD_`-Variablen.
 5. Bisherige Programmdateien mit Prüfsummen nach `zustand/sicherungen/` sichern. Neue Dateien nur einsetzen, wenn sie unmittelbar vorher noch der signierten Prüfsumme entsprechen. Tests am Zielort wiederholen und danach jede Datei erneut gegen das Manifest prüfen. Scheitert etwas, auch ein lokaler Schreibfehler, wird dieses Paket sofort zurückgesetzt. Schon fertige Pakete bleiben installiert und lassen sich mit `zurueck` zurücksetzen.
+6. Der Rückweg steht in `update.json`, bevor die erste Datei eines Pakets ersetzt wird. Scheitert danach auch das sofortige Zurücksetzen, meldet das Programm „Gemischter Stand“. Dann dem Nutzer berichten und nach Behebung der Ursache, mit seinem Ja, `zurueck` ausführen. Ein zweiter Versuch desselben Releases behält die Sicherungen des ersten Versuchs. `zurueck` bringt dann alle Pakete auf den Stand vor dem ersten Versuch.
 
 Kein Paket wird auf eine ältere Version gesetzt, auch nicht nach einer Teilinstallation. Das kann nur `zurueck`.
 
@@ -59,7 +62,7 @@ Kein Paket wird auf eine ältere Version gesetzt, auch nicht nach einer Teilinst
 
 ## Zurücksetzen
 
-`zurueck` setzt die Programmdateien der letzten Installation zurück und überspringt dieses Release künftig. Nur nach dem Ja des Nutzers. Vor der ersten Änderung prüft es alles: Die Sicherung muss unversehrt sein, jedes Paket noch im selben Ordner eingerichtet sein, aus dem gesichert wurde, und Mail darf keinen aktiven Lauf haben. Sonst stoppt es und ändert nichts. Der Zustand bleibt, wie er ist. Eine ältere Version liest neuere Zustandsformate unter Umständen nicht. Sie stoppt dann, statt etwas falsch zu machen. Danach `verbindung` von Mail und Kalender prüfen und das Ergebnis berichten.
+`zurueck` setzt die Programmdateien der letzten Installation zurück und überspringt dieses Release künftig. Nur nach dem Ja des Nutzers. Vor der ersten Änderung prüft es alles: Die Sicherung muss unversehrt und ihre Dateiliste widerspruchsfrei sein, jedes Paket noch im selben Ordner eingerichtet sein, aus dem gesichert wurde, und Mail darf keinen aktiven Lauf haben. Dann legt es alle Rückgabedateien in allen Zielordnern bereit, bevor es die erste ersetzt. Ist ein Ordner nicht beschreibbar, stoppt es und ändert nichts. Bricht es trotzdem mittendrin ab, bleibt der Rückweg gespeichert und `zurueck` lässt sich wiederholen. Einen Rückweg ohne Pfadangabe aus 1.0.0 ordnet `einrichten` vor einem Ordnerwechsel dem bisherigen Ordner zu. Der Zustand bleibt, wie er ist. Eine ältere Version liest neuere Zustandsformate unter Umständen nicht. Sie stoppt dann, statt etwas falsch zu machen. Danach `verbindung` von Mail und Kalender prüfen und das Ergebnis berichten.
 
 ## Weitere Befehle
 

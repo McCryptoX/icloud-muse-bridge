@@ -18,7 +18,7 @@ Diese Anleitung ist für dich, Muse. Dein Nutzer hat dir den Link zu diesem Repo
 Frag den Nutzer: **Mail, Kalender oder beides?**
 
 Prüfe außerdem, ob schon eine Installation da ist, also `~/workspace/icloud-mail/` oder `~/workspace/icloud-kalender/` mit einem Ordner `zustand/`. Wenn ja, ist das ein **Update**:
-- Gibt es `~/workspace/icloud-update/muse_update.py`, läuft das Update nur darüber: dort `python3 -B muse_update.py pruefen --jetzt` und weiter nach `update/BETRIEB.md`. Dann nichts von Hand kopieren und Schritt 2 und 3 auslassen. Das Update-Programm prüft Signatur, Prüfsummen, Tests und einen laufenden Mail-Vorgang, das Kopieren von Hand nicht.
+- Gibt es `~/workspace/icloud-update/muse_update.py`, läuft das Update nur darüber: dort `python3 -B muse_update.py pruefen --jetzt` und weiter nach der dortigen `BETRIEB.md`. Dann nichts von Hand kopieren und Schritt 2, 3 und 8 auslassen. Das Update-Programm prüft Signatur, Prüfsummen, Tests und einen laufenden Mail-Vorgang, das Kopieren von Hand nicht.
 - Fehlt das Update-Programm, gelten Schritt 2 und 3, danach Schritt 8. Vor dem Kopieren im Mail-Ordner `python3.12 -B icloud_mail.py update-bereit` ausführen. Meldet es einen Vorgang in Arbeit, stoppen und berichten.
 - Beim Kopieren `zustand/` und Schlüssel erhalten. Beim Laden können die Programme alte Zugangsdateien verschlüsselt ersetzen. Alte Mail-Prüflisten neu erstellen. Vormerkungen ohne Kontobindung nach `mail/BETRIEB.md` einzeln prüfen.
 - Die vorhandenen Einstellungen gelten weiter.
@@ -47,9 +47,10 @@ Schlägt ein Test fehl, stoppst du und berichtest.
 
 - **Mail:** `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py`, `test_icloud_realistisch.py`, `BETRIEB.md`, `MUSE-PROMPT.txt` und `einstellungen.example.json` nach `~/workspace/icloud-mail/` kopieren.
 - **Kalender:** `icloud_kalender.py`, `test_icloud_kalender.py`, `BETRIEB.md`, `MUSE-PROMPT.txt`, `einstellungen.example.json` und `zugang.example.json` nach `~/workspace/icloud-kalender/` kopieren.
-- Je einen Ordner `zustand/` mit Rechten 700 anlegen, falls er fehlt.
+- **Update:** Fehlt `~/workspace/icloud-update/muse_update.py`, jetzt `update/muse_update.py`, `update/test_muse_update.py` und `update/BETRIEB.md` nach `~/workspace/icloud-update/` kopieren. Eingerichtet wird es erst in Schritt 8.
+- Je einen Ordner `zustand/` mit Rechten 700 anlegen, falls er fehlt. Für das Update nicht, den legt es selbst an.
 - Nach dem Kopieren die Tests im Installationsordner noch einmal laufen lassen.
-- Danach den temporären Ordner löschen.
+- Erst danach den temporären Ordner löschen.
 
 ## Schritt 4: Zugang, das Einzige, was der Nutzer selbst macht
 
@@ -112,7 +113,7 @@ Erst nach dem ausdrücklichen Ja: `move-test --ausfuehren`. Wird später ein and
 
 ## Schritt 8: Updates
 
-Kopiere `update/muse_update.py`, `update/test_muse_update.py` und `update/BETRIEB.md` nach `~/workspace/icloud-update/` und folge dort `update/BETRIEB.md`: Tests, `einrichten` mit den installierten Teilen, dann `pruefen --jetzt`. Erkläre dem Nutzer in zwei Sätzen: Neue Versionen werden nur installiert, wenn sie vom Projekt signiert sind und alle Tests bestehen. Standard ist, dass du vorher fragst. Er kann jederzeit „automatisch“ wählen.
+War das Update schon eingerichtet (Schritt 1), entfällt dieser Schritt. Sonst liegen die drei Dateien seit Schritt 3 in `~/workspace/icloud-update/`. Folge dort der kopierten `BETRIEB.md`: Tests, `einrichten` mit den installierten Teilen, dann `pruefen --jetzt`. Erkläre dem Nutzer in zwei Sätzen: Neue Versionen werden nur installiert, wenn sie vom Projekt signiert sind und alle Tests bestehen. Standard ist, dass du vorher fragst. Er kann jederzeit „automatisch“ wählen.
 
 ## Schritt 9: Abschluss
 

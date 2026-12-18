@@ -35,8 +35,16 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.1.0"
-AENDERUNGEN = """1.1.0
+VERSION = "1.2.0"
+AENDERUNGEN = """1.2.0
+  Nach dem Prüfbericht zu Release 6: Vor dem ersten Austausch eines Pakets steht der Rückweg in
+  update.json, auch bei späteren Schreibfehlern. Ein zweiter Versuch desselben Releases behält die
+  Sicherungen des ersten. zurueck bereitet alle Dateien in allen Zielordnern vor, bevor es eine ersetzt,
+  und prüft die Sicherungsliste vollständig. update-bereit läuft nur aus einer frisch geprüften Kopie,
+  ohne ICLOUD-Variablen. einrichten nimmt die Updatesperre, sichert die Zuordnung alter Rückwege und
+  lehnt einen gemeinsamen Ordner für zwei Pakete ab. update.json wird vor jeder Änderung vollständig
+  geprüft. Relativer --zustand funktioniert. Eine abgelehnte Rückstufung zählt als fehlgeschlagen.
+1.1.0
   Nach dem Prüfbericht zu Release 4: Zustandsordner darf sich nicht mit einer Installation oder deren
   zustand/ überschneiden; nur selbst angelegte Arbeits- und Sicherungsordner werden entfernt. Beim
   Einsetzen und nach den Tests am Zielort wird jede Datei erneut gegen das Manifest geprüft. Kein Paket
@@ -322,6 +330,10 @@ def sha256(daten):
     return hashlib.sha256(daten).hexdigest()
 
 
+def _zeitmarke():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
 def jetzt():
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -390,7 +402,7 @@ def _sperre(pfad, meldung):
 # ---------- Zustand des Updaters ----------
 
 ARBEIT_MARKE = ".icloud-update-arbeit"
-SICHERUNG_NAME = re.compile(r"\d{8}T\d{6}Z-r\d+")
+SICHERUNG_NAME = re.compile(r"\d{8}T\d{6}Z-r\d+(?:-\d{1,3})?")
 
 
 def _versions_schluessel(version):
@@ -405,6 +417,64 @@ def _hoechstes_release(d):
     return max([d.get("release", 0)] + list(d.get("paket_release", {}).values()))
 
 
+def _zustand_pruefen(d):
+    """Prüft update.json vollständig, bevor irgendetwas damit geschrieben wird."""
+    if not isinstance(d, dict) or d.get("format") != 1 or not isinstance(d.get("installationen"), dict):
+        raise UpdateFehler("update.json hat ein unbekanntes Format. Nichts geändert.")
+
+    def zahl(x):
+        return type(x) is int and x >= 0
+
+    def zahlen(x):
+        return isinstance(x, list) and all(zahl(i) for i in x)
+
+    def text(x):
+        return isinstance(x, str) and bool(x)
+
+    fehler = []
+    if d.get("modus") not in ("fragen", "automatisch"):
+        fehler.append("modus")
+    if not zahl(d.get("release", 0)):
+        fehler.append("release")
+    for feld in ("uebersprungen", "fehlgeschlagen"):
+        if not zahlen(d.get(feld, [])):
+            fehler.append(feld)
+    if not isinstance(d.get("verlauf", []), list):
+        fehler.append("verlauf")
+    iv = d.get("installationen_verlauf", [])
+    if not isinstance(iv, list) or not all(isinstance(e, dict) and text(e.get("ordner")) for e in iv):
+        fehler.append("installationen_verlauf")
+    pr = d.get("paket_release", {})
+    if not isinstance(pr, dict) or not all(k in PAKETE and zahl(v) for k, v in pr.items()):
+        fehler.append("paket_release")
+    if d.get("angebot") is not None and not zahl(d["angebot"]):
+        fehler.append("angebot")
+    if d.get("letzte_pruefung") is not None and not isinstance(d["letzte_pruefung"], str):
+        fehler.append("letzte_pruefung")
+    for paket, e in d["installationen"].items():
+        if paket not in PAKETE or not isinstance(e, dict) or not text(e.get("pfad")) \
+                or not (e.get("python") is None or text(e["python"])):
+            fehler.append(f"installationen.{paket}")
+    li = d.get("letzte_installation")
+    if li is not None:
+        pakete = li.get("pakete") if isinstance(li, dict) else None
+        if (not isinstance(li, dict) or not zahl(li.get("release")) or not zahl(li.get("vorher_release"))
+                or not text(li.get("ordner")) or not isinstance(pakete, list) or not pakete
+                or len(set(map(str, pakete))) != len(pakete) or not all(p in PAKETE for p in pakete)):
+            fehler.append("letzte_installation")
+        else:
+            for feld in ("pfade", "sicherungen"):
+                w = li.get(feld, {})
+                if not isinstance(w, dict) or not all(k in pakete and text(v) for k, v in w.items()):
+                    fehler.append(f"letzte_installation.{feld}")
+            if not all(SICHERUNG_NAME.fullmatch(v) for v in (li.get("sicherungen") or {}).values()):
+                fehler.append("letzte_installation.sicherungen")
+    if fehler:
+        raise UpdateFehler(f"update.json ist unvollständig oder widersprüchlich ({', '.join(fehler)}). "
+                           "Nichts geändert.")
+    return d
+
+
 def _ueberschneidung(a, b):
     a, b = Path(a).resolve(), Path(b).resolve()
     return a == b or a in b.parents or b in a.parents
@@ -412,7 +482,8 @@ def _ueberschneidung(a, b):
 
 class Updater:
     def __init__(self, zustand):
-        self.z = Path(zustand)
+        # Absolut, aber ohne Symlinks aufzulösen: die Symlinkprüfung am Zustandsordner bleibt wirksam.
+        self.z = Path(os.path.abspath(str(zustand)))
 
     # Zustand
     def _zustand_ordner(self):
@@ -434,9 +505,7 @@ class Updater:
             d = json.loads(daten.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             raise UpdateFehler("update.json ist beschädigt. Nichts geändert.") from None
-        if not isinstance(d, dict) or d.get("format") != 1 or not isinstance(d.get("installationen"), dict):
-            raise UpdateFehler("update.json hat ein unbekanntes Format. Nichts geändert.")
-        return d
+        return _zustand_pruefen(d)
 
     def speichern(self, d):
         self._zustand_ordner()
@@ -444,7 +513,21 @@ class Updater:
         _schreibe_atomar(self.z / "update.json", (json.dumps(d, ensure_ascii=False, indent=1) + "\n").encode())
 
     def ueberschneidung_pruefen(self, d):
-        """Der Zustand des Updaters darf weder eine Installation noch deren zustand/ enthalten oder darin liegen."""
+        """Der Zustand des Updaters darf weder eine Installation noch deren zustand/ enthalten oder darin liegen.
+        Jedes Paket braucht einen eigenen Ordner, sonst überschreiben sich gleichnamige Dateien."""
+        inst = sorted(d.get("installationen", {}).items())
+        for i, (a, ea) in enumerate(inst):
+            for b, eb in inst[i + 1:]:
+                pa, pb = Path(ea["pfad"]), Path(eb["pfad"])
+                gleich = pa.resolve() == pb.resolve()
+                if not gleich and pa.exists() and pb.exists():
+                    try:
+                        gleich = os.path.samefile(str(pa), str(pb))
+                    except OSError:
+                        gleich = False
+                if gleich:
+                    raise UpdateFehler(f"{a} und {b} sind im selben Ordner eingerichtet ({pa}). Nichts geändert. "
+                                       "Jedes Paket braucht einen eigenen Ordner.")
         for paket, eintrag in d.get("installationen", {}).items():
             if paket == "update":
                 continue  # Der eigene Zustand liegt regulär im Ordner des Updaters.
@@ -524,17 +607,34 @@ class Updater:
                 if erwartet is not None and r.stdout.strip() != erwartet:
                     raise UpdateFehler(f"{paket}: Version {r.stdout.strip()[:40]!r} statt {erwartet!r}.")
 
-    def mail_bereit(self, staging, mail_pfad, python):
-        """Fragt das neue Mailprogramm, ob im bestehenden Zustand ein Vorgang offen ist."""
-        zustand = mail_pfad / "zustand"
+    def mail_bereit(self, quelle, mail_pfad, python, summen=None):
+        """Fragt das Mailprogramm, ob im bestehenden Zustand ein Vorgang offen ist.
+
+        Mit summen läuft es aus einer frischen Kopie genau der Bytes, die eben gegen das signierte
+        Manifest geprüft wurden. Weicht die Arbeitskopie ab, startet nichts."""
+        zustand = Path(os.path.abspath(str(mail_pfad))) / "zustand"
         if not zustand.exists():
             return
-        try:
-            r = subprocess.run([python, "-B", "-E", str(staging / "icloud_mail.py"), "--zustand", str(zustand),
-                                "update-bereit"], cwd=str(staging), stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, timeout=120)
-        except (OSError, subprocess.TimeoutExpired) as ex:
-            raise UpdateFehler(f"mail: update-bereit nicht ausführbar ({type(ex).__name__}).") from None
+        quelle = Path(os.path.abspath(str(quelle)))
+        with tempfile.TemporaryDirectory(prefix="icloud-update-bereit-") as tmp:
+            ordner = quelle
+            if summen is not None:
+                ordner = Path(tmp) / "mail"
+                ordner.mkdir(mode=0o700)
+                for name, summe in summen.items():
+                    daten = _lies_regulaer(quelle / name)
+                    if daten is None or sha256(daten) != summe:
+                        raise UpdateFehler(f"{name}: Arbeitskopie weicht vom signierten Manifest ab. "
+                                           "update-bereit nicht gestartet, nichts eingesetzt.")
+                    _schreibe_atomar(ordner / name, daten)
+            heim = Path(tmp) / "heim"
+            heim.mkdir(mode=0o700)
+            try:
+                r = subprocess.run([python, "-B", "-E", PAKETE["mail"][1], "--zustand", str(zustand),
+                                    "update-bereit"], cwd=str(ordner), env=self._umgebung(str(heim)),
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            except (OSError, subprocess.TimeoutExpired) as ex:
+                raise UpdateFehler(f"mail: update-bereit nicht ausführbar ({type(ex).__name__}).") from None
         if r.returncode != 0:
             grund = ((r.stderr or r.stdout).strip().splitlines()[-1:] or ["ohne Angabe"])[0]
             if grund.startswith("GESTOPPT: "):
@@ -598,26 +698,92 @@ class Updater:
             info = json.loads(_lies_regulaer(sicherung / "SICHERUNG.json", 64 * 1024).decode())
         except (AttributeError, UnicodeDecodeError, ValueError):
             raise UpdateFehler("Sicherung ist unlesbar. Nichts zurückgesetzt.") from None
+        Updater._sicherung_liste_pruefen(info)
         if ziel is not None and info.get("pfad") and info["pfad"] != str(Path(ziel).resolve()):
             raise UpdateFehler(f"Sicherung gehört zu {info['pfad']}, eingerichtet ist inzwischen {ziel}. "
                                "Nichts zurückgesetzt.")
         inhalt = {}
+        summen = info.get("sha256")
         for name in info["vorhanden"]:
             daten = _lies_regulaer(sicherung / name)
-            soll = info.get("sha256", {}).get(name)
-            if daten is None or (soll is not None and sha256(daten) != soll):
+            soll = summen.get(name) if summen is not None else None
+            if daten is None or (summen is not None and sha256(daten) != soll):
                 raise UpdateFehler(f"Sicherung von {name} ist beschädigt. Nichts zurückgesetzt.")
             inhalt[name] = daten
         return info, inhalt
 
+    @staticmethod
+    def _sicherung_liste_pruefen(info):
+        """dateien steuert Zurückschreiben und Entfernen, vorhanden das Lesen: beide müssen zusammenpassen.
+        Im neuen Format (mit sha256) braucht jede vorhandene Datei genau eine gültige Prüfsumme."""
+        def namen(x):
+            return (isinstance(x, list) and all(isinstance(n, str) and NAME_MUSTER.fullmatch(n) for n in x)
+                    and len(set(x)) == len(x))
+        if not isinstance(info, dict) or not namen(info.get("dateien")) or not namen(info.get("vorhanden")) \
+                or not set(info["vorhanden"]) <= set(info["dateien"]) or not info["dateien"]:
+            raise UpdateFehler("Sicherungsliste ist widersprüchlich. Nichts zurückgesetzt.")
+        if "sha256" in info:
+            summen = info["sha256"]
+            if (not isinstance(summen, dict) or set(summen) != set(info["vorhanden"])
+                    or not all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in summen.values())):
+                raise UpdateFehler("Prüfsummen der Sicherung sind unvollständig. Nichts zurückgesetzt.")
+        if info.get("pfad") is not None and not isinstance(info["pfad"], str):
+            raise UpdateFehler("Sicherungsliste ist widersprüchlich. Nichts zurückgesetzt.")
+
+    @staticmethod
+    def _rueckgabe_vorbereiten(ziel, gelesen):
+        """Schreibt alle Rückgabedateien als temporäre Dateien in den Zielordner, ersetzt noch nichts.
+        Ein schreibgeschützter oder voller Ordner fällt so vor der ersten Ersetzung auf."""
+        info, inhalt = gelesen
+        plan, vorbereitet = [], []
+        try:
+            for name in info["dateien"]:
+                if name in inhalt:
+                    fd, tmp = tempfile.mkstemp(dir=str(ziel), prefix=".tmp-update-rueck-")
+                    vorbereitet.append(tmp)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(inhalt[name])
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.chmod(tmp, 0o600)
+                    plan.append((tmp, ziel / name))
+                elif (ziel / name).exists() and not (ziel / name).is_symlink():
+                    plan.append((None, ziel / name))
+            if not os.access(str(ziel), os.W_OK | os.X_OK):
+                raise PermissionError(f"{ziel} ist nicht beschreibbar")
+        except BaseException:
+            Updater._rueckgabe_verwerfen(vorbereitet)
+            raise
+        return plan
+
+    @staticmethod
+    def _rueckgabe_verwerfen(tmps):
+        for tmp in tmps:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+    @staticmethod
+    def _rueckgabe_umsetzen(plan):
+        try:
+            for tmp, ziel in plan:
+                if tmp is None:
+                    os.unlink(str(ziel))
+                else:
+                    os.replace(tmp, str(ziel))
+        finally:
+            Updater._rueckgabe_verwerfen([t for t, _ in plan if t and os.path.exists(t)])
+        ordner = {str(z.parent) for _, z in plan}
+        for o in ordner:
+            fd = os.open(o, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
     @classmethod
     def _wiederherstellen(cls, sicherung, ziel, gelesen=None):
-        info, inhalt = gelesen or cls._sicherung_lesen(sicherung)
-        for name in info["dateien"]:
-            if name in inhalt:
-                _schreibe_atomar(ziel / name, inhalt[name])
-            elif (ziel / name).exists() and not (ziel / name).is_symlink():
-                os.unlink(str(ziel / name))
+        gelesen = gelesen or cls._sicherung_lesen(sicherung)
+        cls._rueckgabe_umsetzen(cls._rueckgabe_vorbereiten(ziel, gelesen))
 
     def _aufraeumen(self, d):
         ordner = self.z / "sicherungen"
@@ -626,6 +792,7 @@ class Updater:
         behalten = {e["ordner"] for e in d.get("installationen_verlauf", [])[-SICHERUNGEN_BEHALTEN:]}
         li = d.get("letzte_installation") or {}
         behalten.add(li.get("ordner"))
+        behalten |= set((li.get("sicherungen") or {}).values())
         eigene = {e["ordner"] for e in d.get("installationen_verlauf", [])}
         for eintrag in ordner.iterdir():
             # Nur selbst angelegte Sicherungen entfernen, nie fremde Ordner.
@@ -656,10 +823,25 @@ class Updater:
             self.speichern(d)
             ausgabe(f"AKTUELL: Release {m['release']} ist bereits installiert.")
             return []
-        self.ueberschneidung_pruefen(d)
-        self._rueckstufung_pruefen(d, m, pakete)
+        try:
+            self.ueberschneidung_pruefen(d)
+            self._rueckstufung_pruefen(d, m, pakete)
+        except UpdateFehler:
+            # Dauerhaft: ein automatischer Lauf versucht dieses Release nicht erneut.
+            if m["release"] not in d.setdefault("fehlgeschlagen", []):
+                d["fehlgeschlagen"].append(m["release"])
+            d.setdefault("verlauf", []).append({"zeit": jetzt(), "aktion": "installieren", "release": m["release"],
+                                                "pakete": [], "ergebnis": "abgelehnt"})
+            self.speichern(d)
+            raise
         self._zustand_ordner()
-        marke = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-r{m['release']}"
+        marke = _zeitmarke() + f"-r{m['release']}"
+        basis_marke, n = marke, 1
+        while (self.z / "sicherungen" / marke).exists() or (self.z / "sicherungen" / marke).is_symlink():
+            # Zweiter Versuch in derselben Sekunde: eigener Sicherungsordner, der erste bleibt unberührt.
+            if n > 999:
+                raise UpdateFehler("Kein freier Name für die Sicherung. Später erneut versuchen.")
+            marke, n = f"{basis_marke}-{n}", n + 1
         arbeit = self.z / "arbeit"
         if arbeit.exists() or arbeit.is_symlink():
             if arbeit.is_symlink() or not (arbeit / ARBEIT_MARKE).is_file():
@@ -669,6 +851,15 @@ class Updater:
         (arbeit / ARBEIT_MARKE).write_bytes(b"")
         sicherungen = self.z / "sicherungen" / marke
         erledigt = []
+        li_vorher = d.get("letzte_installation")
+        if li_vorher and li_vorher.get("release") == m["release"]:
+            # Fortsetzung desselben Releases: Sicherungen des ersten Versuchs bleiben der Rückweg.
+            li = json.loads(json.dumps(li_vorher))
+            li.setdefault("sicherungen", {p: li["ordner"] for p in li["pakete"]})
+            li.setdefault("pfade", {})
+        else:
+            li = {"release": m["release"], "vorher_release": d.get("release", 0), "ordner": marke,
+                  "pakete": [], "zeit": jetzt(), "pfade": {}, "sicherungen": {}}
         try:
             # 1. Alles laden und offline prüfen, bevor irgendetwas ersetzt wird.
             for paket in pakete:
@@ -683,14 +874,37 @@ class Updater:
                 sperre = self.mail_sperre(ziel) if paket == "mail" else contextlib.nullcontext()
                 with sperre:
                     if paket == "mail":
-                        self.mail_bereit(arbeit / paket, ziel, python)
+                        self.mail_bereit(arbeit / paket, ziel, python, summen)
+                    if not any(e.get("ordner") == marke for e in d.get("installationen_verlauf", [])):
+                        d.setdefault("installationen_verlauf", []).append({"ordner": marke, "release": m["release"]})
                     self._sichern(ziel, sicherungen / paket, dateien)
+                    # Rückweg speichern, bevor die erste Datei ersetzt wird.
+                    neu_im_rueckweg = paket not in li["sicherungen"]
+                    if neu_im_rueckweg:
+                        li["pakete"].append(paket)
+                        li["sicherungen"][paket] = marke
+                        li["pfade"][paket] = str(ziel.resolve())
+                    li["zeit"] = jetzt()
+                    d["letzte_installation"] = li
+                    self.speichern(d)
                     try:
                         self._einsetzen(arbeit / paket, ziel, summen)
                         self.tests(paket, ziel, python, m["pakete"][paket]["version"])
                         self._ziel_pruefen(ziel, summen)
-                    except BaseException:
-                        self._wiederherstellen(sicherungen / paket, ziel)
+                    except BaseException as ex:
+                        try:
+                            self._wiederherstellen(sicherungen / paket, ziel)
+                        except BaseException:
+                            # Der gespeicherte Rückweg bleibt, zurueck bringt den alten Stand.
+                            raise UpdateFehler(
+                                f"{paket}: Einsetzen gescheitert ({type(ex).__name__}) und Wiederherstellung "
+                                "ebenfalls. Gemischter Stand möglich. Ursache beheben, dann zurueck ausführen."
+                            ) from None
+                        if neu_im_rueckweg:
+                            li["pakete"].remove(paket)
+                            li["sicherungen"].pop(paket)
+                            li["pfade"].pop(paket)
+                            d["letzte_installation"] = li if li["pakete"] else li_vorher
                         raise
                 erledigt.append(paket)
                 d.setdefault("paket_release", {})[paket] = m["release"]
@@ -703,7 +917,8 @@ class Updater:
             if not isinstance(ex, Spaeter) and m["release"] not in d.setdefault("fehlgeschlagen", []):
                 d["fehlgeschlagen"].append(m["release"])
             self._abschluss(d, m, marke, erledigt, vollstaendig=False)
-            rest = f" Bereits installiert: {', '.join(erledigt)}." if erledigt else " Nichts installiert."
+            rest = f" Bereits installiert: {', '.join(erledigt)}." if erledigt else (
+                "" if "Gemischter Stand" in str(ex) else " Nichts installiert.")
             raise UpdateFehler(f"{ex}{rest}") from None
         finally:
             if arbeit.exists():
@@ -712,11 +927,7 @@ class Updater:
         return erledigt
 
     def _abschluss(self, d, m, marke, erledigt, vollstaendig):
-        if erledigt:
-            d["letzte_installation"] = {"release": m["release"], "vorher_release": d.get("release", 0),
-                                        "ordner": marke, "pakete": erledigt, "zeit": jetzt(),
-                                        "pfade": {p: str(self._install(d, p)[0].resolve()) for p in erledigt}}
-            d.setdefault("installationen_verlauf", []).append({"ordner": marke, "release": m["release"]})
+        # letzte_installation steht schon seit dem Austausch in update.json.
         if vollstaendig:
             d["release"] = m["release"]
             d.pop("angebot", None)
@@ -745,10 +956,29 @@ def _angebot_text(d, m, upd):
 
 
 def cmd_einrichten(a, upd):
+    # Erst ohne Schreiben prüfen, damit ein unzulässiger Zustandsort nicht angelegt wird. Dann unter
+    # der Updatesperre neu lesen, prüfen und speichern: kein paralleler Lauf überschreibt die Änderung.
+    _einrichten_plan(a, upd)
+    with _sperre_updater(upd):
+        d = _einrichten_plan(a, upd)
+        d.setdefault("verlauf", []).append({"zeit": jetzt(), "aktion": "einrichten"})
+        upd.speichern(d)
+    print("EINGERICHTET: " + ", ".join(f"{k} in {v['pfad']} ({v['python']})" for k, v in sorted(d["installationen"].items())))
+    print(f"Modus: {d['modus']}. Als Nächstes: pruefen --jetzt")
+
+
+def _einrichten_plan(a, upd):
     if upd.eingerichtet():
-        d = upd.laden()  # Beschädigt: Fehler, die Datei bleibt unverändert.
+        d = upd.laden()  # Beschädigt oder unvollständig: Fehler, die Datei bleibt unverändert.
     else:
         d = {"format": 1, "modus": "fragen", "release": 0, "uebersprungen": [], "installationen": {}}
+    li = d.get("letzte_installation")
+    if li:
+        # Rückweg aus 1.0.0 ohne Pfadangabe: die noch geltende Zuordnung festhalten, bevor sie sich ändert.
+        pfade = li.setdefault("pfade", {})
+        for paket in li["pakete"]:
+            if paket not in pfade and d["installationen"].get(paket):
+                pfade[paket] = str(Path(d["installationen"][paket]["pfad"]).resolve())
     eigene = Path(__file__).resolve().parent
     wuensche = {"mail": a.mail, "kalender": a.kalender, "update": a.update or str(eigene)}
     pythons = {"mail": a.python_mail, "kalender": a.python_kalender, "update": a.python_update}
@@ -764,10 +994,7 @@ def cmd_einrichten(a, upd):
         alt = d["installationen"].get(paket) or {}
         d["installationen"][paket] = {"pfad": str(p), "python": pythons[paket] or alt.get("python") or PAKETE[paket][2]}
     upd.ueberschneidung_pruefen(d)
-    d.setdefault("verlauf", []).append({"zeit": jetzt(), "aktion": "einrichten"})
-    upd.speichern(d)
-    print("EINGERICHTET: " + ", ".join(f"{k} in {v['pfad']} ({v['python']})" for k, v in sorted(d["installationen"].items())))
-    print(f"Modus: {d['modus']}. Als Nächstes: pruefen --jetzt")
+    return d
 
 
 def cmd_status(a, upd):
@@ -873,12 +1100,15 @@ def cmd_zurueck(a, upd):
         li = d.get("letzte_installation")
         if not li:
             raise UpdateFehler("Keine Installation zum Zurücksetzen gespeichert.")
-        basis = upd.z / "sicherungen" / li["ordner"]
-        _ordner_pruefen(basis, "Sicherung")
         # Erst alles prüfen: Zielordner unverändert, Sicherungen unversehrt, Mail bereit. Dann schreiben.
         plan = []
         for paket in reversed(li["pakete"]):
-            ziel, python = upd._install(d, paket)
+            basis = upd.z / "sicherungen" / (li.get("sicherungen") or {}).get(paket, li["ordner"])
+            _ordner_pruefen(basis, "Sicherung")
+            inst = upd._install(d, paket)
+            if inst is None:
+                raise UpdateFehler(f"{paket} ist nicht mehr eingerichtet. Nichts zurückgesetzt.")
+            ziel, python = inst
             frueher = (li.get("pfade") or {}).get(paket)
             if frueher and frueher != str(ziel.resolve()):
                 raise UpdateFehler(f"{paket} ist inzwischen in {ziel} eingerichtet, gesichert wurde {frueher}. "
@@ -889,10 +1119,25 @@ def cmd_zurueck(a, upd):
                 if paket == "mail":
                     stapel.enter_context(upd.mail_sperre(ziel))
                     upd.mail_bereit(ziel, ziel, python)
-            for paket, ziel, python, gelesen in plan:
-                upd._wiederherstellen(basis / paket, ziel, gelesen)
-                d.get("paket_release", {}).pop(paket, None)
-                print(f"ZURUECKGESETZT: {paket} {Updater.installierte_version(ziel, PAKETE[paket][1])}")
+            # Alle Rückgabedateien in allen Zielordnern vorbereiten, bevor die erste ersetzt wird.
+            vorbereitet = []
+            try:
+                for paket, ziel, python, gelesen in plan:
+                    vorbereitet.append(upd._rueckgabe_vorbereiten(ziel, gelesen))
+            except OSError as ex:
+                for teil in vorbereitet:
+                    upd._rueckgabe_verwerfen([t for t, _ in teil if t])
+                raise UpdateFehler(f"Zielordner nicht beschreibbar ({type(ex).__name__}). Nichts zurückgesetzt.") from None
+            try:
+                for i, (paket, ziel, python, gelesen) in enumerate(plan):
+                    upd._rueckgabe_umsetzen(vorbereitet[i])
+                    d.get("paket_release", {}).pop(paket, None)
+                    print(f"ZURUECKGESETZT: {paket} {Updater.installierte_version(ziel, PAKETE[paket][1])}")
+            except OSError as ex:
+                for teil in vorbereitet:
+                    upd._rueckgabe_verwerfen([t for t, _ in teil if t and os.path.exists(t)])
+                raise UpdateFehler(f"Zurücksetzen unvollständig ({type(ex).__name__}). Der Rückweg bleibt "
+                                   "gespeichert. Ursache beheben, dann zurueck erneut ausführen.") from None
         if li["release"] not in d.setdefault("uebersprungen", []):
             d["uebersprungen"].append(li["release"])
         d["release"] = li["vorher_release"]
