@@ -13,7 +13,7 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   lesen --ordner O --uid N [--anhaenge ORDNER]      eine Mail vollständig ausgeben (Text, HTML, Anhänge)
   suchen [--ordner O] [--von X] [--betreff X] [--text X] [--seit JJJJ-MM-TT] [--max 50]  (--max 0 = alle)
   entscheiden --datei D          Entscheidungen zur Prüfliste übernehmen
-  korrigieren --ordner O --uid N --entscheidung E --art A --grund G   Entscheidung nachträglich korrigieren
+  korrigieren --ordner O --uid N --entscheidung E --art A --grund G [--sha256 H]   Entscheidung nachträglich korrigieren
   anhaenge-offen                 behaltene Mails, deren Anhänge noch nicht bearbeitet sind
   anhaenge --ordner O --uid N [--bestand LISTE.json]   Anhänge einer Mail bereitlegen und auf Duplikate prüfen
   dropbox-hash --datei DATEI     Größe und Dropbox-Hash eines frischen Downloads berechnen
@@ -2879,8 +2879,17 @@ def cmd_korrigieren(a, z):
         h = sha(roh)
         iid = instanz_id(a.ordner, val, a.uid, h)
         verlauf, lern = lade(z / "Verlauf.json", {}), lade(z / "Lernregeln.json", {})
+        if a.sha256 and a.sha256.lower() != h:
+            raise Stopp(f"Unter UID {a.uid} liegt eine andere Mail als erwartet. Nichts geändert. Erst pruefen.")
         alt_k, alt_v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h)
-        if alt_v and alt_v.get("transfer") is not None:
+        if not alt_v:
+            # Nur eine schon entschiedene Mail korrigieren. Nach einem UIDVALIDITY-Wechsel kann unter
+            # derselben UID eine andere Mail liegen.
+            raise Stopp(f"Für die Mail unter UID {a.uid} gibt es keine frühere Entscheidung. Nichts geändert. "
+                        "Erst pruefen und entscheiden.")
+        if alt_v.get("konto_hash") and alt_v["konto_hash"] != _konto_hash():
+            raise Stopp("Die frühere Entscheidung gehört zu einem anderen Konto. Nichts geändert.")
+        if alt_v.get("transfer") is not None:
             raise Stopp("Ungeklärter Transfer. Beide Ordner prüfen, keine erneute Bewegung auslösen.")
         alt_ent = alt_v.get("entscheidung") if alt_v else None
         alt_art = alt_v.get("art") if alt_v else None
@@ -4565,6 +4574,7 @@ def main(argv=None):
     x = s.add_parser("entscheiden"); x.add_argument("--datei", required=True)
     x = s.add_parser("korrigieren"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True)
     x.add_argument("--entscheidung", required=True); x.add_argument("--art", required=True); x.add_argument("--grund", required=True)
+    x.add_argument("--sha256", help="SHA-256 der Mail aus der Prüfliste: bindet die Korrektur an genau diese Mail")
     s.add_parser("anhaenge-offen")
     x = s.add_parser("anhaenge"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True); x.add_argument("--bestand")
     x = s.add_parser("anhang-fertig"); x.add_argument("--datei", required=True)

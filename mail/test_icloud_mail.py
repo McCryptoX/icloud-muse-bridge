@@ -964,6 +964,34 @@ class Test(MailTestBasis):
         self.s.ordner["INBOX"]["mails"][1][0] = mail("Andere <x@x.test>", "Andere Mail", anhang="fremd.pdf")
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
 
+    def test_korrigieren_nach_uidvalidity_wechsel_trifft_keine_andere_mail(self):
+        # Prüfbericht 01: A geprüft und behalten, dann neue UIDVALIDITY und unter UID 1 liegt B.
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Rechnung A", extra="List-Unsubscribe: <https://shop.test/u>\r\n"))
+        self.lauf("pruefen"); a = self.liste()[0]
+        self.entscheide((a, "behalten", "rechnung"))
+        b = mail("Shop <b@shop.test>", "Angebot B", tage=1)
+        self.s.ordner["INBOX"].update(val=2, next=2, mails={1: [b, set(), dt.datetime.now(dt.timezone.utc), 5]})
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 1, "--entscheidung", "aussortieren",
+                                   "--art", "werbung", "--grund", "A"), 1)
+        self.assertIn("keine frühere Entscheidung", self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self.assertFalse(self.s.ordner["Gefiltert"]["mails"])
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertFalse([v for v in verlauf.values() if v.get("status") == "offen"])
+
+    def test_korrigieren_mit_sha256_bindet_an_die_gepruefte_mail(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Rechnung A"))
+        self.lauf("pruefen"); a = self.liste()[0]
+        self.entscheide((a, "behalten", "rechnung"))
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 1, "--entscheidung", "behalten",
+                                   "--art", "rechnung", "--grund", "x", "--sha256", "0" * 64), 1)
+        self.assertIn("andere Mail als erwartet", self.aus)
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 1, "--entscheidung", "behalten",
+                                   "--art", "sicherheit", "--grund", "x", "--sha256", a["sha256"]), 0, self.aus)
+
     def test_f16_alle_mime_teile_inline_pdf_eml_und_alt_text(self):
         # F16: namenloses Inline-PDF, angehängte EML, img alt-Text und normale Links
         self.start()
