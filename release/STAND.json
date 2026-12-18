@@ -1,8 +1,8 @@
 {
  "format": 1,
- "release": 8,
+ "release": 9,
  "datum": "2026-12-19",
- "commit": "7184d02cd7aff160039ed09a0bb8cfc8c09a4d73",
+ "commit": "863857de69627ae678529515e775a2b5d99fa28a",
  "pakete": {
   "mail": {
    "version": "2026-12-18.24",
@@ -32,12 +32,12 @@
    "version": "1.2.0",
    "dateien": {
     "muse_update.py": "d2c0aeb34784544850c448b461a717b4c6d9b424e746c6d1b722668c72e68cc7",
-    "test_muse_update.py": "89d043aa038e321dbf12d9c97c0d89a64326a52a0b73b7c31030fce98076088b",
+    "test_muse_update.py": "c2d06bd1d1b9aaadd2401d655b78172d6b69d97b3d38e154331c044a1a2c34c0",
     "BETRIEB.md": "081b866abc6177dd095789943f99d38182356ec1910e2c0cb7af5fc694182210"
    }
   }
  },
  "aenderungen": [
-  "Mail-Tests: Abmeldedaten in Berliner Zeit. Zwischen 0 und 1 Uhr Berliner Zeit scheiterte auf Rechnern in UTC sonst ein Test und damit die Installation. Das Mailprogramm selbst ist unverändert."
+  "Update-Tests: Schreibschutz wird simuliert statt mit chmod gesetzt. Als root (etwa in einem Container) scheiterten sonst zwei Tests und damit die Installation. Das Update-Programm selbst ist unverändert."
  ]
 }
