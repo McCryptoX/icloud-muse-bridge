@@ -2592,6 +2592,58 @@ class TestZugangVerschluesselt(_ZugangBasis):
 
 class TestPruefbericht16Zugang(_ZugangBasis):
     """Regressionstests aus den Prüfungen von .15 (Antigravity und ChatGPT): Zugang und Schlüssel."""
+    def test_doppelte_json_felder_stoppen(self):
+        self.alt()
+        m.passwort(self.z)
+        p = self.z / "zugang.json"
+        p.write_text(p.read_text().replace('{', '{"format": 99,', 1))
+        with self.assertRaises(m.Stopp):
+            m.passwort(self.z)
+
+    def test_format_2_kontofeld_fest(self):
+        self.alt()
+        m.passwort(self.z)
+        p = self.z / "zugang.json"
+        daten = json.loads(p.read_text())
+        daten["konto"] = daten.pop("apple_id")
+        p.write_text(json.dumps(daten))
+        with self.assertRaises(m.Stopp):
+            m.passwort(self.z)
+
+    def test_nicht_kanonisches_base64_stoppt(self):
+        self.alt()
+        m.passwort(self.z)
+        p = self.z / "zugang.json"
+        daten = json.loads(p.read_text())
+        v = daten["app_kennwort_verschluesselt"]
+        # Andere Schreibweise mit unverändertem dekodiertem letztem Byte.
+        nonce = v["nonce"]
+        v["nonce"] = nonce[:-3] + dict(zip("AQgw", "BRhx"))[nonce[-3]] + "=="
+        p.write_text(json.dumps(daten))
+        with self.assertRaises(m.Stopp):
+            m.passwort(self.z)
+
+    def test_upload_mit_vielen_trennzeichen_in_adresse(self):
+        pw = "abc-def-ghi-jk--"
+        p = self.tmp / "eingabe.json"
+        p.write_text(json.dumps({"apple_id": pw + "@example.invalid", "app_kennwort": pw}))
+        self.assertEqual(self.lauf("zugang", "--einlesen", p), 1)
+
+    def test_upload_ist_zugangsdatei(self):
+        self.alt()
+        p = self.z / "zugang.json"
+        vorher = p.read_bytes()
+        self.assertEqual(self.lauf("zugang", "--einlesen", p), 1)
+        self.assertEqual(p.read_bytes(), vorher)
+
+    def test_schluessel_unter_zustand(self):
+        self.alt()
+        p = self.z / "zugang.json"
+        schluessel = p.parent / "privat" / "schluessel"
+        with mock.patch.dict(os.environ, ICLOUD_MUSE_SCHLUESSEL=str(schluessel)):
+            with self.assertRaises(m.Stopp):
+                m._schluessel_getrennt(p)
+
     NEU = "qrst-uvwx-yzab-cdef"
 
     def alt(self, **felder):

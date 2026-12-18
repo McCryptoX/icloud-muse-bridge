@@ -762,6 +762,58 @@ class ZugangVerschluesselt(Basis):
 
 class ZugangPruefbericht16(Basis):
     """Regressionstests aus den Prüfungen von 1.7.0 (Antigravity und ChatGPT)."""
+    def test_doppelte_json_felder_stoppen(self):
+        self.schreibe({"benutzername": "a@example.invalid", "app_kennwort": self.KENNWORT})
+        k.zugang_laden()
+        p = k.ZUGANG
+        p.write_text(p.read_text().replace('{', '{"format": 99,', 1))
+        with self.assertRaises(k.Fehler):
+            k.zugang_laden()
+
+    def test_format_2_kontofeld_fest(self):
+        self.schreibe({"benutzername": "a@example.invalid", "app_kennwort": self.KENNWORT})
+        k.zugang_laden()
+        p = k.ZUGANG
+        daten = json.loads(p.read_text())
+        daten["konto"] = daten.pop("benutzername")
+        p.write_text(json.dumps(daten))
+        with self.assertRaises(k.Fehler):
+            k.zugang_laden()
+
+    def test_nicht_kanonisches_base64_stoppt(self):
+        self.schreibe({"benutzername": "a@example.invalid", "app_kennwort": self.KENNWORT})
+        k.zugang_laden()
+        p = k.ZUGANG
+        daten = json.loads(p.read_text())
+        v = daten["app_kennwort_verschluesselt"]
+        # Andere Schreibweise mit unverändertem dekodiertem letztem Byte.
+        nonce = v["nonce"]
+        v["nonce"] = nonce[:-3] + dict(zip("AQgw", "BRhx"))[nonce[-3]] + "=="
+        p.write_text(json.dumps(daten))
+        with self.assertRaises(k.Fehler):
+            k.zugang_laden()
+
+    def test_upload_mit_vielen_trennzeichen_in_adresse(self):
+        pw = "abc-def-ghi-jk--"
+        p = self.tmp / "eingabe.json"
+        p.write_text(json.dumps({"apple_id": pw + "@example.invalid", "app_kennwort": pw}))
+        self.assertEqual(self.lauf("zugang", "--einlesen", p)[0], 1)
+
+    def test_upload_ist_zugangsdatei(self):
+        self.schreibe({"benutzername": "a@example.invalid", "app_kennwort": self.KENNWORT})
+        p = k.ZUGANG
+        vorher = p.read_bytes()
+        self.assertEqual(self.lauf("zugang", "--einlesen", p)[0], 1)
+        self.assertEqual(p.read_bytes(), vorher)
+
+    def test_schluessel_unter_zustand(self):
+        self.schreibe({"benutzername": "a@example.invalid", "app_kennwort": self.KENNWORT})
+        p = k.ZUGANG
+        schluessel = p.parent / "privat" / "schluessel"
+        with mock.patch.dict(os.environ, ICLOUD_MUSE_SCHLUESSEL=str(schluessel)):
+            with self.assertRaises(k.Fehler):
+                k._schluessel_getrennt(p)
+
     KENNWORT = "abcd-efgh-ijkl-mnop"
     NEU = "qrst-uvwx-yzab-cdef"
 

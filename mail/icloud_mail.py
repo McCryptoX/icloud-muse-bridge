@@ -42,8 +42,11 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.16"
-AENDERUNGEN = """2026-12-18.16
+VERSION = "2026-12-18.17"
+AENDERUNGEN = """2026-12-18.17
+  Zugang: eindeutige JSON-Felder und Base64, Passwortprüfung auch bei vielen Trennzeichen.
+  Upload und Ablage getrennt halten, auch Schlüssel in Unterordnern von zustand sperren.
+2026-12-18.16
   Korrekturen nach zwei externen Prüfungen von .15: Prüfsumme mit Längenangaben (Verfahren /2, /1 wird
   umgestellt). zugang.json wird streng gelesen (kein Misch- oder Fremdformat). Adresse mit einem
   Passwort wird verworfen und nie vorgeschlagen. Schlüsselordner ohne Symlink, eigener Besitzer, 700.
@@ -330,9 +333,10 @@ def passwort(zustand):
         return wert
     ZUGANG_ART = "unbekannt"
     pfad = zustand / "zugang.json"
+    _schluessel_getrennt(pfad)
     roh = _zugang_roh(pfad)
     try:
-        daten = json.loads(roh.decode("utf-8"))
+        daten = _zugang_json(roh)
     except (UnicodeDecodeError, ValueError):
         raise Stopp("zugang.json ist kein gültiges JSON.") from None
     nutzer, wert, neu = _zugang_auswerten(daten, lambda: _schluessel(False))
@@ -488,7 +492,7 @@ def _schluessel_getrennt(ziel):
     if p is None:
         return
     k, z = os.path.realpath(p), os.path.realpath(ziel)
-    if k == z or os.path.dirname(k) == os.path.dirname(z):
+    if os.path.commonpath((k, os.path.dirname(z))) == os.path.dirname(z):
         raise _zf("Der Schlüssel darf nicht im Ordner der Zugangsdaten liegen. ICLOUD_MUSE_SCHLUESSEL prüfen. "
                   "Nichts geändert.")
 
@@ -530,6 +534,9 @@ def kennwort_entschluesseln(v, nutzer, k):
                 or v["verfahren"] not in (_KRYPTO_VERFAHREN, _KRYPTO_VERFAHREN_ALT)):
             raise ValueError
         nonce, geheim, mac = (base64.b64decode(v[x], validate=True) for x in ("nonce", "daten", "mac"))
+        for feld, wert in (("nonce", nonce), ("daten", geheim), ("mac", mac)):
+            if v[feld] != base64.b64encode(wert).decode("ascii"):
+                raise ValueError
         if len(nonce) != 16 or len(mac) != 32 or not 0 < len(geheim) <= 64:
             raise ValueError
     except (KeyError, TypeError, ValueError, binascii.Error):
@@ -563,14 +570,29 @@ def _adresse_mit_kennwort(nutzer, daten, kennwort):
     """True, wenn die Adresse das gewählte oder irgendein anderes Passwort aus der Datei enthält."""
     n = _ohne_trenner(nutzer)
     for w in (kennwort, *(daten.get(feld) for feld in _ZUGANG_ALLE_KENNWOERTER)):
-        if isinstance(w, str) and len(_ohne_trenner(w)) >= 12 and _ohne_trenner(w) in n:
-            return True
+        if isinstance(w, str):
+            kompakt = re.sub(r"\s", "", w)
+            normal = _ohne_trenner(kompakt)
+            if _APP_KENNWORT.fullmatch(kompakt) and kompakt.casefold() in nutzer.casefold():
+                return True
+            if normal and (len(normal) >= 12 or _APP_KENNWORT.fullmatch(kompakt)) and normal in n:
+                return True
     return False
 
 
 def _nutzer_gueltig(nutzer):
     return (isinstance(nutzer, str) and len(nutzer) <= 254 and nutzer.isprintable()
             and (nutzer == "" or _ADRESSE.fullmatch(nutzer) is not None))
+
+
+def _zugang_json(roh):
+    def eindeutig(paare):
+        daten = dict(paare)
+        if len(daten) != len(paare):
+            raise _zf("Doppelte Felder in den Zugangsdaten. Datei prüfen.")
+        return daten
+
+    return json.loads(roh.decode("utf-8-sig"), object_pairs_hook=eindeutig)
 
 
 def _zugang_auswerten(daten, schluessel):
@@ -581,13 +603,12 @@ def _zugang_auswerten(daten, schluessel):
     """
     if not isinstance(daten, dict):
         raise _zf("zugang.json muss ein JSON-Objekt sein.")
-    felder = [x for x in _ZUGANG_NUTZER if x in daten]
     if "format" in daten or "app_kennwort_verschluesselt" in daten:
-        if (type(daten.get("format")) is not int or daten["format"] != 2 or len(felder) != 1
-                or set(daten) != {"format", felder[0], "app_kennwort_verschluesselt"}
-                or not _nutzer_gueltig(daten[felder[0]])):
+        if (type(daten.get("format")) is not int or daten["format"] != 2
+                or set(daten) != {"format", "apple_id", "app_kennwort_verschluesselt"}
+                or not _nutzer_gueltig(daten["apple_id"])):
             raise _zf("zugang.json hat ein unbekanntes oder gemischtes Format. Zugangsdatei neu hochladen.")
-        nutzer = daten[felder[0]]
+        nutzer = daten["apple_id"]
         v = daten["app_kennwort_verschluesselt"]
         kennwort = kennwort_entschluesseln(v, nutzer, schluessel())
         neu = v["verfahren"] != _KRYPTO_VERFAHREN
@@ -661,7 +682,7 @@ def _zugang_upload_lesen(pfad, eigenes_kennwort):
                 *_ZIP_FEHLER):
             raise _zf("ZIP nicht lesbar.") from None
     try:
-        daten = json.loads(roh.decode("utf-8-sig"))
+        daten = _zugang_json(roh)
     except (UnicodeDecodeError, ValueError):
         raise _zf("Zugangsdatei ist kein gültiges JSON.") from None
     if not isinstance(daten, dict):
@@ -694,8 +715,9 @@ def _zugang_konto(z):
     Bei jedem Zweifel kein Vorschlag.
     """
     try:
+        _schluessel_getrennt(z / "zugang.json")
         roh = _zugang_roh(z / "zugang.json")
-        nutzer, _, _ = _zugang_auswerten(json.loads(roh.decode("utf-8")), lambda: _schluessel(False))
+        nutzer, _, _ = _zugang_auswerten(_zugang_json(roh), lambda: _schluessel(False))
     except (Stopp, OSError, ValueError):
         return ""
     return nutzer if _ADRESSE.fullmatch(nutzer) else ""
@@ -703,6 +725,8 @@ def _zugang_konto(z):
 
 def cmd_zugang(a, z):
     """Zugangsdaten aus der hochgeladenen Datei nach zustand/zugang.json (600). Gibt nie das Passwort aus."""
+    if Path(a.einlesen).resolve() == (z / "zugang.json").resolve():
+        raise Stopp("Upload und zugang.json müssen getrennte Dateien sein. Nichts löschen.")
     nutzer, kennwort = _zugang_upload_lesen(a.einlesen, "app_kennwort_mail")
     with sperre(z), _zugang_sperre(z):
         ziel = z / "zugang.json"
