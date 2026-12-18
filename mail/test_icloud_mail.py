@@ -383,6 +383,18 @@ class Test(MailTestBasis):
         m.schreibe(p, {"sha256": e["sha256"], "status": "nicht_noetig", "grund": "Test"})
         return Path(e["datei"]), p
 
+    def test_wiederholtes_entscheiden_aendert_nichts(self):
+        # Prüfbericht 15: dieselbe Entscheidungsdatei zweimal einlesen.
+        datei, p = self._arbeitskopie()
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 0, self.aus)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        lern = json.loads((self.z / "Lernregeln.json").read_text())
+        self.assertEqual(next(iter(verlauf.values()))["anhaenge_status"], "fertig")
+        self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "e.json"), 0, self.aus)
+        self.assertIn("schon genauso entschieden", self.aus)
+        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text()), verlauf)
+        self.assertEqual(json.loads((self.z / "Lernregeln.json").read_text()), lern)
+
     def test_journalfehler_behaelt_arbeitskopie(self):
         datei, p = self._arbeitskopie()
         with mock.patch.object(m, "schreibe", side_effect=OSError("Abbruch")):

@@ -2749,7 +2749,7 @@ def cmd_entscheiden(a, z):
         by_inst = {e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"]): e for e in eintraege}
         verlauf, lern = lade(z / "Verlauf.json", {}), lade(z / "Lernregeln.json", {})
         index = _lade_uid_index(z)
-        fertig, probleme = [], []
+        fertig, probleme, bereits = [], [], []
         gesehene_iids_stapel = {}
         for n in neu:
             iid = n.get("instanz_id")
@@ -2783,6 +2783,11 @@ def cmd_entscheiden(a, z):
             if alt_v and alt_v.get("entscheidung") == "behalten" and n.get("entscheidung") == "aussortieren":
                 probleme.append(f"{kurz}: bereits mit 'behalten' entschieden – zum Ändern sperrt entsch.")
                 continue
+            if (alt_v and alt_v.get("status") in ("offen", "bleibt") and alt_v.get("entscheidung") == n.get("entscheidung")
+                    and alt_v.get("art") == n.get("art")):
+                # Wiederholt eingelesen: nichts ändern, nichts doppelt zählen, Anhangsstand behalten.
+                bereits.append(kurz)
+                continue
             if n.get("entscheidung") not in ("behalten", "aussortieren") or n.get("art") not in ARTEN or not n.get("grund"):
                 probleme.append(f"{kurz}: entscheidung (behalten/aussortieren), art ({', '.join(sorted(ARTEN))}) und grund sind Pflicht")
                 continue
@@ -2806,9 +2811,9 @@ def cmd_entscheiden(a, z):
                 if n["art"] not in AUSSORTIEREN:
                     probleme.append(f"{kurz}: Art „{n['art']}“ ist in den Einstellungen nicht zum Aussortieren freigegeben")
                     continue
-            fertig.append((n, e, e_iid))
-        fertig = [(n, e, e_iid) for n, e, e_iid in fertig if gesehene_iids_stapel.get(e_iid) is True]
-        for n, e, e_iid in fertig:
+            fertig.append((n, e, e_iid, alt_v))
+        fertig = [(n, e, e_iid, alt_v) for n, e, e_iid, alt_v in fertig if gesehene_iids_stapel.get(e_iid) is True]
+        for n, e, e_iid, alt_v in fertig:
             betr_safe = "(Anmeldecode, Betreff ausgeblendet)" if n["art"] == "code" else maskiere_codes(e["betreff"], e["betreff"])
             verlauf[e_iid] = {
                 "konto_hash": _konto_hash(),
@@ -2830,13 +2835,20 @@ def cmd_entscheiden(a, z):
                 # Auffällige Mails: Anhänge nicht anfassen, nur melden
                 verlauf[e_iid]["anhaenge_status"] = "offen" if anhaenge_erlaubt(e["echtheit"]) else "gesperrt"
             if echtheit_voll(e["echtheit"]) and e["echtheit"]["originaldomain"]:
-                r = lern.setdefault(e["echtheit"]["originaldomain"], {"behalten": 0, "aussortieren": 0, "arten": {}})
-                r[n["entscheidung"]] += 1
-                r["arten"][n["art"]] = r["arten"].get(n["art"], 0) + 1
+                if alt_v and alt_v.get("entscheidung"):
+                    # Frühere Entscheidung derselben Mail ersetzen, nicht zusätzlich zählen.
+                    _lernregel_anpassen(lern, e["echtheit"]["originaldomain"], n["entscheidung"], n["art"],
+                                        alt_v.get("entscheidung"), alt_v.get("art"), n["grund"])
+                else:
+                    r = lern.setdefault(e["echtheit"]["originaldomain"], {"behalten": 0, "aussortieren": 0, "arten": {}})
+                    r[n["entscheidung"]] += 1
+                    r["arten"][n["art"]] = r["arten"].get(n["art"], 0) + 1
         schreibe(z / "Verlauf.json", verlauf)
         schreibe(z / "Lernregeln.json", lern)
-    print(f"{len(fertig)} Entscheidungen übernommen: {sum(n['entscheidung'] == 'behalten' for n, _, _ in fertig)} behalten, "
-          f"{sum(n['entscheidung'] == 'aussortieren' for n, _, _ in fertig)} aussortieren.")
+    print(f"{len(fertig)} Entscheidungen übernommen: {sum(n['entscheidung'] == 'behalten' for n, *_ in fertig)} behalten, "
+          f"{sum(n['entscheidung'] == 'aussortieren' for n, *_ in fertig)} aussortieren.")
+    if bereits:
+        print(f"{len(bereits)} schon genauso entschieden, unverändert: " + "; ".join(bereits[:5]))
     for p in probleme:
         print("NICHT übernommen –", p)
     alt_hashes = verlauf_altbestand_hashes(verlauf)
