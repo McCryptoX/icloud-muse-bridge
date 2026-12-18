@@ -18,6 +18,8 @@ Diese Anleitung ist für dich, Muse. Dein Nutzer hat dir den Link zu diesem Repo
 Frag den Nutzer: **Mail, Kalender oder beides?**
 
 Prüfe außerdem, ob schon eine Installation da ist, also `~/workspace/icloud-mail/` oder `~/workspace/icloud-kalender/` mit einem Ordner `zustand/`. Wenn ja, ist das ein **Update**:
+- Gibt es `~/workspace/icloud-update/muse_update.py`, läuft das Update nur darüber: dort `python3 -B muse_update.py pruefen --jetzt` und weiter nach `update/BETRIEB.md`. Dann nichts von Hand kopieren und Schritt 2 und 3 auslassen. Das Update-Programm prüft Signatur, Prüfsummen, Tests und einen laufenden Mail-Vorgang, das Kopieren von Hand nicht.
+- Fehlt das Update-Programm, gelten Schritt 2 und 3, danach Schritt 8. Vor dem Kopieren im Mail-Ordner `python3.12 -B icloud_mail.py update-bereit` ausführen. Meldet es einen Vorgang in Arbeit, stoppen und berichten.
 - Beim Kopieren `zustand/` und Schlüssel erhalten. Beim Laden können die Programme alte Zugangsdateien verschlüsselt ersetzen. Alte Mail-Prüflisten neu erstellen. Vormerkungen ohne Kontobindung nach `mail/BETRIEB.md` einzeln prüfen.
 - Die vorhandenen Einstellungen gelten weiter.
 - Den Dialog führst du nur, wenn der Nutzer etwas ändern möchte oder eine Einstellungsdatei fehlt. Fehlt `zustand/einstellungen.json` bei Mail oder Kalender, führst du den Dialog dieses Teils.
@@ -43,8 +45,8 @@ Schlägt ein Test fehl, stoppst du und berichtest.
 
 ## Schritt 3: Installieren
 
-- **Mail:** `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py`, `test_icloud_realistisch.py` und `BETRIEB.md` nach `~/workspace/icloud-mail/` kopieren.
-- **Kalender:** `icloud_kalender.py`, `test_icloud_kalender.py` und `BETRIEB.md` nach `~/workspace/icloud-kalender/` kopieren.
+- **Mail:** `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py`, `test_icloud_realistisch.py`, `BETRIEB.md`, `MUSE-PROMPT.txt` und `einstellungen.example.json` nach `~/workspace/icloud-mail/` kopieren.
+- **Kalender:** `icloud_kalender.py`, `test_icloud_kalender.py`, `BETRIEB.md`, `MUSE-PROMPT.txt`, `einstellungen.example.json` und `zugang.example.json` nach `~/workspace/icloud-kalender/` kopieren.
 - Je einen Ordner `zustand/` mit Rechten 700 anlegen, falls er fehlt.
 - Nach dem Kopieren die Tests im Installationsordner noch einmal laufen lassen.
 - Danach den temporären Ordner löschen.
