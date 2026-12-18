@@ -33,6 +33,17 @@
 !/kalender/einstellungen.example.json
 !/kalender/zugang.example.json
 
+!/update/
+/update/*
+!/update/muse_update.py
+!/update/test_muse_update.py
+!/update/BETRIEB.md
+
+!/release/
+/release/*
+!/release/STAND.json
+!/release/STAND.json.sig
+
 # Sicherheitsnetz, auch für später hinzugefügte Unterordner.
 zustand/
 zugang.json

@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""Update für icloud-muse-bridge: signierte Releases prüfen, testen, installieren und zurücksetzen.
+
+Nur Standardbibliothek, Python ab 3.9. Liest einmal am Tag das signierte Release-Manifest
+release/STAND.json aus dem Repository. Installiert wird nur, wenn
+
+  * die SSH-Signatur zum hier fest eingetragenen Release-Schlüssel passt,
+  * jede Datei genau die im Manifest signierte SHA-256-Prüfsumme hat,
+  * alle Offline-Tests der neuen Version in einem leeren Prüfordner bestehen,
+  * beim Mailprogramm kein Vorgang mitten in einer Aktion steht (update-bereit) und kein Lauf aktiv ist.
+
+Vor dem Einsetzen werden die bisherigen Programmdateien gesichert. Schlagen die Tests nach dem
+Einsetzen fehl, wird sofort zurückgesetzt. Die Ordner zustand/ von Mail und Kalender werden nie
+angefasst, ebenso der Schlüssel unter ~/.config/icloud-muse-bridge/.
+
+Befehle: einrichten, status, pruefen, installieren, ueberspringen, modus, zurueck.
+"""
+import argparse
+import base64
+import binascii
+import contextlib
+import datetime as dt
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = "1.0.0"
+AENDERUNGEN = """1.0.0
+  Erste Version: signierte Releases (SSH-Signatur, ECDSA P-521, ohne Zusatzpakete geprüft),
+  Prüfsumme je Datei, Offline-Tests vor und nach dem Einsetzen, Sicherung und Rücksetzen,
+  Modus fragen oder automatisch, Überspringen einzelner Releases."""
+
+REPO = "McCryptoX/icloud-muse-bridge"
+MANIFEST_URL = f"https://raw.githubusercontent.com/{REPO}/main/release/STAND.json"
+SIGNATUR_URL = MANIFEST_URL + ".sig"
+DATEI_URL = "https://raw.githubusercontent.com/{repo}/{commit}/{ordner}/{name}"
+NAMENSRAUM = b"icloud-muse-bridge-release"
+
+# Öffentlicher Release-Schlüssel. Nur ein Release, das mit dem passenden privaten Schlüssel signiert
+# ist, wird installiert. Ein neuer Schlüssel kommt nur über ein Release, das der bisherige signiert hat.
+RELEASE_SCHLUESSEL = (
+    "ecdsa-sha2-nistp521 "
+    "AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAHfMDzvwsFxUS4txQYdACgYEs+moR4yIEM3S5ArWZuq"
+    "T5qn4sLnMYmet83FNd/HQz5R2cXrHKhXwdMTTum3BihPYwAZMgO12lFnuXqhw9eFmRJKXZlYEdQZsKup0Z2OcHhTyWdmM35E"
+    "rqqF5FgpCI01KMMJ/pmRGidItjB6WvbU/56Zgg=="
+)
+
+# Paket: Ordner im Repository, Hauptprogramm, Standard-Python, Prüfbefehle.
+PAKETE = {
+    "mail": ("mail", "icloud_mail.py", "python3.12"),
+    "kalender": ("kalender", "icloud_kalender.py", "python3"),
+    "update": ("update", "muse_update.py", "python3"),
+}
+REIHENFOLGE = ("mail", "kalender", "update")
+GRENZE_MANIFEST = 64 * 1024
+GRENZE_SIGNATUR = 8 * 1024
+GRENZE_DATEI = 4 * 1024 * 1024
+TEST_ZEIT = 900
+SICHERUNGEN_BEHALTEN = 3
+NAME_MUSTER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+VERSION_MUSTER = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,31}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+HEX40 = re.compile(r"[0-9a-f]{40}")
+
+
+class UpdateFehler(Exception):
+    """Abbruch mit verständlichem Grund. Es wurde nichts geändert, sofern die Meldung nichts anderes sagt."""
+
+
+class SignaturFehler(UpdateFehler):
+    pass
+
+
+class Spaeter(UpdateFehler):
+    """Vorübergehend nicht möglich (Netz, aktiver Lauf, offener Mailvorgang). Kein Fehlschlag des Releases."""
+
+
+# ---------- ECDSA P-521 und SSH-Signaturen (PROTOCOL.sshsig), nur Prüfung ----------
+
+class _Kurve:
+    def __init__(self, name, p, a, b, gx, gy, n, laenge):
+        self.name, self.p, self.a, self.b, self.n, self.laenge = name, p, a, b, n, laenge
+        self.G = (gx, gy)
+
+
+P521 = _Kurve(
+    b"nistp521",
+    p=2 ** 521 - 1,
+    a=2 ** 521 - 1 - 3,
+    b=int("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf07"
+          "3573df883d2c34f1ef451fd46b503f00", 16),
+    gx=int("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de"
+           "3348b3c1856a429bf97e7e31c2e5bd66", 16),
+    gy=int("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761"
+           "353c7086a272c24088be94769fd16650", 16),
+    n=int("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d0"
+          "3bb5c9b8899c47aebb6fb71e91386409", 16),
+    laenge=66,
+)
+
+
+def _auf_kurve(k, punkt):
+    x, y = punkt
+    return 0 <= x < k.p and 0 <= y < k.p and (y * y - (x * x * x + k.a * x + k.b)) % k.p == 0
+
+
+def _addiere(k, p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % k.p == 0:
+            return None
+        steigung = (3 * x1 * x1 + k.a) * pow(2 * y1, -1, k.p) % k.p
+    else:
+        steigung = (y2 - y1) * pow(x2 - x1, -1, k.p) % k.p
+    x3 = (steigung * steigung - x1 - x2) % k.p
+    return x3, (steigung * (x1 - x3) - y1) % k.p
+
+
+def _mal(k, faktor, punkt):
+    ergebnis = None
+    for bit in bin(faktor)[2:]:
+        ergebnis = _addiere(k, ergebnis, ergebnis)
+        if bit == "1":
+            ergebnis = _addiere(k, ergebnis, punkt)
+    return ergebnis
+
+
+def _ecdsa_gueltig(k, q, e, r, s):
+    if not (1 <= r < k.n and 1 <= s < k.n):
+        return False
+    w = pow(s, -1, k.n)
+    x = _addiere(k, _mal(k, e * w % k.n, k.G), _mal(k, r * w % k.n, q))
+    return x is not None and x[0] % k.n == r
+
+
+class _Leser:
+    def __init__(self, daten):
+        self.daten, self.pos = daten, 0
+
+    def roh(self, anzahl):
+        if anzahl < 0 or self.pos + anzahl > len(self.daten):
+            raise SignaturFehler("Signatur unvollständig.")
+        teil = self.daten[self.pos:self.pos + anzahl]
+        self.pos += anzahl
+        return teil
+
+    def u32(self):
+        return int.from_bytes(self.roh(4), "big")
+
+    def string(self):
+        return self.roh(self.u32())
+
+    def mpint(self):
+        b = self.string()
+        if not b or b[0] & 0x80 or (len(b) > 1 and b[0] == 0 and not b[1] & 0x80):
+            raise SignaturFehler("Signaturwert nicht kanonisch.")
+        return int.from_bytes(b, "big")
+
+    def ende(self):
+        if self.pos != len(self.daten):
+            raise SignaturFehler("Zusätzliche Daten in der Signatur.")
+
+
+def _s(b):
+    return len(b).to_bytes(4, "big") + b
+
+
+def schluessel_lesen(text):
+    """Öffentlichen Schlüssel im OpenSSH-Format lesen. Rückgabe: (Blob, Punkt)."""
+    teile = text.split()
+    if len(teile) not in (2, 3) or teile[0] != "ecdsa-sha2-nistp521":
+        raise SignaturFehler("Release-Schlüssel hat ein unerwartetes Format.")
+    try:
+        blob = base64.b64decode(teile[1], validate=True)
+    except (binascii.Error, ValueError):
+        raise SignaturFehler("Release-Schlüssel ist kein gültiges Base64.") from None
+    leser = _Leser(blob)
+    typ, kurve, punkt = leser.string(), leser.string(), leser.string()
+    leser.ende()
+    if typ != b"ecdsa-sha2-nistp521" or kurve != P521.name or len(punkt) != 1 + 2 * P521.laenge or punkt[0] != 4:
+        raise SignaturFehler("Release-Schlüssel hat ein unerwartetes Format.")
+    q = (int.from_bytes(punkt[1:1 + P521.laenge], "big"), int.from_bytes(punkt[1 + P521.laenge:], "big"))
+    if not _auf_kurve(P521, q):
+        raise SignaturFehler("Release-Schlüssel liegt nicht auf der Kurve.")
+    return blob, q
+
+
+def _armor_lesen(text):
+    if len(text) > GRENZE_SIGNATUR:
+        raise SignaturFehler("Signaturdatei zu groß.")
+    try:
+        zeilen = text.decode("ascii").strip().splitlines()
+    except UnicodeDecodeError:
+        raise SignaturFehler("Signaturdatei ist kein ASCII.") from None
+    if (len(zeilen) < 3 or zeilen[0].strip() != "-----BEGIN SSH SIGNATURE-----"
+            or zeilen[-1].strip() != "-----END SSH SIGNATURE-----"):
+        raise SignaturFehler("Signaturdatei hat kein SSH-Signaturformat.")
+    try:
+        return base64.b64decode("".join(z.strip() for z in zeilen[1:-1]), validate=True)
+    except (binascii.Error, ValueError):
+        raise SignaturFehler("Signaturdatei ist kein gültiges Base64.") from None
+
+
+def signatur_pruefen(nachricht, signatur, schluessel=None):
+    """Prüft eine mit `ssh-keygen -Y sign -n icloud-muse-bridge-release` erstellte Signatur.
+
+    Erlaubt sind nur Version 1, genau der eingetragene Schlüssel, der Namensraum der Releases,
+    leeres Reserviertfeld, SHA-512 und eine ECDSA-P-521-Signatur. Alles andere wird abgelehnt.
+    """
+    blob_soll, q = schluessel_lesen(schluessel or RELEASE_SCHLUESSEL)
+    leser = _Leser(_armor_lesen(signatur))
+    if leser.roh(6) != b"SSHSIG" or leser.u32() != 1:
+        raise SignaturFehler("Unbekanntes Signaturformat.")
+    if leser.string() != blob_soll:
+        raise SignaturFehler("Signatur stammt nicht vom Release-Schlüssel.")
+    namensraum, reserviert, hashname, sig = leser.string(), leser.string(), leser.string(), leser.string()
+    leser.ende()
+    if namensraum != NAMENSRAUM:
+        raise SignaturFehler("Signatur gilt für einen anderen Zweck.")
+    if reserviert != b"" or hashname != b"sha512":
+        raise SignaturFehler("Signatur verwendet unerwartete Parameter.")
+    innen = _Leser(sig)
+    if innen.string() != b"ecdsa-sha2-nistp521":
+        raise SignaturFehler("Signaturverfahren passt nicht zum Schlüssel.")
+    werte = _Leser(innen.string())
+    innen.ende()
+    r, s = werte.mpint(), werte.mpint()
+    werte.ende()
+    signiert = (b"SSHSIG" + _s(NAMENSRAUM) + _s(b"") + _s(b"sha512")
+                + _s(hashlib.sha512(nachricht).digest()))
+    e = int.from_bytes(hashlib.sha512(signiert).digest(), "big")
+    if not _ecdsa_gueltig(P521, q, e, r, s):
+        raise SignaturFehler("Signatur ungültig.")
+
+
+# ---------- Manifest ----------
+
+def manifest_pruefen(daten):
+    """Strenges Lesen von release/STAND.json. Rückgabe: das geprüfte Objekt."""
+    try:
+        m = json.loads(daten.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise UpdateFehler("Manifest ist kein gültiges JSON.") from None
+    if not isinstance(m, dict) or set(m) != {"format", "release", "datum", "commit", "pakete", "aenderungen"}:
+        raise UpdateFehler("Manifest hat unerwartete Felder.")
+    if m["format"] != 1 or type(m["release"]) is not int or not 1 <= m["release"] < 10 ** 6:
+        raise UpdateFehler("Manifest: Format oder Releasenummer ungültig.")
+    if not isinstance(m["datum"], str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", m["datum"]):
+        raise UpdateFehler("Manifest: Datum ungültig.")
+    if not isinstance(m["commit"], str) or not HEX40.fullmatch(m["commit"]):
+        raise UpdateFehler("Manifest: Commit ungültig.")
+    aend = m["aenderungen"]
+    if (not isinstance(aend, list) or len(aend) > 30
+            or not all(isinstance(z, str) and 0 < len(z) <= 300 and z.isprintable() for z in aend)):
+        raise UpdateFehler("Manifest: Änderungstext ungültig.")
+    pakete = m["pakete"]
+    if not isinstance(pakete, dict) or not pakete or not set(pakete) <= set(PAKETE):
+        raise UpdateFehler("Manifest: unbekanntes Paket.")
+    for name, p in pakete.items():
+        if not isinstance(p, dict) or set(p) != {"version", "dateien"}:
+            raise UpdateFehler(f"Manifest: Paket {name} hat unerwartete Felder.")
+        if not isinstance(p["version"], str) or not VERSION_MUSTER.fullmatch(p["version"]):
+            raise UpdateFehler(f"Manifest: Version von {name} ungültig.")
+        dateien = p["dateien"]
+        if not isinstance(dateien, dict) or not 0 < len(dateien) <= 30 or PAKETE[name][1] not in dateien:
+            raise UpdateFehler(f"Manifest: Dateiliste von {name} ungültig.")
+        for datei, summe in dateien.items():
+            if (not NAME_MUSTER.fullmatch(datei) or datei in (".", "..") or datei == "zustand"
+                    or not isinstance(summe, str) or not HEX64.fullmatch(summe)):
+                raise UpdateFehler(f"Manifest: Datei in {name} ungültig.")
+    return m
+
+
+# ---------- Hilfen ----------
+
+def _holen(url, grenze):
+    if not url.startswith("https://raw.githubusercontent.com/"):
+        raise UpdateFehler("Unerwartete Adresse.")
+    anfrage = urllib.request.Request(url, headers={"User-Agent": "icloud-muse-bridge-update", "Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(anfrage, timeout=30) as antwort:
+            if not antwort.geturl().startswith("https://raw.githubusercontent.com/"):
+                raise UpdateFehler("Unerwartete Weiterleitung.")
+            daten = antwort.read(grenze + 1)
+    except urllib.error.HTTPError as ex:
+        raise Spaeter(f"Download fehlgeschlagen (HTTP {ex.code}).") from None
+    except (urllib.error.URLError, OSError) as ex:
+        raise Spaeter(f"Download fehlgeschlagen ({type(ex).__name__}).") from None
+    if len(daten) > grenze:
+        raise UpdateFehler("Download größer als erlaubt.")
+    return daten
+
+
+HOLEN = _holen  # Tests ersetzen diese Funktion, es gibt dort keine Verbindung.
+
+
+def sha256(daten):
+    return hashlib.sha256(daten).hexdigest()
+
+
+def jetzt():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def heute():
+    return dt.date.today().isoformat()
+
+
+def _schreibe_atomar(pfad, daten, rechte=0o600):
+    fd, tmp = tempfile.mkstemp(dir=str(pfad.parent), prefix=".tmp-update-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(daten)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, rechte)
+        os.replace(tmp, str(pfad))
+        ordner = os.open(str(pfad.parent), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(ordner)
+        finally:
+            os.close(ordner)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _lies_regulaer(pfad, grenze=GRENZE_DATEI):
+    """Liest eine Programmdatei ohne Symlinks. None, wenn sie fehlt."""
+    try:
+        fd = os.open(str(pfad), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as ex:
+        if ex.errno == errno.ELOOP:
+            raise UpdateFehler(f"{pfad.name} ist ein Symlink. Nichts geändert.") from None
+        raise
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise UpdateFehler(f"{pfad.name} ist keine eigene reguläre Datei. Nichts geändert.")
+        daten = f.read(grenze + 1)
+    if len(daten) > grenze:
+        raise UpdateFehler(f"{pfad.name} ist zu groß.")
+    return daten
+
+
+def _ordner_pruefen(pfad, was):
+    if pfad.is_symlink() or not pfad.is_dir():
+        raise UpdateFehler(f"{was} fehlt oder ist kein regulärer Ordner: {pfad}")
+
+
+@contextlib.contextmanager
+def _sperre(pfad, meldung):
+    fd = os.open(str(pfad), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Spaeter(meldung) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+# ---------- Zustand des Updaters ----------
+
+class Updater:
+    def __init__(self, zustand):
+        self.z = Path(zustand)
+
+    # Zustand
+    def _zustand_ordner(self):
+        if self.z.is_symlink():
+            raise UpdateFehler("zustand/ des Updaters darf kein Symlink sein.")
+        self.z.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(str(self.z), 0o700)
+
+    def laden(self):
+        pfad = self.z / "update.json"
+        if not pfad.exists() and not pfad.is_symlink():
+            raise UpdateFehler("Noch nicht eingerichtet. Zuerst einrichten ausführen.")
+        daten = _lies_regulaer(pfad, 256 * 1024)
+        try:
+            d = json.loads(daten.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise UpdateFehler("update.json ist beschädigt. Nichts geändert.") from None
+        if not isinstance(d, dict) or d.get("format") != 1 or not isinstance(d.get("installationen"), dict):
+            raise UpdateFehler("update.json hat ein unbekanntes Format. Nichts geändert.")
+        return d
+
+    def speichern(self, d):
+        self._zustand_ordner()
+        d["verlauf"] = d.get("verlauf", [])[-30:]
+        _schreibe_atomar(self.z / "update.json", (json.dumps(d, ensure_ascii=False, indent=1) + "\n").encode())
+
+    # Manifest
+    def manifest_holen(self):
+        roh = HOLEN(MANIFEST_URL, GRENZE_MANIFEST)
+        sig = HOLEN(SIGNATUR_URL, GRENZE_SIGNATUR)
+        signatur_pruefen(roh, sig)
+        return manifest_pruefen(roh)
+
+    # Installation
+    @staticmethod
+    def _install(d, paket):
+        eintrag = d["installationen"].get(paket)
+        if not eintrag:
+            return None
+        pfad = Path(eintrag["pfad"])
+        _ordner_pruefen(pfad, f"Installationsordner {paket}")
+        return pfad, eintrag.get("python") or PAKETE[paket][2]
+
+    def geaenderte_pakete(self, d, m):
+        erg = []
+        for paket in REIHENFOLGE:
+            if paket not in m["pakete"]:
+                continue
+            inst = self._install(d, paket)
+            if inst is None:
+                continue
+            for name, summe in m["pakete"][paket]["dateien"].items():
+                vorhanden = _lies_regulaer(inst[0] / name)
+                if vorhanden is None or sha256(vorhanden) != summe:
+                    erg.append(paket)
+                    break
+        return erg
+
+    @staticmethod
+    def installierte_version(pfad, programm):
+        daten = _lies_regulaer(pfad / programm)
+        if daten is None:
+            return None
+        treffer = re.search(rb'^VERSION = "([^"]{1,40})"', daten, re.M)
+        return treffer.group(1).decode("ascii", "replace") if treffer else "unbekannt"
+
+    @staticmethod
+    def _umgebung(heim):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("ICLOUD_", "PYTHON"))}
+        env["HOME"] = heim
+        return env
+
+    def tests(self, paket, ordner, python, version):
+        """Offline-Prüfung im angegebenen Ordner. Nie mit echtem Zustand oder echtem Profil."""
+        programm = PAKETE[paket][1]
+        plan = [([programm, "--version"], version)]
+        if paket == "mail":
+            plan.append(([programm, "--vorab"], None))
+        plan.append((["-m", "unittest", "-q"], None))
+        with tempfile.TemporaryDirectory(prefix="icloud-update-test-") as heim:
+            for befehl, erwartet in plan:
+                try:
+                    r = subprocess.run([python, "-B", "-E"] + befehl, cwd=str(ordner), env=self._umgebung(heim),
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                       timeout=TEST_ZEIT)
+                except (OSError, subprocess.TimeoutExpired) as ex:
+                    raise UpdateFehler(f"{paket}: Prüfung nicht ausführbar ({type(ex).__name__}).") from None
+                if r.returncode != 0:
+                    letzte = (r.stderr or r.stdout).strip().splitlines()[-1:] or [""]
+                    raise UpdateFehler(f"{paket}: Prüfung '{' '.join(befehl[-2:])}' fehlgeschlagen: {letzte[0][:200]}")
+                if erwartet is not None and r.stdout.strip() != erwartet:
+                    raise UpdateFehler(f"{paket}: Version {r.stdout.strip()[:40]!r} statt {erwartet!r}.")
+
+    def mail_bereit(self, staging, mail_pfad, python):
+        """Fragt das neue Mailprogramm, ob im bestehenden Zustand ein Vorgang offen ist."""
+        zustand = mail_pfad / "zustand"
+        if not zustand.exists():
+            return
+        try:
+            r = subprocess.run([python, "-B", "-E", str(staging / "icloud_mail.py"), "--zustand", str(zustand),
+                                "update-bereit"], cwd=str(staging), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            raise UpdateFehler(f"mail: update-bereit nicht ausführbar ({type(ex).__name__}).") from None
+        if r.returncode != 0:
+            grund = ((r.stderr or r.stdout).strip().splitlines()[-1:] or ["ohne Angabe"])[0]
+            if grund.startswith("GESTOPPT: "):
+                grund = grund[len("GESTOPPT: "):]
+            raise Spaeter(f"mail: {grund[:300]}")
+
+    @contextlib.contextmanager
+    def mail_sperre(self, mail_pfad):
+        zustand = mail_pfad / "zustand"
+        if not zustand.exists():
+            yield
+            return
+        _ordner_pruefen(zustand, "Mail-Zustand")
+        with _sperre(zustand / "lauf.sperre", "mail: Ein Lauf ist gerade aktiv. Update später erneut versuchen."):
+            yield
+
+    def _laden_und_pruefen(self, staging, m, paket):
+        ordner, _, _ = PAKETE[paket]
+        staging.mkdir(mode=0o700)
+        for name, summe in m["pakete"][paket]["dateien"].items():
+            daten = HOLEN(DATEI_URL.format(repo=REPO, commit=m["commit"], ordner=ordner, name=name), GRENZE_DATEI)
+            if sha256(daten) != summe:
+                raise UpdateFehler(f"{paket}: Prüfsumme von {name} passt nicht zum signierten Manifest. Nichts installiert.")
+            _schreibe_atomar(staging / name, daten)
+
+    @staticmethod
+    def _sichern(ziel, sicherung, dateien):
+        sicherung.mkdir(mode=0o700, parents=True)
+        vorhanden = []
+        for name in dateien:
+            daten = _lies_regulaer(ziel / name)
+            if daten is not None:
+                _schreibe_atomar(sicherung / name, daten)
+                vorhanden.append(name)
+        _schreibe_atomar(sicherung / "SICHERUNG.json",
+                         json.dumps({"dateien": sorted(dateien), "vorhanden": sorted(vorhanden)}).encode())
+
+    @staticmethod
+    def _einsetzen(quelle, ziel, dateien):
+        for name in dateien:
+            daten = _lies_regulaer(quelle / name)
+            _lies_regulaer(ziel / name)  # Symlink oder Hardlink am Ziel stoppt vor dem Ersetzen.
+            _schreibe_atomar(ziel / name, daten)
+
+    @staticmethod
+    def _wiederherstellen(sicherung, ziel):
+        info = json.loads(_lies_regulaer(sicherung / "SICHERUNG.json", 64 * 1024).decode())
+        for name in info["dateien"]:
+            if name in info["vorhanden"]:
+                _schreibe_atomar(ziel / name, _lies_regulaer(sicherung / name))
+            elif (ziel / name).exists() and not (ziel / name).is_symlink():
+                os.unlink(str(ziel / name))
+
+    def _aufraeumen(self, d):
+        ordner = self.z / "sicherungen"
+        if not ordner.is_dir():
+            return
+        behalten = {e["ordner"] for e in d.get("installationen_verlauf", [])[-SICHERUNGEN_BEHALTEN:]}
+        for eintrag in ordner.iterdir():
+            if eintrag.name not in behalten and eintrag.is_dir() and not eintrag.is_symlink():
+                shutil.rmtree(str(eintrag))
+
+    def installieren(self, d, m, ausgabe):
+        """Installiert alle geänderten Pakete. Rückgabe: Liste der installierten Pakete."""
+        pakete = self.geaenderte_pakete(d, m)
+        if not pakete:
+            d["release"] = max(d.get("release", 0), m["release"])
+            d.pop("angebot", None)
+            self.speichern(d)
+            ausgabe(f"AKTUELL: Release {m['release']} ist bereits installiert.")
+            return []
+        self._zustand_ordner()
+        marke = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-r{m['release']}"
+        arbeit = self.z / "arbeit"
+        if arbeit.exists():
+            shutil.rmtree(str(arbeit))
+        arbeit.mkdir(mode=0o700)
+        sicherungen = self.z / "sicherungen" / marke
+        erledigt = []
+        try:
+            # 1. Alles laden und offline prüfen, bevor irgendetwas ersetzt wird.
+            for paket in pakete:
+                ziel, python = self._install(d, paket)
+                self._laden_und_pruefen(arbeit / paket, m, paket)
+                self.tests(paket, arbeit / paket, python, m["pakete"][paket]["version"])
+            # 2. Einsetzen, Paket für Paket, mit Sicherung und Prüfung am Zielort.
+            for paket in pakete:
+                ziel, python = self._install(d, paket)
+                dateien = list(m["pakete"][paket]["dateien"])
+                sperre = self.mail_sperre(ziel) if paket == "mail" else contextlib.nullcontext()
+                with sperre:
+                    if paket == "mail":
+                        self.mail_bereit(arbeit / paket, ziel, python)
+                    self._sichern(ziel, sicherungen / paket, dateien)
+                    try:
+                        self._einsetzen(arbeit / paket, ziel, dateien)
+                        self.tests(paket, ziel, python, m["pakete"][paket]["version"])
+                    except BaseException:
+                        self._wiederherstellen(sicherungen / paket, ziel)
+                        raise
+                erledigt.append(paket)
+                ausgabe(f"INSTALLIERT: {paket} {m['pakete'][paket]['version']}")
+        except UpdateFehler as ex:
+            # Vorübergehende Gründe sperren das Release nicht, ein automatischer Lauf versucht es später erneut.
+            if not isinstance(ex, Spaeter) and m["release"] not in d.setdefault("fehlgeschlagen", []):
+                d["fehlgeschlagen"].append(m["release"])
+            self._abschluss(d, m, marke, erledigt, vollstaendig=False)
+            rest = f" Bereits installiert: {', '.join(erledigt)}." if erledigt else " Nichts installiert."
+            raise UpdateFehler(f"{ex}{rest}") from None
+        finally:
+            if arbeit.exists():
+                shutil.rmtree(str(arbeit))
+        self._abschluss(d, m, marke, erledigt, vollstaendig=True)
+        return erledigt
+
+    def _abschluss(self, d, m, marke, erledigt, vollstaendig):
+        if erledigt:
+            d["letzte_installation"] = {"release": m["release"], "vorher_release": d.get("release", 0),
+                                        "ordner": marke, "pakete": erledigt, "zeit": jetzt()}
+            d.setdefault("installationen_verlauf", []).append({"ordner": marke, "release": m["release"]})
+        if vollstaendig:
+            d["release"] = m["release"]
+            d.pop("angebot", None)
+        d.setdefault("verlauf", []).append({"zeit": jetzt(), "aktion": "installieren", "release": m["release"],
+                                            "pakete": erledigt, "ergebnis": "ok" if vollstaendig else "fehler"})
+        self.speichern(d)
+        self._aufraeumen(d)
+
+
+# ---------- Befehle ----------
+
+def _angebot_text(d, m, upd):
+    zeilen = [f"NEU: Release {m['release']} vom {m['datum']}"]
+    for paket in upd.geaenderte_pakete(d, m):
+        pfad, _ = upd._install(d, paket)
+        alt = Updater.installierte_version(pfad, PAKETE[paket][1]) or "nicht installiert"
+        neu = m["pakete"][paket]["version"]
+        zeilen.append(f"  {paket}: {neu} (gleiche Version, nur Begleitdateien)" if alt == neu
+                      else f"  {paket}: {alt} -> {neu}")
+    if m["aenderungen"]:
+        zeilen.append("Änderungen:")
+        zeilen += [f"  - {z}" for z in m["aenderungen"]]
+    zeilen.append(f"Antworten: installieren --release {m['release']} | ueberspringen --release {m['release']}"
+                  " | modus automatisch")
+    return "\n".join(zeilen)
+
+
+def cmd_einrichten(a, upd):
+    try:
+        d = upd.laden()
+    except UpdateFehler:
+        d = {"format": 1, "modus": "fragen", "release": 0, "uebersprungen": [], "installationen": {}}
+    eigene = Path(__file__).resolve().parent
+    wuensche = {"mail": a.mail, "kalender": a.kalender, "update": a.update or str(eigene)}
+    pythons = {"mail": a.python_mail, "kalender": a.python_kalender, "update": a.python_update}
+    if not a.mail and not a.kalender and not d["installationen"].get("mail") and not d["installationen"].get("kalender"):
+        raise UpdateFehler("Mindestens --mail oder --kalender angeben.")
+    for paket, pfad in wuensche.items():
+        if not pfad:
+            continue
+        p = Path(pfad).expanduser().resolve()
+        _ordner_pruefen(p, f"Installationsordner {paket}")
+        if _lies_regulaer(p / PAKETE[paket][1]) is None:
+            raise UpdateFehler(f"In {p} fehlt {PAKETE[paket][1]}.")
+        alt = d["installationen"].get(paket) or {}
+        d["installationen"][paket] = {"pfad": str(p), "python": pythons[paket] or alt.get("python") or PAKETE[paket][2]}
+    d.setdefault("verlauf", []).append({"zeit": jetzt(), "aktion": "einrichten"})
+    upd.speichern(d)
+    print("EINGERICHTET: " + ", ".join(f"{k} in {v['pfad']} ({v['python']})" for k, v in sorted(d["installationen"].items())))
+    print(f"Modus: {d['modus']}. Als Nächstes: pruefen --jetzt")
+
+
+def cmd_status(a, upd):
+    d = upd.laden()
+    print(f"Updater {VERSION} · Modus {d['modus']} · installiertes Release {d.get('release', 0)}")
+    for paket in REIHENFOLGE:
+        inst = d["installationen"].get(paket)
+        if inst:
+            v = Updater.installierte_version(Path(inst["pfad"]), PAKETE[paket][1])
+            print(f"  {paket}: {v or 'fehlt'} in {inst['pfad']}")
+    if d.get("uebersprungen"):
+        print("Übersprungen: " + ", ".join(map(str, d["uebersprungen"])))
+    if d.get("fehlgeschlagen"):
+        print("Fehlgeschlagen: " + ", ".join(map(str, d["fehlgeschlagen"])))
+    if d.get("letzte_installation"):
+        li = d["letzte_installation"]
+        print(f"Zurücksetzbar: Release {li['release']} -> {li['vorher_release']} ({', '.join(li['pakete'])})")
+    print(f"Letzte Prüfung: {d.get('letzte_pruefung') or 'nie'}")
+
+
+def cmd_pruefen(a, upd):
+    with _sperre_updater(upd):
+        d = upd.laden()
+        if not a.jetzt and d.get("letzte_pruefung") == heute():
+            if d.get("angebot"):
+                print(f"OFFEN: Release {d['angebot']} wartet auf eine Antwort. Heute schon geprüft.")
+            else:
+                print("HEUTE-SCHON-GEPRUEFT: Nichts zu tun.")
+            return 0
+        m = upd.manifest_holen()
+        d["letzte_pruefung"] = heute()
+        if m["release"] < d.get("release", 0):
+            upd.speichern(d)
+            print(f"AKTUELL: Angebotenes Release {m['release']} ist älter als das installierte "
+                  f"{d['release']}. Nichts geändert.")
+            return 0
+        geaendert = upd.geaenderte_pakete(d, m)
+        if not geaendert:
+            d["release"] = m["release"]
+            d.pop("angebot", None)
+            upd.speichern(d)
+            print(f"AKTUELL: Release {m['release']} ist installiert.")
+            return 0
+        if m["release"] in d.get("uebersprungen", []):
+            upd.speichern(d)
+            print(f"UEBERSPRUNGEN: Release {m['release']} wurde übersprungen. Nichts zu tun.")
+            return 0
+        if d["modus"] == "automatisch" and m["release"] not in d.get("fehlgeschlagen", []):
+            print(_angebot_text(d, m, upd).splitlines()[0] + " · Modus automatisch, installiere.")
+            upd.installieren(d, m, print)
+            print(f"FERTIG: Release {m['release']} automatisch installiert. Nutzer kurz informieren.")
+            return 0
+        d["angebot"] = m["release"]
+        upd.speichern(d)
+        if m["release"] in d.get("fehlgeschlagen", []):
+            print(f"FEHLGESCHLAGEN: Release {m['release']} ließ sich zuletzt nicht installieren. "
+                  "Nur nach Rückfrage erneut mit installieren versuchen.")
+        print(_angebot_text(d, m, upd))
+        return 0
+
+
+def cmd_installieren(a, upd):
+    with _sperre_updater(upd):
+        d = upd.laden()
+        m = upd.manifest_holen()
+        if m["release"] != a.release:
+            raise UpdateFehler(f"Aktuell signiert ist Release {m['release']}, nicht {a.release}. Nichts installiert.")
+        if m["release"] < d.get("release", 0):
+            raise UpdateFehler("Älteres Release als das installierte. Nichts installiert.")
+        d["letzte_pruefung"] = heute()
+        if m["release"] in d.get("uebersprungen", []):
+            d["uebersprungen"].remove(m["release"])
+        if m["release"] in d.get("fehlgeschlagen", []):
+            d["fehlgeschlagen"].remove(m["release"])
+        upd.installieren(d, m, print)
+        print(f"FERTIG: Release {m['release']} installiert.")
+
+
+def cmd_ueberspringen(a, upd):
+    with _sperre_updater(upd):
+        d = upd.laden()
+        if a.release not in d.setdefault("uebersprungen", []):
+            d["uebersprungen"].append(a.release)
+        if d.get("angebot") == a.release:
+            d.pop("angebot")
+        d.setdefault("verlauf", []).append({"zeit": jetzt(), "aktion": "ueberspringen", "release": a.release})
+        upd.speichern(d)
+        print(f"UEBERSPRUNGEN: Release {a.release} wird nicht mehr angeboten. Das nächste schon.")
+
+
+def cmd_modus(a, upd):
+    with _sperre_updater(upd):
+        d = upd.laden()
+        d["modus"] = a.modus
+        d.setdefault("verlauf", []).append({"zeit": jetzt(), "aktion": "modus", "modus": a.modus})
+        upd.speichern(d)
+        print(f"MODUS: {a.modus}" + (" (nur signierte Releases mit bestandenen Tests)" if a.modus == "automatisch" else ""))
+
+
+def cmd_zurueck(a, upd):
+    with _sperre_updater(upd):
+        d = upd.laden()
+        li = d.get("letzte_installation")
+        if not li:
+            raise UpdateFehler("Keine Installation zum Zurücksetzen gespeichert.")
+        basis = upd.z / "sicherungen" / li["ordner"]
+        _ordner_pruefen(basis, "Sicherung")
+        for paket in reversed(li["pakete"]):
+            ziel, python = upd._install(d, paket)
+            sperre = upd.mail_sperre(ziel) if paket == "mail" else contextlib.nullcontext()
+            with sperre:
+                if paket == "mail":
+                    upd.mail_bereit(ziel, ziel, python)
+                upd._wiederherstellen(basis / paket, ziel)
+            print(f"ZURUECKGESETZT: {paket} {Updater.installierte_version(ziel, PAKETE[paket][1])}")
+        if li["release"] not in d.setdefault("uebersprungen", []):
+            d["uebersprungen"].append(li["release"])
+        d["release"] = li["vorher_release"]
+        d["letzte_installation"] = None
+        d.setdefault("verlauf", []).append({"zeit": jetzt(), "aktion": "zurueck", "release": li["release"]})
+        upd.speichern(d)
+        print(f"FERTIG: Release {li['release']} zurückgesetzt und übersprungen. Danach verbindung von Mail und "
+              "Kalender prüfen: Eine ältere Version liest neuere Zustandsformate unter Umständen nicht.")
+
+
+@contextlib.contextmanager
+def _sperre_updater(upd):
+    upd._zustand_ordner()
+    with _sperre(upd.z / "update.sperre", "Ein anderer Update-Lauf ist aktiv. Nichts geändert."):
+        yield
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--zustand", default=str(Path(__file__).resolve().parent / "zustand"))
+    p.add_argument("--version", action="version", version=VERSION)
+    p.add_argument("--aenderungen", action="version", version=AENDERUNGEN)
+    s = p.add_subparsers(dest="befehl", required=True)
+    x = s.add_parser("einrichten", help="Installationsordner festlegen")
+    for n in ("mail", "kalender", "update"):
+        x.add_argument(f"--{n}", metavar="ORDNER")
+        x.add_argument(f"--python-{n}", metavar="PROGRAMM")
+    s.add_parser("status")
+    x = s.add_parser("pruefen", help="Höchstens einmal am Tag nach einem neuen signierten Release sehen")
+    x.add_argument("--jetzt", action="store_true", help="Auch wenn heute schon geprüft wurde")
+    x = s.add_parser("installieren")
+    x.add_argument("--release", type=int, required=True)
+    x = s.add_parser("ueberspringen")
+    x.add_argument("--release", type=int, required=True)
+    x = s.add_parser("modus")
+    x.add_argument("modus", choices=("fragen", "automatisch"))
+    s.add_parser("zurueck", help="Letzte Installation zurücksetzen (nur Programmdateien)")
+    for parser in s.choices.values():
+        parser.allow_abbrev = False
+    a = p.parse_args(argv)
+    os.umask(0o077)
+    upd = Updater(a.zustand)
+    try:
+        return globals()["cmd_" + a.befehl](a, upd) or 0
+    except SignaturFehler as ex:
+        print(f"GESTOPPT: SIGNATUR UNGÜLTIG ({ex}). Nichts installiert. Nutzer informieren, nicht wiederholen.",
+              file=sys.stderr)
+    except UpdateFehler as ex:
+        print(f"GESTOPPT: {ex}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError) as ex:
+        print(f"GESTOPPT: technischer Fehler ({type(ex).__name__})", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

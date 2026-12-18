@@ -17,6 +17,14 @@ Die Programme prüfen im Verfahren `/2` Nonce, Adresse und Geheimtext vor dem En
 - Kalender-Einladungen mit Teilnehmern werden nie verändert, weil iCloud sonst Nachrichten an Dritte verschicken könnte.
 - Eine Sperre oder einen offenen Transfer niemals durch Löschen des Zustands umgehen.
 
+## Signierte Releases
+
+- `release/STAND.json` nennt für jedes Release den Commit, die Versionen und die SHA-256 jeder Datei. `release/STAND.json.sig` ist eine SSH-Signatur (ECDSA P-521, Namensraum `icloud-muse-bridge-release`).
+- Der öffentliche Release-Schlüssel steht fest in `update/muse_update.py`. Das Update-Programm prüft die Signatur selbst, ohne Zusatzpakete, und lädt die Dateien danach aus genau diesem Commit. Jede Abweichung bricht ab, bevor etwas ersetzt wird.
+- Ein übernommenes GitHub-Konto reicht damit nicht, um installierte Programme zu ersetzen. Dafür wäre zusätzlich der private Release-Schlüssel nötig. Ältere Releases als das installierte werden nicht angenommen.
+- Grenze: Wer den privaten Schlüssel besitzt, kann Releases signieren. Wer die Installation selbst beschreiben kann, kann auch den eingetragenen Schlüssel ändern.
+- Die CI prüft bei jedem Push Signatur und Prüfsummen gegen den Commit (`build_release.py --release-pruefen`).
+
 ## Fehler melden
 
 Öffentliche Issues nur mit synthetischen Beispielen, Programmversion, Python-Version, Befehl und bereinigter Fehlermeldung. Keine echten Header, Termine, Screenshots, Konfigurationen, Zugangsdaten oder Zustandsdateien.

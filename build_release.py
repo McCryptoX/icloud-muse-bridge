@@ -2,11 +2,19 @@
 """Baut die Muse-Pakete nur aus bekannten Projektdateien.
 
     python3 build_release.py
+    python3 build_release.py --manifest AENDERUNGEN.txt   (nach dem Commit: release/STAND.json)
+    python3 build_release.py --signieren SCHLUESSEL.pub    (signiert mit ssh-keygen, auch über den Agent)
+    python3 build_release.py --release-pruefen             (Signatur und Prüfsummen gegen den Commit)
 
 Ergebnis in dist/:
-  icloud-mail-<version>.zip, icloud-kalender-<version>.zip
+  icloud-mail-<version>.zip, icloud-kalender-<version>.zip, icloud-update-<version>.zip
   SHA256SUMS   (Prüfsummen der ZIPs, Format von sha256sum)
   INHALT.txt   (Prüfsummen jeder Datei je Paket)
+
+Release: release/STAND.json nennt Releasenummer, Commit, Versionen und die SHA-256 jeder Datei.
+release/STAND.json.sig ist die SSH-Signatur (Namensraum icloud-muse-bridge-release). Das
+Update-Programm installiert nur, was dazu passt. Die Dateien werden aus dem Commit gelesen,
+nicht aus dem Arbeitsordner.
 
 Gleichlauf: Der Zugangs- und Verschlüsselungsteil steht in Mail und Kalender je einmal.
 Weicht er außer an den in GLEICHLAUF_ERLAUBT genannten Zeilen ab, bricht der Build ab.
@@ -18,12 +26,17 @@ nicht ins Repository.
 """
 from __future__ import annotations
 
+import argparse
 import difflib
 import hashlib
+import importlib.util
+import json
 import os
 import re
+import subprocess
 import sys
 import zipfile
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -41,7 +54,12 @@ PAKETE = {
         "icloud_kalender.py", "test_icloud_kalender.py", "BETRIEB.md", "MUSE-PROMPT.txt",
         "einstellungen.example.json", "zugang.example.json",
     ), r'^VERSION = "([^"]+)"'),
+    "icloud-update": ("update", (
+        "muse_update.py", "test_muse_update.py", "BETRIEB.md",
+    ), r'^VERSION = "([^"]+)"'),
 }
+RELEASE = ROOT / "release"
+MANIFEST = RELEASE / "STAND.json"
 WEITERE = ("README.md", "MUSE-START.md", "SECURITY.md", "LICENSE", ".gitignore", "build_release.py",
            ".github/workflows/test.yml")
 
@@ -105,7 +123,91 @@ def pruefen(name: str, daten: bytes, woerter: list[str]) -> None:
             sys.exit(f"ABBRUCH: Sperrwort Nr. {woerter.index(w) + 1} in {name} gefunden.")
 
 
+def git(*args: str) -> bytes:
+    return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True).stdout
+
+
+def updater():
+    spec = importlib.util.spec_from_file_location("muse_update_bau", ROOT / "update" / "muse_update.py")
+    modul = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modul)
+    return modul
+
+
+def manifest_schreiben(aenderungen_datei: str) -> int:
+    if git("status", "--porcelain", "--untracked-files=no").strip():
+        sys.exit("ABBRUCH: Arbeitsordner hat uncommittete Änderungen. Erst committen.")
+    commit = git("rev-parse", "HEAD").decode().strip()
+    bisher = json.loads(MANIFEST.read_text(encoding="utf-8"))["release"] if MANIFEST.exists() else 0
+    aenderungen = [z.strip() for z in Path(aenderungen_datei).read_text(encoding="utf-8").splitlines() if z.strip()]
+    pakete = {}
+    for paket, (ordner, dateien, muster) in PAKETE.items():
+        name = paket.removeprefix("icloud-")
+        inhalt = {d: git("show", f"{commit}:{ordner}/{d}") for d in dateien}
+        version = re.search(muster, inhalt[dateien[0]].decode("utf-8"), re.M).group(1)
+        pakete[name] = {"version": version, "dateien": {d: sha(b) for d, b in inhalt.items()}}
+    m = {"format": 1, "release": bisher + 1, "datum": date.today().isoformat(), "commit": commit,
+         "pakete": pakete, "aenderungen": aenderungen}
+    roh = (json.dumps(m, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    updater().manifest_pruefen(roh)
+    pruefen("release/STAND.json", roh, sperrwoerter())
+    RELEASE.mkdir(exist_ok=True)
+    MANIFEST.write_bytes(roh)
+    sig = MANIFEST.with_name("STAND.json.sig")
+    if sig.exists():
+        sig.unlink()
+    print(f"release/STAND.json: Release {m['release']} für Commit {commit[:12]}")
+    for name, p in pakete.items():
+        print(f"  {name} {p['version']}")
+    print("Als Nächstes: --signieren SCHLUESSEL.pub")
+    return 0
+
+
+def signieren(schluessel: str) -> int:
+    sig = MANIFEST.with_name("STAND.json.sig")
+    if sig.exists():
+        sig.unlink()
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "icloud-muse-bridge-release", "-f", schluessel,
+                    str(MANIFEST)], check=True)
+    return release_pruefen(nur_signatur=True)
+
+
+def release_pruefen(nur_signatur: bool = False) -> int:
+    if not MANIFEST.exists():
+        print("Kein release/STAND.json. Nichts zu prüfen.")
+        return 0
+    u = updater()
+    roh = MANIFEST.read_bytes()
+    try:
+        u.signatur_pruefen(roh, MANIFEST.with_name("STAND.json.sig").read_bytes())
+        m = u.manifest_pruefen(roh)
+    except (u.UpdateFehler, OSError) as ex:
+        sys.exit(f"ABBRUCH: Release ungültig: {ex}")
+    print(f"Signatur von Release {m['release']} gültig.")
+    if nur_signatur:
+        return 0
+    for name, p in m["pakete"].items():
+        ordner = PAKETE["icloud-" + name][0]
+        for datei, summe in p["dateien"].items():
+            if sha(git("show", f"{m['commit']}:{ordner}/{datei}")) != summe:
+                sys.exit(f"ABBRUCH: {ordner}/{datei} passt nicht zum Manifest.")
+    print(f"Alle Dateien von Release {m['release']} passen zu Commit {m['commit'][:12]}.")
+    return 0
+
+
 def main() -> int:
+    a = argparse.ArgumentParser(allow_abbrev=False)
+    g = a.add_mutually_exclusive_group()
+    g.add_argument("--manifest", metavar="AENDERUNGEN.txt")
+    g.add_argument("--signieren", metavar="SCHLUESSEL.pub")
+    g.add_argument("--release-pruefen", action="store_true")
+    args = a.parse_args()
+    if args.manifest:
+        return manifest_schreiben(args.manifest)
+    if args.signieren:
+        return signieren(args.signieren)
+    if args.release_pruefen:
+        return release_pruefen()
     gleichlauf_pruefen()
     woerter = sperrwoerter()
     for name in WEITERE:

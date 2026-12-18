@@ -108,7 +108,11 @@ Erst nach dem ausdrücklichen Ja: `move-test --ausfuehren`. Wird später ein and
 3. Fass alles zusammen und speichere erst nach dem Ja mit `einrichten --speichern DATEI`. Die Namen müssen in der zuletzt geladenen Kalenderliste eindeutig sein.
 4. Zur Kontrolle `einrichten --zeigen` und einmal lesend `termine --datum heute`. Berichte nur die Anzahl der Termine.
 
-## Schritt 8: Abschluss
+## Schritt 8: Updates
+
+Kopiere `update/muse_update.py`, `update/test_muse_update.py` und `update/BETRIEB.md` nach `~/workspace/icloud-update/` und folge dort `update/BETRIEB.md`: Tests, `einrichten` mit den installierten Teilen, dann `pruefen --jetzt`. Erkläre dem Nutzer in zwei Sätzen: Neue Versionen werden nur installiert, wenn sie vom Projekt signiert sind und alle Tests bestehen. Standard ist, dass du vorher fragst. Er kann jederzeit „automatisch“ wählen.
+
+## Schritt 9: Abschluss
 
 Berichte kurz:
 - Version,
@@ -117,9 +121,10 @@ Berichte kurz:
 - Verbindung,
 - Zielordner,
 - MOVE-Status,
-- Kalenderauswahl.
+- Kalenderauswahl,
+- Update-Modus.
 
-Danach anhalten. Für den täglichen Betrieb gelten `mail/MUSE-PROMPT.txt` und `kalender/MUSE-PROMPT.txt` sowie die `BETRIEB.md` des jeweiligen Teils. Einen Zeitplan schlägst du vor, legst ihn aber erst nach dem Ja des Nutzers an.
+Danach anhalten. Für den täglichen Betrieb gelten `mail/MUSE-PROMPT.txt` und `kalender/MUSE-PROMPT.txt` sowie die `BETRIEB.md` des jeweiligen Teils. Beim ersten Aufruf des Tages läuft `muse_update.py pruefen` nach `update/BETRIEB.md`. Einen Zeitplan schlägst du vor, legst ihn aber erst nach dem Ja des Nutzers an.
 
 Später ändern: `einrichten --fragen` und `einrichten --speichern` funktionieren jederzeit erneut. Den Mail-Zielordner kann man ändern, sobald nichts mehr vorgemerkt ist. Danach `zielordner --anlegen --umziehen` nach dem Ja des Nutzers: legt den neuen Ordner an, falls er fehlt, und nimmt die Testmail mit. Bereits aussortierte Mails bleiben im alten Ordner. `zurueckholen --ordner` holt sie bei Bedarf zurück, nur nach Freigabe des Nutzers.
 

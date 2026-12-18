@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-18.17
+# Mailbetrieb · 2026-12-18.18
 
 ## Persönliche Einstellungen
 
@@ -42,6 +42,8 @@ python3.12 -B icloud_mail.py zielordner [--anlegen] [--umziehen]  # übernehmen,
 ## Offline aktualisieren
 
 Das Paket braucht Python 3.12 mit Zeitzonendaten für Europe/Berlin. Die Programme, Headerbeispiele, Tests und Betriebsanleitung gemeinsam aktualisieren. Den privaten Zustand einschließlich der Einstellungen und Journale erhalten.
+
+Updates übernimmt `update/muse_update.py` (siehe `update/BETRIEB.md`). Es fragt vor dem Ersetzen `update-bereit`. Der Befehl liest nur, meldet sich nicht an und legt nichts an. Er sperrt bei einem Transfer oder einer Freigabe in Arbeit oder ungeklärt, bei einer nicht abgeschlossenen MOVE-Probe und bei einem offenen Testmail-Umzug. Offene Vormerkungen sperren nicht. Die Laufsperre hält dabei das Update-Programm.
 
 Seit .17 gehören Prüfliste und Vormerkung zum jeweiligen Konto. Alte Prüflisten mit `pruefen` neu erzeugen. Vor einer alten offenen Vormerkung ohne Kontobindung Konto und Mail frisch prüfen und die Entscheidung mit `korrigieren` ausdrücklich bestätigen oder auf Behalten setzen. Keine Transfernachweise umschreiben. Offene Rettungen oder Rückholungen in Arbeit und laufende Sortiertransfers sperren sich gegenseitig. `retten` schützt die Testmail auch in Junk.
 

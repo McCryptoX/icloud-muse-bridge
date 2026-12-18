@@ -40,18 +40,40 @@ jobs:
       - run: python -B -W error::SyntaxWarning icloud_kalender.py --version
       - run: python -B -m unittest -q
 
-  paket:
+  update:
     runs-on: ubuntu-24.04
-    needs: [mail, kalender]
-    timeout-minutes: 10
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.12", "3.13"]
+    defaults:
+      run:
+        working-directory: update
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -B -W error::SyntaxWarning muse_update.py --version
+      - run: python -B -m unittest -q
+
+  paket:
+    runs-on: ubuntu-24.04
+    needs: [mail, kalender, update]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
           python-version: "3.12"
       - run: python -B build_release.py
+      - name: Signiertes Release gegen den Commit prüfen
+        run: python -B build_release.py --release-pruefen
       - name: Pakete entpacken und erneut testen
         run: |
           cd dist

@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | [`mail/`](mail/) | IMAP | Mails lesen, einordnen, nach Freigabe aussortieren (UID MOVE), Newsletter-Abmeldungen überwachen, Anhänge mit Duplikatprüfung ablegen | 3.12 |
 | [`kalender/`](kalender/) | CalDAV | Termine lesen, anlegen, ändern/verschieben, löschen | ≥ 3.9 |
+| [`update/`](update/) | HTTPS | Signierte Releases prüfen, testen, installieren, zurücksetzen | ≥ 3.9 |
 
 Beide Teile haben eigene Ordner, private Zustandsdateien und Tests. Standardmäßig teilen sie den Schlüssel für die Zugangsdaten.
 
@@ -39,7 +40,11 @@ Alternativ als Paket:
 python3 build_release.py
 ```
 
-Erzeugt in `dist/` je ein Paket `icloud-mail-<version>.zip` und `icloud-kalender-<version>.zip` sowie `SHA256SUMS`. Den Text aus `mail/MUSE-PROMPT.txt` bzw. `kalender/MUSE-PROMPT.txt` in einen neuen Muse-Chat einfügen und die passende ZIP samt SHA256SUMS anhängen. Zugangsdaten nie in den Chat geben.
+Erzeugt in `dist/` je ein Paket `icloud-mail-<version>.zip`, `icloud-kalender-<version>.zip` und `icloud-update-<version>.zip` sowie `SHA256SUMS`. Den Text aus `mail/MUSE-PROMPT.txt` bzw. `kalender/MUSE-PROMPT.txt` in einen neuen Muse-Chat einfügen und die passende ZIP samt SHA256SUMS anhängen. Zugangsdaten nie in den Chat geben.
+
+## Updates
+
+[`update/muse_update.py`](update/) prüft höchstens einmal am Tag `release/STAND.json`. Installiert wird nur ein Release mit gültiger SSH-Signatur des Projektschlüssels, passenden Prüfsummen und bestandenen Offline-Tests, nach Rückfrage oder auf Wunsch automatisch. Vorher wird gesichert, bei Fehlern sofort zurückgesetzt. Details: [`update/BETRIEB.md`](update/BETRIEB.md).
 
 ## Sicherheit in Kürze
 

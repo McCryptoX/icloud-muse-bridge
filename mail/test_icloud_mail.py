@@ -3196,6 +3196,77 @@ class TestMoveNachweis(MailTestBasis):
         self.sauber()
 
 
+class TestUpdateBereit(unittest.TestCase):
+    """update-bereit liest nur, legt nichts an und sperrt nur bei Vorgängen mitten in einer Aktion."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="icloud-update-bereit-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.z = self.tmp / "zustand"
+        self.z.mkdir(mode=0o700)
+
+    def lauf(self, z=None):
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(err):
+            code = m.main(["--zustand", str(z or self.z), "update-bereit"])
+        return code, out.getvalue() + err.getvalue()
+
+    def schreib(self, name, daten):
+        (self.z / name).write_text(json.dumps(daten), encoding="utf-8")
+
+    def test_leerer_zustand_ist_bereit(self):
+        code, text = self.lauf()
+        self.assertEqual(code, 0, text)
+        self.assertIn("UPDATE-BEREIT", text)
+        self.assertEqual(sorted(p.name for p in self.z.iterdir()), [])
+
+    def test_fehlender_zustand_wird_nicht_angelegt(self):
+        code, text = self.lauf(self.tmp / "fehlt")
+        self.assertEqual(code, 1)
+        self.assertIn("GESTOPPT", text)
+        self.assertFalse((self.tmp / "fehlt").exists())
+
+    def test_offene_vormerkung_und_bestaetigter_nachweis_sperren_nicht(self):
+        self.schreib("Verlauf.json", {"a": {"status": "offen", "entscheidung": "aussortieren", "transfer": None},
+                                       "b": {"status": "verschoben", "transfer": None}})
+        self.schreib("Freigaben.json", {"f": {"status": "erledigt"}})
+        self.schreib("MoveNachweis.json", {"phase": "bestaetigt"})
+        code, text = self.lauf()
+        self.assertEqual(code, 0, text)
+
+    def test_vorgaenge_mitten_in_einer_aktion_sperren(self):
+        faelle = [
+            ("Verlauf.json", {"a": {"status": "in_arbeit"}}, "Transfer"),
+            ("Verlauf.json", {"a": {"status": "fehler", "transfer": {"phase": "vor_move"}}}, "Transfer"),
+            ("Freigaben.json", {"f": {"status": "unklar"}}, "Freigabe"),
+            ("Freigaben.json", {"f": {"status": "in_arbeit", "aktion": "retten"}}, "Freigabe"),
+            ("MoveNachweis.json", {"phase": "append_bestaetigt"}, "MOVE-Probe"),
+            ("MoveNachweis.json", {"phase": "bestaetigt", "umzug": {"phase": "vor_move"}}, "Umzug"),
+        ]
+        for name, daten, wort in faelle:
+            with self.subTest(name=name, daten=daten):
+                for alt in self.z.iterdir():
+                    alt.unlink()
+                self.schreib(name, daten)
+                code, text = self.lauf()
+                self.assertEqual(code, 1)
+                self.assertIn(wort, text)
+
+    def test_laufsperre_wird_nicht_genommen(self):
+        import fcntl
+        with open(self.z / "lauf.sperre", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, text = self.lauf()
+        self.assertEqual(code, 0, text)
+
+    def test_symlink_im_zustand_stoppt(self):
+        ziel = self.tmp / "fremd.json"
+        ziel.write_text("{}", encoding="utf-8")
+        (self.z / "Verlauf.json").symlink_to(ziel)
+        code, text = self.lauf()
+        self.assertEqual(code, 1)
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

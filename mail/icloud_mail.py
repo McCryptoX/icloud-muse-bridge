@@ -42,8 +42,11 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.17"
-AENDERUNGEN = """2026-12-18.17
+VERSION = "2026-12-18.18"
+AENDERUNGEN = """2026-12-18.18
+  Neuer Befehl update-bereit (nur lesend, ohne Anmeldung) für das Update-Programm: meldet, ob ein
+  Transfer, eine Freigabe oder der MOVE-Nachweis mitten in einer Aktion steht.
+2026-12-18.17
   MOVE-Probe: Kopf- und Bestandsprüfung vor APPEND, parallele Proben derselben Installation
   sperren. Löschmarkierungen und Zielkennung auch bei Test und Rückbewegungen prüfen.
   Prüfliste und Vormerkungen ans Konto binden. Instanz und erlaubte Art im Sammellauf prüfen.
@@ -3651,6 +3654,34 @@ def _offene_mailfreigabe(z):
                for f in lade(z / "Freigaben.json", {}).values())
 
 
+def cmd_update_bereit(a, z):
+    """Nur lesend, ohne Anmeldung: Darf das Programm jetzt ersetzt werden?
+
+    Sperrt nur bei Vorgängen mitten in einer Aktion. Offene Vormerkungen und Prüflisten sperren
+    nicht. Die Laufsperre hält der Aufrufer (muse_update.py), deshalb wird sie hier nicht genommen.
+    """
+    if z.is_symlink() or not z.is_dir():
+        raise Stopp("Zustand fehlt oder ist kein regulärer Ordner.")
+    gruende = []
+    for name, text in (("Verlauf.json", "Transfer in Arbeit oder ungeklärt"),
+                       ("Freigaben.json", "Freigabe in Arbeit oder ungeklärt")):
+        daten = lade(z / name, {})
+        if not isinstance(daten, dict):
+            raise Stopp(f"{name} hat ein unerwartetes Format.")
+        if any(isinstance(v, dict) and (v.get("status") in ("in_arbeit", "unklar") or v.get("transfer") is not None)
+               for v in daten.values()):
+            gruende.append(text)
+    nachweis = lade(z / "MoveNachweis.json", None)
+    if nachweis is not None:
+        if not isinstance(nachweis, dict) or nachweis.get("phase") != "bestaetigt":
+            gruende.append("MOVE-Probe nicht abgeschlossen")
+        elif nachweis.get("umzug") is not None:
+            gruende.append("Testmail-Umzug offen")
+    if gruende:
+        raise Stopp("Update jetzt nicht möglich: " + "; ".join(gruende) + ". Erst klären, dann erneut versuchen.")
+    print("UPDATE-BEREIT: kein Vorgang mitten in einer Aktion.")
+
+
 def cmd_verschieben(a, z):
     with sperre(z):
         verlauf = lade(z / "Verlauf.json", {})
@@ -4448,6 +4479,7 @@ def main(argv=None):
     x.add_argument("--wer", default=None, help="Name der klärenden Person (Standard: name aus einstellungen.json)")
     x = s.add_parser("abmeldung-eintragen"); x.add_argument("--datei", required=True)
     x = s.add_parser("abmeldungen"); x.add_argument("--frist", type=int, default=14)
+    s.add_parser("update-bereit", help="Nur lesend: Darf das Programm jetzt ersetzt werden?")
     for parser in s.choices.values():
         parser.allow_abbrev = False
     a = p.parse_args(argv)
@@ -4470,6 +4502,9 @@ def main(argv=None):
             if z.is_dir():
                 einstellungen_laden(z)
             return inventar.run(a, _DROPBOX, _download_pruefen, z)
+        if a.befehl == "update-bereit":
+            # Ohne Einstellungen und ohne Anlegen von zustand/: nur vorhandene Journale lesen.
+            return cmd_update_bereit(a, z) or 0
         if a.befehl != "dropbox-hash":
             if z.is_symlink():
                 raise Stopp("Zustand darf kein Symlink sein.")
