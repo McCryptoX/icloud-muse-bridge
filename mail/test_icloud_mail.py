@@ -3336,7 +3336,7 @@ class TestAppleRelayBeleg(unittest.TestCase):
         for name, abw in faelle.items():
             with self.subTest(name):
                 e = m.header_pruefung(self.kopf(**abw))
-                self.assertFalse(e["urteil"] == "ok" and e["beleg"] == "apple-relay", (name, e))
+                self.assertEqual(e["urteil"], "auffaellig", (name, e))
                 self.assertFalse(m.echtheit_voll(e) and e["beleg"] == "apple-relay")
 
     def test_ohne_apple_signatur_kein_beleg(self):
@@ -3391,7 +3391,7 @@ class TestAppleRelayBeleg(unittest.TestCase):
                           "SPF für fremde Domain": dict(mailfrom="bounce@other.test")}.items():
             with self.subTest(name):
                 e = m.header_pruefung(self.neue_domain(self.kopf(**abw)))
-                self.assertFalse(e["urteil"] == "ok" and e["beleg"] == "apple-relay", (name, e))
+                self.assertEqual(e["urteil"], "auffaellig", (name, e))
 
     def test_relay_domains_nicht_gemischt(self):
         # Alles unter der neuen Domain bis auf eine Stelle: Jede Prüfung muss dieselbe Relay-Domain nennen.
@@ -3399,10 +3399,26 @@ class TestAppleRelayBeleg(unittest.TestCase):
                      "authentication-results: dkim", "dkim-signature"):
             with self.subTest(teil):
                 e = m.header_pruefung(self.neue_domain(self.kopf(), ausser=(teil,)))
-                self.assertFalse(e["urteil"] == "ok" and e["beleg"] == "apple-relay", (teil, e))
+                self.assertEqual(e["urteil"], "auffaellig", (teil, e))
         # Ergebnis und Signatur beide noch unter der alten Domain: passen zueinander, aber nicht zum Absender.
         e = m.header_pruefung(self.neue_domain(self.kopf(), ausser=("authentication-results: dkim", "dkim-signature")))
-        self.assertFalse(e["urteil"] == "ok" and e["beleg"] == "apple-relay", e)
+        self.assertEqual(e["urteil"], "auffaellig", e)
+
+    def test_uebergeordnete_domain_der_relays_nicht_durch_apples_nachweise_belegt(self):
+        # Kodierte Herkunft icloud.com bzw. appleid.com: Apples Relay-Signatur ist kein Beleg für die Elterndomain.
+        for ziel, kod in (("private.icloud.com", "icloud_com"), ("privaterelay.appleid.com", "appleid_com")):
+            von = f"noreply_at_{kod}_abc123xyz9_1a2b3c4d@privaterelay.appleid.com"
+            with self.subTest(ziel):
+                e = m.header_pruefung(self.neue_domain(self.kopf(von=von), ziel=ziel))
+                self.assertEqual((e["urteil"], e["beleg"]), ("ok", "apple-relay"), e)
+                self.assertFalse(m.echtheit_voll(e))
+                for name, abw in {"To fremd": dict(an=("zzz999yyy8@privaterelay.appleid.com",)),
+                                  "To doppelt": dict(an=("abc123xyz9@privaterelay.appleid.com",) * 2),
+                                  "To unsigniert": dict(h="Content-Type:Date:From:Subject")}.items():
+                    with self.subTest(ziel + " " + name):
+                        e = m.header_pruefung(self.neue_domain(self.kopf(von=von, **abw), ziel=ziel))
+                        self.assertEqual(e["urteil"], "auffaellig", e)
+                        self.assertFalse(m.anhaenge_erlaubt(e) or m.echtheit_voll(e))
 
     def test_hide_my_email_auch_mit_stimmigen_ergebnissen_ohne_beleg(self):
         # Hide My Email liegt unter icloud.com. Dorthin darf jeder schreiben, auch wenn alles zusammenpasst.

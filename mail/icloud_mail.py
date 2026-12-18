@@ -2296,8 +2296,11 @@ def header_pruefung(mail):
         ref = relay_claim or dmarc_from or vd
         if relay_claim and dmarc_from and not (passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from in _APPLE_RELAYS):
             warn.append(f"Apple-Relay-Absender ({relay_claim}) weicht von DMARC header.from ({dmarc_from}) ab")
-        herkunft_belegt = not relay_claim or any(passt(d, relay_claim) for d in gut + spf_pass_doms
-                                                     + ([dmarc_from] if dmarc == "pass" else []))
+        # Apples eigene Relay-Nachweise belegen nur den Transport, nie die kodierte Ursprungsdomain,
+        # auch nicht als übergeordnete Domain (etwa icloud.com über private.icloud.com).
+        herkunft_belegt = not relay_claim or any(
+            passt(d, relay_claim) and d not in _APPLE_RELAYS
+            for d in gut + spf_pass_doms + ([dmarc_from] if dmarc == "pass" else []))
         apple_beleg = not herkunft_belegt and bool(auth_list) and _apple_relay_beleg(mail, auth_list)
         if not herkunft_belegt and not apple_beleg:
             warn.append("Ursprungsdomain der Relay-Adresse nicht bestätigt")
