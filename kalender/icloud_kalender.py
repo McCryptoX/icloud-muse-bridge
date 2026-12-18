@@ -12,17 +12,17 @@ MKCALENDAR). Schreibzugriffe sind abgesichert:
   - Jede Schreibaktion kann mit --probe vorab angezeigt werden.
 Gelesen und beschrieben werden nur die Kalender, die in
 zustand/einstellungen.json unter "lesen" und "schreiben" stehen. "schreiben"
-muss eine Teilmenge von "lesen" sein. Ohne Einstellungen ist nur
+muss eine Teilmenge von "lesen" sein. Ohne Einstellungen sind "zugang",
 "verbindung" (Kalender auflisten) und "einrichten" moeglich. Die Auswahl
 trifft man mit "einrichten --fragen" und "einrichten --speichern DATEI".
 
 Zugangsdaten kommen aus zustand/zugang.json (Rechte 600) mit den Schluesseln
-"benutzername" und "app_kennwort" (app-spezifisches Passwort). Der Wert wird
+"benutzername" und "app_kennwort_verschluesselt". Das Passwort wird
 nie ausgegeben oder protokolliert.
 
 Die Adressen der Kalender werden in zustand/cache.json (Rechte 600, ohne
 Zugangsdaten) bis zu 7 Tage zwischengespeichert und bei Bedarf automatisch
-neu ermittelt.
+neu ermittelt. Vor Schreibzugriffen werden sie immer neu abgefragt.
 
 Ausgabe: immer genau ein JSON-Objekt auf stdout. Im Fehlerfall
 {"ok": false, "fehlerart": "...", "fehler": "..."} mit fehlerart

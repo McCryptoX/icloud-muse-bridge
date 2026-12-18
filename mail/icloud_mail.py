@@ -18,8 +18,8 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   anhaenge --ordner O --uid N [--bestand LISTE.json]   Anhänge einer Mail bereitlegen und auf Duplikate prüfen
   dropbox-hash --datei DATEI     Größe und Dropbox-Hash eines frischen Downloads berechnen
   anhang-fertig --datei D [--rueckdownload DATEI]   Ergebnis je Anhang festhalten; "abgelegt" nur bei passender Dropbox-Prüfsumme
-  verschieben [--nur-instanz ID] [--ausfuehren]  aussortierte Mails nach "Gefiltert" verschieben
-  zurueckholen --uid N [--ausfuehren --freigabe ID]  eine Mail von "Gefiltert" zurück in die INBOX
+  verschieben [--nur-instanz ID] [--ausfuehren]  aussortierte Mails in den Zielordner verschieben
+  zurueckholen [--ordner O] --uid N [--ausfuehren --freigabe ID]  aus dem aktuellen oder früheren Ziel in die INBOX
   retten --uid N [--ausfuehren --freigabe ID]        eine Mail aus "Junk" in die INBOX retten
   abmelden --ordner O --uid N [--ausfuehren --freigabe ID]  One-Click-Abmeldung (RFC 8058); nur auf ausdrücklichen Zuruf
   abmeldung-eintragen --datei D  Abmeldung eintragen, die im Browser oder durch den Nutzer erfolgt ist
@@ -27,9 +27,9 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
 
 Sicherheit:
 - Gelesen wird ausschließlich mit BODY.PEEK; der Gelesen-Status bleibt unverändert.
-- Verschoben wird nur zwischen INBOX/Junk und "Gefiltert" (bzw. zurück in die INBOX) per UID MOVE.
+- Aussortieren per UID MOVE aus INBOX/Junk in den Zielordner, Rückholung in die INBOX.
   Kein COPY, STORE, CLOSE oder EXPUNGE zum Verschieben.
-- Der Papierkorb wird nie geleert. Markierte (\\Flagged), gelöschte (\\Deleted) und auffällige Mails bleiben liegen.
+- Der Papierkorb wird nie geleert. Beim Aussortieren bleiben markierte (\\Flagged), gelöschte (\\Deleted) und auffällige Mails liegen.
 - Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
   Es wird nie ausgegeben oder protokolliert.
 Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
@@ -44,6 +44,12 @@ import bestand as inventar
 
 VERSION = "2026-12-18.17"
 AENDERUNGEN = """2026-12-18.17
+  MOVE-Probe: Kopf- und Bestandsprüfung vor APPEND, parallele Proben derselben Installation
+  sperren. Löschmarkierungen und Zielkennung auch bei Test und Rückbewegungen prüfen.
+  Prüfliste und Vormerkungen ans Konto binden. Instanz und erlaubte Art im Sammellauf prüfen.
+  Alte offene Vormerkungen erst nach Prüfung mit korrigieren neu bestätigen.
+  Offene Transfers und Rückholungen gegenseitig sperren. Testmail auch in Junk schützen.
+  Anhangbelege eindeutig lesen und vor dem Aufräumen dauerhaft speichern.
   Zugang: eindeutige JSON-Felder und Base64, Passwortprüfung auch bei vielen Trennzeichen.
   Upload und Ablage getrennt halten, auch Schlüssel in Unterordnern von zustand sperren.
 2026-12-18.16

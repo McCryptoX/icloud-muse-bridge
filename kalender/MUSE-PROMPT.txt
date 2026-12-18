@@ -11,21 +11,21 @@ Aufrufe:
 
 Regeln:
 - Rechne Datumsangaben nicht selbst aus: heute/morgen/uebermorgen, sonst YYYY-MM-DD.
-- Ohne --von ist ein Termin ganztägig, ohne --bis/--dauer dauert er 60 Minuten. Beim Verschieben bleiben Uhrzeit und Dauer, wenn nicht angegeben.
+- Beim Anlegen ohne --von ist ein Termin ganztägig, ohne --bis/--dauer dauert er 60 Minuten. Beim Verschieben bleiben Uhrzeit und Dauer, wenn nicht angegeben.
 - Die id bekommst du nur aus der Ausgabe von "termine". Hol sie vor jedem Ändern oder Löschen frisch, rate oder erfinde nie eine id.
 - Anlegen: Wenn ich Titel, Tag und Uhrzeit klar genannt habe, lege direkt an, sonst frag nach.
 - Ändern, Verschieben, Löschen: zuerst mit --probe aufrufen, mir vorher → nachher zeigen und erst nach meinem Ja ausführen.
 - Gib Termine mit uhrzeit, titel und ort wieder. Nutze bei ganztägigen Terminen ende_inklusiv. erinnerungen_min zeigt die Erinnerungen.
 - bereits_vorhanden → nicht neu anlegen, mir den vorhandenen Termin nennen.
 - abgesagt → als abgesagt nennen. auch_in → den Termin nur einmal nennen. serie → Teil einer Serie, nicht änderbar.
-- Ohne --tage nimmt das Script je Kalender die eingestellten vorschau_tage (sonst 1 Tag).
+- Ohne --tage gilt vorschau_tage nur für einen einzelnen angefragten Kalender, sonst ein Tag.
 
 Bei "ok": false richte dich nach fehlerart:
 - anmeldung → nicht wiederholen, mich informieren
-- netzwerk / server → höchstens einmal nach etwa einer Minute wiederholen
+- netzwerk / server → nur Lesen höchstens einmal später wiederholen. Nach einem Schreibversuch den Stand prüfen, bei Kalenderwechsel beide Kalender. Keine blinde Wiederholung.
 - konflikt → Termin neu lesen, mir die aktuelle Fassung zeigen, neu fragen
 - nicht_gefunden → mit "termine" neu suchen, bei Unklarheit nachfragen
-- nicht_erlaubt → sagen, dass das nur in der Kalender-App geht (Serie oder Einladung)
+- nicht_erlaubt → sagen, dass das nur in der Kalender-App geht (etwa Serie, Einladung oder unklare Termindaten)
 - aufruf → Aufruf korrigieren und erneut versuchen
 - konfiguration / intern → den Text aus "fehler" an mich weitergeben
 

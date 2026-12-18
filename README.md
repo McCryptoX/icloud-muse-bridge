@@ -1,13 +1,13 @@
 # iCloud Muse Bridge
 
-**iCloud Mail und iCloud Kalender für einen persönlichen KI-Assistenten** wie Muse. Zwei eigenständige Kommandozeilen-Programme, nur Python-Standardbibliothek, keine Drittanbieter-Dienste. Der Assistent ruft sie auf und liest die Ergebnisse. Alle Schreibaktionen sind abgesichert und standardmäßig auf Probe oder ausdrückliche Freigabe ausgelegt.
+**iCloud Mail und iCloud Kalender für einen persönlichen KI-Assistenten** wie Muse. Zwei eigenständige Kommandozeilen-Programme, nur Python-Standardbibliothek, ohne zusätzlichen Brückendienst. Der Assistent ruft sie auf und liest die Ergebnisse. Bei Kalenderänderungen und Löschungen zuerst `--probe` verwenden und die Freigabe einholen. Ohne `--probe` schreibt der Kalender direkt.
 
 | Teil | Protokoll | Kann | Python |
 | --- | --- | --- | --- |
 | [`mail/`](mail/) | IMAP | Mails lesen, einordnen, nach Freigabe aussortieren (UID MOVE), Newsletter-Abmeldungen überwachen, Anhänge mit Duplikatprüfung ablegen | 3.12 |
 | [`kalender/`](kalender/) | CalDAV | Termine lesen, anlegen, ändern/verschieben, löschen | ≥ 3.9 |
 
-Beide Teile sind unabhängig: eigener Ordner, eigenes privates `zustand/`, eigene Tests.
+Beide Teile haben eigene Ordner, private Zustandsdateien und Tests. Standardmäßig teilen sie den Schlüssel für die Zugangsdaten.
 
 ## Voraussetzungen
 
@@ -39,14 +39,14 @@ Alternativ als Paket:
 python3 build_release.py
 ```
 
-Erzeugt in `dist/` je ein Paket `icloud-mail-<version>.zip` und `icloud-kalender-<version>.zip` sowie `SHA256SUMS`. Den Text aus `mail/MUSE-PROMPT.txt` bzw. `kalender/MUSE-PROMPT.txt` in einen neuen Muse-Chat einfügen und nur die passende ZIP anhängen. Zugangsdaten nie in den Chat geben.
+Erzeugt in `dist/` je ein Paket `icloud-mail-<version>.zip` und `icloud-kalender-<version>.zip` sowie `SHA256SUMS`. Den Text aus `mail/MUSE-PROMPT.txt` bzw. `kalender/MUSE-PROMPT.txt` in einen neuen Muse-Chat einfügen und die passende ZIP samt SHA256SUMS anhängen. Zugangsdaten nie in den Chat geben.
 
 ## Sicherheit in Kürze
 
-- Nur feste Apple-Server (`imap.mail.me.com`, `caldav.icloud.com`/`pNN-caldav.icloud.com`), nur TLS.
-- Mail: Lesen ohne Gelesen-Markierung, Verschieben nur per UID MOVE zwischen festen Ordnern, nie Papierkorb leeren, nie `\Flagged`- oder auffällige Mails.
+- IMAP und CalDAV verwenden TLS zu den vorgesehenen Apple-Servern. Eine separat freigegebene One-Click-Abmeldung sendet einen HTTPS-POST an den jeweiligen Anbieter.
+- Mail liest ohne Gelesen-Markierung und verschiebt per UID MOVE. Beim Aussortieren bleiben markierte und auffällige Mails liegen. Rettung und Rückholung sind separate Freigaben.
 - Kalender: Schreiben nur bedingt (`If-None-Match`/`If-Match`), nie Serien oder Einladungen mit Teilnehmern, Konflikte brechen ab statt zu überschreiben.
-- Persönliche Werte und Zustand liegen ausschließlich in `zustand/` und gehören nie ins Repository.
+- `zustand/`, Schlüssel, Uploads und Arbeitsdateien privat halten. [Hinweise zu Zugang, Sperren und Grenzen](SECURITY.md) beachten.
 
 Details: [SECURITY.md](SECURITY.md).
 
