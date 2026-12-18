@@ -13,7 +13,7 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   lesen --ordner O --uid N [--anhaenge ORDNER]      eine Mail vollständig ausgeben (Text, HTML, Anhänge)
   suchen [--ordner O] [--von X] [--betreff X] [--text X] [--seit JJJJ-MM-TT] [--max 50]  (--max 0 = alle)
   entscheiden --datei D          Entscheidungen zur Prüfliste übernehmen
-  korrigieren --ordner O --uid N --entscheidung E --art A --grund G [--sha256 H]   Entscheidung nachträglich korrigieren
+  korrigieren --ordner O --uid N --entscheidung E --art A --grund G --sha256 H   Entscheidung nachträglich korrigieren
   anhaenge-offen                 behaltene Mails, deren Anhänge noch nicht bearbeitet sind
   anhaenge --ordner O --uid N [--bestand LISTE.json]   Anhänge einer Mail bereitlegen und auf Duplikate prüfen
   dropbox-hash --datei DATEI     Größe und Dropbox-Hash eines frischen Downloads berechnen
@@ -23,6 +23,7 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   retten --uid N [--ausfuehren --freigabe ID]        eine Mail aus "Junk" in die INBOX retten
   abmelden --ordner O --uid N [--ausfuehren --freigabe ID]  One-Click-Abmeldung (RFC 8058); nur auf ausdrücklichen Zuruf
   abmeldung-eintragen --datei D  Abmeldung eintragen, die im Browser oder durch den Nutzer erfolgt ist
+  freigabe-verwerfen --freigabe ID   ungenutzte Freigabe aus einem Probelauf verwerfen
   abmeldungen [--frist 14]       prüfen, ob trotz Abmeldung Werbung kommt -> zustand/Abmeldebericht.md/.json
 
 Sicherheit:
@@ -42,8 +43,16 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.23"
-AENDERUNGEN = """2026-12-18.23
+VERSION = "2026-12-18.24"
+AENDERUNGEN = """2026-12-18.24
+  korrigieren verlangt --sha256. Kontobindung auch für offene Transfers, Anhänge, Abmeldeklärung und
+  Übersichten. Gerettete und zurückgeholte Mails werden aus alten Prüflisten nicht neu entschieden,
+  zurueckholen findet die Entscheidung über den Zielort. Lernregeln zählen nach einem Schreibfehler
+  genau einmal (LernAuftrag.json). freigabe-verwerfen für ungenutzte Freigaben. Abgeschlossene
+  Rettungen sperren nicht mehr. Testmail-Umzug prüft den ganzen Ordnerbestand. Lesende Suchen
+  erkennen ESEARCH. Junk-Hinweise zählen nicht gegen --max. domains muss eine Liste sein.
+  dropbox_ausschluss vergleicht wie der Bestand (NFC, casefold).
+2026-12-18.23
   icloud.com und Subdomains der Relay-Domains belegen als Apples Transport keine kodierte
   Ursprungsdomain. Verlaufseinträge eines anderen Kontos zählen auch in entscheiden, lesen,
   anhaenge, retten und zurueckholen nicht als eigene. entscheiden lässt abgeschlossene Mails
@@ -798,6 +807,43 @@ def _eigener_eintrag(ve):
     return None if ve and ve.get("konto_hash") and ve["konto_hash"] != _konto_hash() else ve
 
 
+def _fruehere_instanzen(verlauf):
+    """Instanzen eigener Mails, die gerettet oder zurückgeholt wurden. Sie liegen jetzt unter einer neuen UID."""
+    return {k for v in verlauf.values() if isinstance(v, dict) and _eigener_eintrag(v)
+            for k in (v.get("fruehere_instanzen") or []) if isinstance(k, str)}
+
+
+def _lern_laden(z, verlauf):
+    """Lernregeln. Holt eine unterbrochene Speicherung nach: Verlauf geschrieben, Lernregeln nicht."""
+    lern = lade(z / "Lernregeln.json", {})
+    p = z / "LernAuftrag.json"
+    if not p.exists() and not p.is_symlink():
+        return lern
+    auftrag = lade(p, None)
+    if (not isinstance(auftrag, dict) or not isinstance(auftrag.get("token"), str)
+            or not isinstance(auftrag.get("lern"), dict)):
+        raise Stopp("LernAuftrag.json nicht lesbar. Nichts geändert.")
+    if any(isinstance(v, dict) and v.get("lern_token") == auftrag["token"] for v in verlauf.values()):
+        lern = auftrag["lern"]
+        schreibe(z / "Lernregeln.json", lern)
+    p.unlink()
+    return lern
+
+
+def _verlauf_und_lern_speichern(z, verlauf, lern, lern_vorher, schluessel):
+    """Erst Auftrag, dann Verlauf, dann Lernregeln. Ein Wiederholen nach einem Abbruch zählt genau einmal."""
+    if lern == lern_vorher:
+        schreibe(z / "Verlauf.json", verlauf)
+        return
+    token = secrets.token_hex(12)
+    for k in schluessel:
+        verlauf[k]["lern_token"] = token
+    schreibe(z / "LernAuftrag.json", {"token": token, "lern": lern})
+    schreibe(z / "Verlauf.json", verlauf)
+    schreibe(z / "Lernregeln.json", lern)
+    (z / "LernAuftrag.json").unlink()
+
+
 def instanz_id(ordner, val, uid, h):
     return f"{ordner}|{val}|{uid}|{h}"
 
@@ -1194,6 +1240,13 @@ _TESTMAIL_MERKMALE = (("FROM", b"check@example.invalid"), ("SUBJECT", b"Muse MOV
 
 def _testmail_kopfkontrolle(c, name, liste):
     """Ein noch nicht aktualisierter Suchindex darf kein zweites APPEND freigeben."""
+    if _testmail_kopf_treffer(c, liste, "Keine Testmail erstellt."):
+        raise Stopp(f"Frühere Testmail in „{name}“ gefunden. Keine zweite Testmail.")
+
+
+def _testmail_kopf_treffer(c, liste, folge_text):
+    """UIDs aus liste, deren Kopf die Merkmale der Testmail trägt. Unabhängig vom Suchindex."""
+    gefunden = []
     for start in range(0, len(liste), 200):
         offen = set(liste[start:start + 200])
         folge = ",".join(map(str, sorted(offen)))
@@ -1207,13 +1260,14 @@ def _testmail_kopfkontrolle(c, name, liste):
                 meta += b" " + daten[i + 1]
             uids = re.findall(rb"\bUID (\d+)\b", meta)
             if len(uids) != 1 or int(uids[0]) not in offen:
-                raise Stopp("Uneindeutige Kopfprüfung. Keine Testmail erstellt.")
+                raise Stopp("Uneindeutige Kopfprüfung. " + folge_text)
             offen.remove(int(uids[0]))
             header = kopf.split(b"\r\n\r\n", 1)[0].lower()
             if any(wert.lower() in header for _, wert in _TESTMAIL_MERKMALE):
-                raise Stopp(f"Frühere Testmail in „{name}“ gefunden. Keine zweite Testmail.")
+                gefunden.append(int(uids[0]))
         if offen:
-            raise Stopp("Unvollständige Kopfprüfung. Keine Testmail erstellt.")
+            raise Stopp("Unvollständige Kopfprüfung. " + folge_text)
+    return gefunden
 
 
 def _testmail_bestand(c):
@@ -1304,10 +1358,9 @@ def cmd_move_test(a, z):
               f"UID MOVE nach INBOX und zurück. Sie bleibt in „{testordner()}“. Keine Löschung.")
         return
     with sperre(z):
-        for name in ("Verlauf.json", "Freigaben.json"):
-            if any(v.get("status") in ("in_arbeit", "unklar") or v.get("transfer") is not None
-                   for v in lade(z / name, {}).values()):
-                raise Stopp("Offener Transfer oder laufende Freigabe. MOVE-Test gesperrt.")
+        if any(v.get("status") in ("in_arbeit", "unklar") or v.get("transfer") is not None
+               for v in (*lade(z / "Verlauf.json", {}).values(), *_freigaben(z).values())):
+            raise Stopp("Offener Transfer oder laufende Freigabe. MOVE-Test gesperrt.")
         pfad = z / "MoveNachweis.json"
         with sitzung(z) as c:
             if not c.move_endpoint_ok:
@@ -1505,8 +1558,17 @@ def oeffne(c, ordner, name, schreiben=False):
 
 
 def uids(c, *kriterien):
+    """UIDs einer lesenden Suche. Eine nicht verstandene Antwort (etwa ESEARCH) ist ein Fehler, kein leeres Ergebnis."""
+    c.response("ESEARCH")
     daten = ok(c.uid("SEARCH", *kriterien), "Suche")
-    return [int(x) for x in b" ".join(x for x in daten if isinstance(x, bytes)).split()]
+    if c.response("ESEARCH")[1] != [None]:
+        raise Stopp("Suche: Antwort in unerwartetem Format (ESEARCH). Nichts gespeichert.")
+    if any(x is not None and not isinstance(x, bytes) for x in daten):
+        raise Stopp("Suche: Antwort nicht lesbar. Nichts gespeichert.")
+    teile = b" ".join(x for x in daten if isinstance(x, bytes)).split()
+    if any(not re.fullmatch(rb"[1-9]\d{0,9}", t) for t in teile):
+        raise Stopp("Suche: Antwort nicht lesbar. Nichts gespeichert.")
+    return list(dict.fromkeys(int(t) for t in teile))
 
 
 def _parse_internaldate(meta):
@@ -1947,7 +2009,8 @@ def _direkter_apple_block(mail, block, von, ref):
     """Enger Nachweis für direkte Mails, wenn Apple header.s nicht ausgibt.
 
     Der Eingang und die Prüfstellen wurden bereits geprüft. Die Reihenfolge
-    allein ist kein Beleg. DMARC und SPF müssen exakt zum sichtbaren From passen.
+    allein ist kein Beleg. DMARC muss exakt zum sichtbaren From passen. SPF ebenso,
+    oder SPF besteht für eine andere Domain und ein DKIM-pass gilt exakt für die From-Domain.
     """
     methoden = [_PRUEFSTELLEN.get(dienst) for dienst, _ in block]
     if (len(methoden) < 5 or methoden[:3] != ["bimi", "arc", "dmarc"]
@@ -2502,6 +2565,7 @@ def cmd_pruefen(a, z):
         bekannt_legacy = bekannt_alt | verlauf_altbestand_hashes(verlauf)
         abm = lade(z / "Abmeldungen.json", {"eintraege": []})["eintraege"]
         o, liste, junk_hinweise, neuer_index, offen, gesamt = ordnerliste(c), [], [], {}, 0, 0
+        neue = 0  # Wiederkehrende Junk-Hinweise zählen nicht gegen --max.
         for name in QUELLEN:
             ordner_name = finde_ordner(o, name, b"\\junk" if name == "Junk" else None)
             if not ordner_name:
@@ -2527,7 +2591,7 @@ def cmd_pruefen(a, z):
                 if h and ist_bekannt_inst and not hat_klaerung and not ist_junk_offen:
                     neuer_index[key] = h
                     continue
-                if len(liste) >= a.max and not ist_junk_offen:
+                if neue >= a.max and not ist_junk_offen:
                     offen += 1
                     continue
                 hd = hole_detail(c, uid)
@@ -2548,6 +2612,9 @@ def cmd_pruefen(a, z):
                 ))
                 ist_bekannt_inst = bool(ve or (h in bekannt_legacy))
                 if ist_bekannt_inst and not hat_klaerung and not ist_junk_offen:
+                    continue
+                if neue >= a.max and not ist_junk_offen:
+                    offen += 1
                     continue
                 mail, inhalt = zerlege(roh)
                 inhalt.pop("html_roh", None)
@@ -2582,8 +2649,9 @@ def cmd_pruefen(a, z):
                     eintrag["junk_offen"] = True
                     eintrag["junk_hinweis"] = "Liegt noch in Junk (Apple löscht Spam nach 30 Tagen). Nach Ja per 'retten' in INBOX holen."
                     junk_hinweise.append(eintrag)
-                if len(liste) < a.max or ist_junk_offen:
-                    liste.append(eintrag)
+                liste.append(eintrag)
+                if not ist_junk_offen:
+                    neue += 1
         schreibe(z / "UidIndex.json", {"_konto": _konto_hash(), **neuer_index})
         schreibe(z / "Pruefliste.json", {
             "konto_hash": _konto_hash(),
@@ -2768,7 +2836,10 @@ def cmd_entscheiden(a, z):
             raise Stopp("Prüfliste ohne passende Kontobindung. Erst erneut pruefen.")
         eintraege = pruefliste["eintraege"]
         by_inst = {e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"]): e for e in eintraege}
-        verlauf, lern = lade(z / "Verlauf.json", {}), lade(z / "Lernregeln.json", {})
+        verlauf = lade(z / "Verlauf.json", {})
+        lern = _lern_laden(z, verlauf)
+        lern_vorher = json.loads(json.dumps(lern))
+        frueher = _fruehere_instanzen(verlauf)
         index = _lade_uid_index(z)
         fertig, probleme, bereits = [], [], []
         gesehene_iids_stapel = {}
@@ -2803,6 +2874,10 @@ def cmd_entscheiden(a, z):
                 continue
             # Ein Eintrag eines anderen Kontos zählt nicht als frühere Entscheidung dieses Kontos.
             alt_v = _eigener_eintrag(alt_v)
+            if alt_v is None and e_iid in frueher:
+                # Gerettet oder zurückgeholt: Die Mail liegt jetzt unter einer neuen UID in der INBOX.
+                probleme.append(f"{kurz}: bereits abgeschlossen (in die INBOX geholt), nicht neu entschieden")
+                continue
             if alt_v and alt_v.get("status") in ("verschoben", "zurueckgelegt", "gerettet", "zurueckgeholt"):
                 probleme.append(f"{kurz}: bereits abgeschlossen ({alt_v['status']}), nicht neu entschieden")
                 continue
@@ -2875,8 +2950,7 @@ def cmd_entscheiden(a, z):
                     r = lern.setdefault(e["echtheit"]["originaldomain"], {"behalten": 0, "aussortieren": 0, "arten": {}})
                     r[n["entscheidung"]] += 1
                     r["arten"][n["art"]] = r["arten"].get(n["art"], 0) + 1
-        schreibe(z / "Verlauf.json", verlauf)
-        schreibe(z / "Lernregeln.json", lern)
+        _verlauf_und_lern_speichern(z, verlauf, lern, lern_vorher, [e_iid for _, _, e_iid, _ in fertig])
     print(f"{len(fertig)} Entscheidungen übernommen: {sum(n['entscheidung'] == 'behalten' for n, *_ in fertig)} behalten, "
           f"{sum(n['entscheidung'] == 'aussortieren' for n, *_ in fertig)} aussortieren.")
     if bereits:
@@ -2884,7 +2958,10 @@ def cmd_entscheiden(a, z):
     for p in probleme:
         print("NICHT übernommen –", p)
     alt_hashes = verlauf_altbestand_hashes(verlauf)
-    fehlt = [e for e in eintraege if (e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"])) not in verlauf and e["sha256"] not in alt_hashes]
+    eigene = {k for k, v in verlauf.items() if isinstance(v, dict) and _eigener_eintrag(v)}
+    fehlt = [e for e in eintraege
+             if (e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"])) not in eigene | frueher
+             and e["sha256"] not in alt_hashes]
     if fehlt:
         print(f"Noch ohne Entscheidung: {len(fehlt)}")
     return 1 if probleme else 0
@@ -2940,8 +3017,12 @@ def cmd_korrigieren(a, z):
                 raise Stopp(f"Widerspruch: Art „{a.art}“ darf nicht aussortiert werden.")
         h = sha(roh)
         iid = instanz_id(a.ordner, val, a.uid, h)
-        verlauf, lern = lade(z / "Verlauf.json", {}), lade(z / "Lernregeln.json", {})
-        if a.sha256 and a.sha256.lower() != h:
+        verlauf = lade(z / "Verlauf.json", {})
+        lern = _lern_laden(z, verlauf)
+        lern_vorher = json.loads(json.dumps(lern))
+        if not isinstance(a.sha256, str) or a.sha256.lower() != h:
+            # Pflicht: Nach einem UIDVALIDITY-Wechsel kann unter derselben UID eine andere, ebenfalls
+            # entschiedene Mail liegen.
             raise Stopp(f"Unter UID {a.uid} liegt eine andere Mail als erwartet. Nichts geändert. Erst pruefen.")
         alt_k, alt_v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h)
         if not alt_v:
@@ -2976,6 +3057,10 @@ def cmd_korrigieren(a, z):
         }
         if a.entscheidung == "behalten" and inhalt["anhaenge"]:
             neu_v["anhaenge_status"] = "offen" if anhaenge_erlaubt(echt) else "gesperrt"
+            if (alt_ent == "behalten" and anhaenge_erlaubt(echt)
+                    and alt_v.get("anhaenge_status") in ("offen", "fertig")):
+                # Nur die Art ändert sich: Stand der Anhänge bleibt, wie bei entscheiden.
+                neu_v["anhaenge_status"] = alt_v["anhaenge_status"]
         elif a.entscheidung == "aussortieren":
             neu_v.pop("anhaenge_status", None)
         if alt_k and alt_k != iid and alt_k in verlauf:
@@ -2983,8 +3068,7 @@ def cmd_korrigieren(a, z):
         verlauf[iid] = neu_v
         if echtheit_voll(echt) and echt["originaldomain"]:
             _lernregel_anpassen(lern, echt["originaldomain"], a.entscheidung, a.art, alt_ent, alt_art, a.grund)
-        schreibe(z / "Verlauf.json", verlauf)
-        schreibe(z / "Lernregeln.json", lern)
+        _verlauf_und_lern_speichern(z, verlauf, lern, lern_vorher, [iid])
         print(f"Korrigiert: {a.ordner} UID {a.uid} -> {a.entscheidung} ({a.art})")
 
 
@@ -3001,15 +3085,22 @@ def ist_anhang(teil):
     return not (typ in ("text/plain", "text/html") and not teil.get_filename() and teil.get_content_disposition() != "attachment")
 
 
+def _fremder_anhang(j):
+    return bool(j and j.get("konto_hash") and j["konto_hash"] != _konto_hash())
+
+
 def anhaenge_nachziehen(verlauf, journal):
     for v in verlauf.values():
+        if not _eigener_eintrag(v):
+            continue  # Stand eines anderen Kontos bleibt unverändert.
         if v.get("anhaenge_status") in ("offen", "fertig") and "anhaenge" in v:
             alle_fertig = all(journal.get(h, {}).get("status") in ENDGUELTIG for h in v["anhaenge"])
             v["anhaenge_status"] = "fertig" if alle_fertig else "offen"
 
 
 def cmd_anhaenge_offen(a, z):
-    offen = [v for v in lade(z / "Verlauf.json", {}).values() if v.get("anhaenge_status") == "offen"]
+    offen = [v for v in lade(z / "Verlauf.json", {}).values()
+             if v.get("anhaenge_status") == "offen" and _eigener_eintrag(v)]
     journal = lade(z / "AnhangJournal.json", {})
     for v in offen:
         anhaenge = [journal[h] for h in v.get("anhaenge", []) if h in journal]
@@ -3027,7 +3118,7 @@ _DROPBOX = inventar.Spec("dropbox", "/", exclude=(), path="path_display")
 def _dropbox_spec(ausschluss):
     """Dropbox-Ordner, in die nie abgelegt wird, z. B. [["archiv", "sicherungen"]]."""
     return inventar.Spec("dropbox", "/", exclude=tuple(
-        tuple(str(teil).strip().lower() for teil in pfad if str(teil).strip())
+        tuple(inventar._key(str(teil).strip()) for teil in pfad if str(teil).strip())
         for pfad in ausschluss if pfad), path="path_display")
 
 
@@ -3117,6 +3208,17 @@ def cmd_anhaenge(a, z):
             raise Stopp("Ordner, UIDVALIDITY oder UID stimmt nicht mit dem Verlauf überein.")
         if v.get("anhaenge_status") == "gesperrt":
             raise Stopp("Anhänge dieser Mail sind gesperrt.")
+        vorab = []
+        for art, _teil, _name, daten, defekt in _durchlaufe_mime(mail):
+            if art != "anhang":
+                continue
+            h0 = sha(f"defekt|{h_mail}|{len(vorab)}|{sha(daten)}".encode()) if defekt else sha(daten)
+            if h0 in vorab:
+                continue
+            vorab.append(h0)
+            if _fremder_anhang(journal.get(h0)):
+                raise Stopp("Derselbe Anhang gehört in diesem Zustand zu einem anderen Konto. Für jedes Konto "
+                            "einen eigenen Zustandsordner verwenden. Nichts geändert.")
         bestand = _lade_bestand(a.bestand) if a.bestand else None
         ablage = z / "anhaenge"
         _sicherer_ordner(ablage)
@@ -3133,6 +3235,7 @@ def cmd_anhaenge(a, z):
                 continue
             liste.append(h)
             j = journal.setdefault(h, {
+                "konto_hash": _konto_hash(),
                 "name": name,
                 "bytes": len(daten),
                 "status": "offen",
@@ -3268,6 +3371,10 @@ def cmd_anhang_fertig(a, z):
             pfad_db = n.get("dropbox_pfad")
             if not j:
                 fehlt = "unbekannter Anhang, erst mit anhaenge bereitlegen"
+            elif _fremder_anhang(j) or (
+                    not any(n["sha256"] in (v.get("anhaenge") or []) for v in verlauf.values() if _eigener_eintrag(v))
+                    and any(n["sha256"] in (v.get("anhaenge") or []) for v in verlauf.values())):
+                fehlt = "Anhang gehört zu einer Mail eines anderen Kontos"
             elif _dublette_offen(j):
                 fehlt = "Dropbox-Vergleich offen. Erst anhaenge mit aktuellem Bestand wiederholen"
             elif j.get("defekt") and st in ENDGUELTIG:
@@ -3595,7 +3702,7 @@ def _wirksame_einstellungen(datei):
 def _offene_vorgaenge(z):
     return any(isinstance(v, dict) and (v.get("status") in ("offen", "in_arbeit", "unklar")
                                         or v.get("transfer") is not None)
-               for name in ("Verlauf.json", "Freigaben.json") for v in lade(z / name, {}).values())
+               for v in (*lade(z / "Verlauf.json", {}).values(), *_freigaben(z).values()))
 
 
 def _einrichtung_fragen(move_nachweis):
@@ -3700,7 +3807,10 @@ def _testmail_orte(c, o, namen, digest):
             continue
         val = oeffne(c, o, name)
         treffer = []
-        for uid in _uid_suche(c, "Testmail suchen", "FROM", zitat(_TESTMAIL_MERKMALE[0][1])):
+        # Der Suchindex kann nachhinken: zusätzlich alle Köpfe des Ordners prüfen.
+        kandidaten = set(_uid_suche(c, "Testmail suchen", "FROM", zitat(_TESTMAIL_MERKMALE[0][1])))
+        kandidaten |= set(_testmail_kopf_treffer(c, _uid_suche(c, "Ordnerbestand", "ALL"), "Nichts geändert."))
+        for uid in sorted(kandidaten):
             hd = hole_detail(c, uid)
             if hd and sha(hd["roh"]) == digest:
                 if not hd["flags_ok"] or b"\\deleted" in hd["flags"]:
@@ -3835,7 +3945,7 @@ def cmd_zielordner(a, z):
 
 def _offene_mailfreigabe(z):
     return any(f.get("aktion") in ("retten", "zurueckholen") and f.get("status") == "in_arbeit"
-               for f in lade(z / "Freigaben.json", {}).values())
+               for f in _freigaben(z).values())
 
 
 def cmd_update_bereit(a, z):
@@ -3852,9 +3962,13 @@ def cmd_update_bereit(a, z):
         daten = lade(z / name, {})
         if not isinstance(daten, dict):
             raise Stopp(f"{name} hat ein unerwartetes Format.")
+        if name == "Freigaben.json":
+            daten = _freigaben(z)
         if any(isinstance(v, dict) and (v.get("status") in ("in_arbeit", "unklar") or v.get("transfer") is not None)
                for v in daten.values()):
             gruende.append(text)
+    if (z / "LernAuftrag.json").exists() or (z / "LernAuftrag.json").is_symlink():
+        gruende.append("Lernregeln nicht vollständig gespeichert (nächstes entscheiden holt es nach)")
     nachweis = lade(z / "MoveNachweis.json", None)
     if nachweis is not None:
         if not isinstance(nachweis, dict) or nachweis.get("phase") != "bestaetigt":
@@ -3917,6 +4031,9 @@ def cmd_verschieben(a, z):
         if _offene_mailfreigabe(z):
             raise Stopp("Frühere Rückholung oder Rettung ungeklärt. Beide Ordner prüfen.")
         for k, v in offen:
+            if v.get("transfer") is not None and v.get("konto_hash") and v["konto_hash"] != _konto_hash():
+                raise Stopp("Transfer eines anderen Kontos ungeklärt. Mit dem Konto abschließen, das ihn begonnen "
+                            "hat. Nichts verschoben.")
             if v.get("transfer") is None:
                 if v.get("konto_hash") != _konto_hash():
                     raise Stopp("Vormerkung ohne passende Kontobindung. Konto und Entscheidung prüfen.")
@@ -4005,8 +4122,53 @@ def cmd_verschieben(a, z):
 
 
 # ---------- Gebundene Freigaben (Fund 4) ----------
+def _freigabe_abgeschlossen(fid, f, verlauf):
+    """Rettung oder Rückholung ist erfolgt, nur das Entfernen der Freigabe ist gescheitert.
+
+    Belegt durch den eigenen Verlaufseintrag mit dieser Freigabe-ID, Quelle, Ziel, Inhalt und Konto."""
+    if (not isinstance(f, dict) or f.get("aktion") not in ("retten", "zurueckholen")
+            or f.get("status") != "in_arbeit" or not isinstance(f.get("konto"), str) or f.get("ziel") != "INBOX"):
+        return False
+    quelle = instanz_id(f.get("ordner"), f.get("uidvalidity"), f.get("uid"), f.get("mail_sha256"))
+    soll_status = "gerettet" if f["aktion"] == "retten" else "zurueckgeholt"
+    k_hash = sha(f["konto"].casefold().encode("utf-8"))
+    return any(isinstance(v, dict) and v.get("freigabe") == {"id": fid, "quelle": quelle}
+               and v.get("status") == soll_status and v.get("ordner") == "INBOX"
+               and v.get("sha256") == f.get("mail_sha256") and v.get("konto_hash") == k_hash
+               for v in verlauf.values())
+
+
+def _freigaben(z):
+    """Freigaben ohne die, deren Aktion nachweislich abgeschlossen ist."""
+    reg, verlauf = lade(z / "Freigaben.json", {}), lade(z / "Verlauf.json", {})
+    if not isinstance(reg, dict) or not isinstance(verlauf, dict):
+        raise Stopp("Freigaben.json oder Verlauf.json hat ein unerwartetes Format.")
+    return {k: f for k, f in reg.items() if not _freigabe_abgeschlossen(k, f, verlauf)}
+
+
+def cmd_freigabe_verwerfen(a, z):
+    """Eine ungenutzte Freigabe aus einem Probelauf verwerfen. Begonnene Aktionen bleiben gesperrt."""
+    with sperre(z):
+        reg = lade(z / "Freigaben.json", {})
+        f = reg.get(a.freigabe)
+        if not isinstance(f, dict):
+            raise Stopp(f"Freigabe {a.freigabe} gibt es nicht. Nichts geändert.")
+        if f.get("konto") != KONTO:
+            raise Stopp("Die Freigabe gehört zu einem anderen Konto. Nichts geändert.")
+        if f.get("status", "offen") != "offen":
+            raise Stopp(f"Nur ungenutzte Freigaben (status offen) lassen sich verwerfen. Diese hat status "
+                        f"{f.get('status')}. Nichts geändert.")
+        del reg[a.freigabe]
+        schreibe(z / "Freigaben.json", reg)
+    print(f"Freigabe {a.freigabe} verworfen. Nichts verschoben und nichts gesendet.")
+    return 0
+
+
 def _erstelle_freigabe(z, aktion, ordner, val, uid, mail_sha, ziel):
     reg = lade(z / "Freigaben.json", {})
+    erledigt = set(reg) - set(_freigaben(z))
+    for key in erledigt:
+        del reg[key]  # Rettung oder Rückholung abgeschlossen, Freigabe nur nicht entfernt.
     for key, alt in list(reg.items()):
         if (alt.get("konto"), alt.get("aktion"), alt.get("ordner"), alt.get("uidvalidity"),
                 alt.get("uid"), alt.get("mail_sha256")) != (KONTO, aktion, ordner, val, uid, mail_sha):
@@ -4050,11 +4212,12 @@ def _pruefe_freigabe(z, fid, aktion, ordner, val, uid, mail_sha, ziel):
     return reg
 
 
-def _markiere_freigabe_in_arbeit(z, fid):
+def _markiere_freigabe_in_arbeit(z, fid, **zusatz):
     reg = lade(z / "Freigaben.json", {})
     if fid in reg:
         reg[fid]["status"] = "in_arbeit"
         reg[fid]["gestartet_utc"] = jetzt()
+        reg[fid].update(zusatz)
         schreibe(z / "Freigaben.json", reg)
 
 
@@ -4112,7 +4275,15 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
         print(f"{status} {grund}".strip())
         if status == "verschoben":
             verlauf = lade(z / "Verlauf.json", {})
+            lern = _lern_laden(z, verlauf)
+            lern_vorher = json.loads(json.dumps(lern))
             alt_k, alt = verlauf_nach_instanz_oder_hash(verlauf, quell_real, val, a.uid, h)
+            if _eigener_eintrag(alt) is None and aktion == "zurueckholen":
+                # Nach verschieben steht die Mail unter ihrer Quelle im Verlauf, der Zielort in ziel_*.
+                alt_k, alt = next(((k, v) for k, v in verlauf.items()
+                                   if isinstance(v, dict) and _eigener_eintrag(v) and v.get("status") == "verschoben"
+                                   and (v.get("ziel_ordner"), v.get("ziel_uidvalidity"), v.get("ziel_uid")) == (quell_real, val, a.uid)
+                                   and verlauf_hash(k, v) == h), (alt_k, alt))
             alt = _eigener_eintrag(alt) or {"sha256": h, "von": kopf(mail, "From"), "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")), "art": "sonstiges"}
             neu_val = z_info[0] if z_info else val
             neu_uid = z_info[1] if z_info else a.uid
@@ -4120,8 +4291,17 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
             echt_ret = header_pruefung(mail)
             inhalt_ret = zerlege(roh)[1]
             alarm = info_move.get("quellalarm")
+            quelle_iid = instanz_id(quell_real, val, a.uid, h)
             neu_e = {**alt, "konto_hash": _konto_hash(), "sha256": h, "ordner": "INBOX", "uidvalidity": neu_val, "uid": neu_uid,
-                     "entscheidung": "behalten", "status": ziel_status, "grund": grund_text, "status_utc": jetzt()}
+                     "entscheidung": "behalten", "status": ziel_status, "grund": grund_text, "status_utc": jetzt(),
+                     "freigabe": {"id": a.freigabe, "quelle": quelle_iid}}
+            for k in ("ziel_ordner", "ziel_uidvalidity", "ziel_uid", "rueck_uidvalidity", "rueck_uid",
+                      "status_grund", "quellalarm", "transfer", "lern_token"):
+                neu_e.pop(k, None)
+            # Alte Prüflisten nennen die frühere Stelle. Dort wird die Mail nicht neu entschieden.
+            frueher = [k for k in (*(alt.get("fruehere_instanzen") or []), alt_k, quelle_iid)
+                       if isinstance(k, str) and "|" in k and k != neu_iid]
+            neu_e["fruehere_instanzen"] = list(dict.fromkeys(frueher))[-20:]
             if alarm:
                 neu_e["quellalarm"] = alarm
                 neu_e["status_grund"] = alarm["meldung"]
@@ -4130,13 +4310,11 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
             if alt_k and alt_k != neu_iid and alt_k in verlauf:
                 del verlauf[alt_k]
             verlauf[neu_iid] = neu_e
-            schreibe(z / "Verlauf.json", verlauf)
-            _verbrauche_freigabe(z, a.freigabe)
             if echtheit_voll(echt_ret) and echt_ret["originaldomain"]:
-                lern = lade(z / "Lernregeln.json", {})
                 _lernregel_anpassen(lern, echt_ret["originaldomain"], "behalten", neu_e.get("art", "sonstiges"),
                                    alt.get("entscheidung"), alt.get("art"), grund_text)
-                schreibe(z / "Lernregeln.json", lern)
+            _verlauf_und_lern_speichern(z, verlauf, lern, lern_vorher, [neu_iid])
+            _verbrauche_freigabe(z, a.freigabe)
             if alarm:
                 print(f"ALARM: Quellordner nach MOVE unerwartet verändert. {NUTZER} melden.")
                 return 1
@@ -4293,15 +4471,20 @@ def _abmelden_klaeren(a, z):
         f = reg.get(a.freigabe)
         if not f or f.get("aktion") != "abmelden":
             raise Stopp(f"Keine passende Abmelde-Freigabe {a.freigabe} gefunden.")
+        if f.get("konto") != KONTO:
+            raise Stopp("Die Freigabe gehört zu einem anderen Konto. Nichts geändert.")
         if f.get("status") not in ("unklar", "in_arbeit"):
             raise Stopp(f"Freigabe {a.freigabe} hat Status {f.get('status')}; nur 'unklar' oder 'in_arbeit' sind klärbar.")
         jetzt_utc = jetzt()
-        ziel_host = urllib.parse.urlsplit(f.get("ziel") or "").hostname or ""
         abm = lade(z / "Abmeldungen.json", {"eintraege": []})
-        d = (f.get("domain") or ziel_host).lower()
+        # Nur die geprüfte Absenderdomain aus der Freigabe zählt, nie der Host des Abmeldedienstes.
+        d = f.get("domain").lower() if isinstance(f.get("domain"), str) and f["domain"].strip() else ""
+        if not d and a.als == "angenommen":
+            raise Stopp("Die Freigabe nennt keine Absenderdomain. Ergebnis mit abmeldung-eintragen für den "
+                        "richtigen Absender festhalten. Nichts geändert.")
         vorhanden = next((e for e in abm["eintraege"] if d and d in [x.lower() for x in e.get("domains", [])]), None)
-        if vorhanden is None and ziel_host:
-            vorhanden = next((e for e in abm["eintraege"] if any(ziel_host.endswith("." + x.lower()) or ziel_host.lower() == x.lower() for x in e.get("domains", []))), None)
+        if vorhanden is not None and vorhanden.get("status") == "ausgenommen":
+            raise Stopp(f"{vorhanden.get('name')} ist von {NUTZER} ausgenommen. Nichts geändert.")
         if vorhanden is not None or d:
             e = vorhanden or {"id": d, "name": f.get("name") or d, "domains": [d]}
             if vorhanden is None:
@@ -4377,7 +4560,8 @@ def cmd_abmelden(a, z):
             print(f"Probelauf, nichts gesendet. Freigabe-ID: {fid} (Konto {KONTO}, {a.ordner} UIDVALIDITY={val} UID={a.uid})")
             return 0
         _pruefe_freigabe(z, a.freigabe, "abmelden", a.ordner, val, a.uid, h, ziel)
-        _markiere_freigabe_in_arbeit(z, a.freigabe)
+        _markiere_freigabe_in_arbeit(z, a.freigabe, domain=d,
+                                     name=email.utils.parseaddr(kopf(mail, "From"))[0] or d)
         erg = abmelde_post(ziel)
         if len(erg) == 3:
             code, info, post_status = erg
@@ -4419,8 +4603,12 @@ def cmd_abmeldung_eintragen(a, z):
         for n in neu if isinstance(neu, list) else [neu]:
             if not n.get("name") or not n.get("domains") or n.get("status") not in ("abgemeldet", "angenommen", "offen", "ausgenommen") or not n.get("beleg"):
                 raise Stopp("Pflichtfelder: name, domains, datum, status, weg, beleg.")
+            if (not isinstance(n["domains"], list)
+                    or not all(isinstance(x, str) and re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+", x.strip().lower())
+                               for x in n["domains"])):
+                raise Stopp('domains muss eine Liste von Domains sein, etwa ["example.test"]. Nichts eingetragen.')
             dt.date.fromisoformat(n["datum"])
-            n["domains"] = [x.lower() for x in n["domains"]]
+            n["domains"] = [x.strip().lower() for x in n["domains"]]
             alt = next((e for e in reg["eintraege"] if set(e["domains"]) & set(n["domains"])), None)
             if alt:
                 alt.update(n)
@@ -4433,7 +4621,8 @@ def cmd_abmeldung_eintragen(a, z):
 def cmd_abmeldungen(a, z):
     with sperre(z):
         reg = lade(z / "Abmeldungen.json", {"eintraege": []})["eintraege"]
-        verlauf = lade(z / "Verlauf.json", {})
+        # Nur eigene Entscheidungen zählen, nicht die eines anderen Kontos im selben Zustand.
+        verlauf = {k: v for k, v in lade(z / "Verlauf.json", {}).items() if isinstance(v, dict) and _eigener_eintrag(v)}
         art_sha = {}
         for key, v in verlauf.items():
             h = verlauf_hash(key, v)
@@ -4654,7 +4843,7 @@ def main(argv=None):
     x = s.add_parser("entscheiden"); x.add_argument("--datei", required=True)
     x = s.add_parser("korrigieren"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True)
     x.add_argument("--entscheidung", required=True); x.add_argument("--art", required=True); x.add_argument("--grund", required=True)
-    x.add_argument("--sha256", help="SHA-256 der Mail aus der Prüfliste: bindet die Korrektur an genau diese Mail")
+    x.add_argument("--sha256", required=True, help="SHA-256 der Mail aus der Prüfliste: bindet die Korrektur an genau diese Mail")
     s.add_parser("anhaenge-offen")
     x = s.add_parser("anhaenge"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True); x.add_argument("--bestand")
     x = s.add_parser("anhang-fertig"); x.add_argument("--datei", required=True)
@@ -4664,6 +4853,7 @@ def main(argv=None):
     x.add_argument("--nur-instanz", metavar="ID", action="append", help="Nur die exakt angegebene offene instanz_id zulassen")
     x = s.add_parser("zurueckholen"); x.add_argument("--ordner"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x = s.add_parser("retten"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
+    x = s.add_parser("freigabe-verwerfen"); x.add_argument("--freigabe", required=True)
     x = s.add_parser("abmelden"); x.add_argument("--ordner"); x.add_argument("--uid", type=int); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe")
     x.add_argument("--klaeren", action="store_true", help="Unklare Abmelde-Freigabe nach Prüfung durch den Nutzer abschließen")
     x.add_argument("--als", choices=("nicht_gesendet", "angenommen"), help="Klärungsergebnis für --klaeren")

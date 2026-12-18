@@ -141,7 +141,7 @@ class RealSitzung(socketserver.StreamRequestHandler):
                             aus(t + " NO [UNAVAILABLE] x"); continue
                         if getattr(s, "suche_fehler", None) == "BAD":
                             aus(t + " BAD x"); continue
-                        if feld in getattr(s, "suche_leer", ()):
+                        if feld in getattr(s, "suche_leer", ()) or name in getattr(s, "index_hinkt", ()):
                             if s.leere_suche == "zeile":
                                 aus("* SEARCH")
                             aus(t + " OK done"); continue
@@ -352,6 +352,16 @@ class TestWiederaufnahmeRealistisch(Basis):
         self.assertIn("unerwartetem Format", self.aus)
         self.assertEqual(self.protokoll.read_bytes(), vorher)
         self.assertFalse(self.moves())
+
+    def test_M10_esearch_bei_lesenden_suchen_ist_ein_fehler(self):
+        # Prüfbericht Release 6, M10: keine leere Prüfliste, kein „0 Treffer (vollständig)“.
+        self.starten(leere_suche="esearch")
+        self.s.neu("INBOX", b"From: a@x.test\r\nSubject: Treffer\r\n\r\nx\r\n", recent=False)
+        self.assertEqual(self.lauf("pruefen"), 1, self.aus)
+        self.assertIn("ESEARCH", self.aus)
+        self.assertFalse((self.z / "Pruefliste.json").exists())
+        self.assertEqual(self.lauf("suchen", "--ordner", "INBOX", "--betreff", "Treffer", "--max", "0"), 1, self.aus)
+        self.assertNotIn("0 Treffer", self.aus)
 
     def test_R7c_unerwartete_zusaetzliche_uid_sperrt(self):
         doppelt = f"From: a@x.test\r\nMessage-ID: <{K}@example.invalid>\r\n\r\nx\r\n".encode()
@@ -1638,6 +1648,19 @@ class TestM4OneClickProxyUndFreigabe(_TestMixIn):
         self.assertIn("angenommen", abm[0]["beleg"])
         self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
 
+    def test_M12_freigabe_in_arbeit_nennt_absenderdomain(self):
+        # Prüfbericht Release 6, M12: Vor dem Senden steht die geprüfte Absenderdomain in der Freigabe.
+        self._mit_move_nachweis()
+        u_1 = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt", extra=self.OC, dkim_sign=True))
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
+            self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1), 0, self.aus)
+            fid = self._freigabe_id()
+            with mock.patch.object(m, "abmelde_post", side_effect=RuntimeError("Absturz nach dem Senden")):
+                with self.assertRaises(RuntimeError):
+                    self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid)
+        f = json.loads((self.z / "Freigaben.json").read_text())[fid]
+        self.assertEqual((f["status"], f["domain"]), ("in_arbeit", "shop.test"))
+
     def test_M4_5_ohne_oder_mit_fremder_oder_verbrauchter_freigabe_kein_post(self):
         self._mit_move_nachweis()
         u_1 = self.s.neu("INBOX", basis.mail("Shop <news@shop.test>", "Rabatt", extra=self.OC, dkim_sign=True))
@@ -2061,7 +2084,7 @@ class TestSortierModus(_EinrichtungMixIn):
         m.schreibe(p, d)
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
         self.assertFalse(self.moves())
-        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", a["uid"],
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", a["uid"], "--sha256", a["sha256"],
                                    "--entscheidung", "aussortieren", "--art", "werbung", "--grund", "Test"), 0)
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0)
         self.assertEqual(len(self.moves()), 1)
@@ -2087,7 +2110,7 @@ class TestSortierModus(_EinrichtungMixIn):
         for regel in ({"sortieren": "aus"}, {"sortieren": "automatisch", "aussortieren": []}):
             with self.subTest(regel=regel):
                 self.assertEqual(self.speichern(**regel), 0)
-                self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", a["uid"],
+                self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", a["uid"], "--sha256", a["sha256"],
                                            "--entscheidung", "aussortieren", "--art", "werbung",
                                            "--grund", "Test"), 1)
                 self.assertFalse(m.lade(self.z / "Verlauf.json", {}))
@@ -2396,6 +2419,24 @@ class TestTestmailUmzug(_EinrichtungMixIn):
         self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
         self.assertIn("nicht eindeutig", self.aus)
         self.assertFalse(self._nur_moves())
+
+    def test_M9_kopie_im_ziel_trotz_hinkendem_suchindex(self):
+        # Prüfbericht Release 6, M9: Die Kopie im neuen Ordner fehlt noch in der FROM-Suche.
+        self._wechseln()
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        kopie = next(iter(self.s.boxes["Gefiltert"].mails.values()))
+        self.s.neu("Aussortiert", kopie["roh"], [r"\Seen"], recent=False)
+        self.s.index_hinkt = {"Aussortiert"}
+        vorher = self.protokoll.read_bytes()
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertIn("nicht eindeutig", self.aus)
+        self.assertFalse(self._nur_moves())
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        # Ohne Kopie zieht die Testmail trotz hinkendem Index um.
+        self.s.boxes["Aussortiert"].mails.clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertIn("umgezogen", self.aus)
 
     def test_U5_umzug_gesperrt_bei_offener_vormerkung_und_fehlendem_ziel(self):
         self._wechseln()
