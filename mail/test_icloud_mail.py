@@ -2548,10 +2548,21 @@ class TestVorab(unittest.TestCase):
 
 
 class TestMoveNachweis(MailTestBasis):
+    def test_fremde_deleted_sperrt_auch_fortsetzung_vor_hinweg(self):
+        self.einrichten()
+        self.altstand()
+        flags = self.s.ordner["INBOX"]["mails"][1][1]
+        flags.add(r"\Deleted")
+        vorher = self.protokoll.read_bytes()
+        self.assertEqual(self.fortsetzen(True), 1)
+        self.assertEqual(self.protokoll.read_bytes(), vorher)
+        self.assertIn(r"\Deleted", flags)
+        self.assertFalse(self.befehle())
+
     def einrichten(self, **kw):
         self.start(move_capability=False, **kw)
         self.s.ordner["Gefiltert"] = {"val": 99, "next": 30, "modseq": 1, "attrs": [], "mails": {}}
-        self.s.neu("INBOX", b"real\r\n\r\nnot a test", [r"\Deleted"])
+        self.s.neu("INBOX", b"real\r\n\r\nnot a test", [r"\Answered"])
         self.s.neu("Gefiltert", b"old\r\n\r\nnot a test", [r"\Flagged"])
         self.protokoll = self.z/"MoveNachweis.json"
 
@@ -2574,7 +2585,7 @@ class TestMoveNachweis(MailTestBasis):
     def sauber(self):
         self.assertFalse(any(re.search(r"\b(CREATE|EXPUNGE|COPY|STORE|CLOSE|DELETE)\b", b)
                              for b in self.s.befehle))
-        self.assertEqual(self.s.ordner["INBOX"]["mails"][1][1], {r"\Deleted"})
+        self.assertEqual(self.s.ordner["INBOX"]["mails"][1][1], {r"\Answered"})
         self.assertEqual(self.s.ordner["Gefiltert"]["mails"][30][1], {r"\Flagged"})
 
     def altstand(self, ende=b"\r\n"):
@@ -2927,9 +2938,6 @@ class TestMoveNachweis(MailTestBasis):
         self.einrichten(iscream=True)
         self.assertEqual(self.probe(), 0, self.aus)
         self.sauber()
-        # N1: Fremde \Deleted-Mail in INBOX sperrt das reguläre Verschieben bewusst;
-        # hier nur für den Nachweis-Transfer-Test das Test-Flag aus INBOX entfernen.
-        self.s.ordner["INBOX"]["mails"][1][1].discard(r"\Deleted")
         self.s.neu("INBOX", TestDirekteAppleMail.beispiel().encode())
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
         e = next(e for e in self.liste() if e["uid"] == 3)

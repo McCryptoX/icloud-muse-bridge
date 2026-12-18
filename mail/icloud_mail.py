@@ -1112,6 +1112,11 @@ def _test_quelle(c, o, quelle, uid, val, digest, *, schreiben, stand=None):
 
 def _test_schritt(c, o, quelle, ziel, uid, val, ziel_val, digest, *, stand=None, vor_move=None):
     _test_quelle(c, o, quelle, uid, val, digest, schreiben=True, stand=stand)
+    sicher, grund = _pruefe_keine_deleted(c, quelle)
+    if not sicher:
+        raise Stopp(grund)
+    if status_uidvalidity(c, o, ziel) != ziel_val:
+        raise Stopp("Zielkennung unmittelbar vor Test-MOVE geändert. Nichts verschoben.")
     c.response("COPYUID")
     if vor_move is not None:
         vor_move()
@@ -1131,16 +1136,62 @@ def _test_schritt(c, o, quelle, ziel, uid, val, ziel_val, digest, *, stand=None,
 _TESTMAIL_MERKMALE = (("FROM", b"check@example.invalid"), ("SUBJECT", b"Muse MOVE test"))
 
 
+def _testmail_kopfkontrolle(c, name, liste):
+    """Ein noch nicht aktualisierter Suchindex darf kein zweites APPEND freigeben."""
+    for start in range(0, len(liste), 200):
+        offen = set(liste[start:start + 200])
+        folge = ",".join(map(str, sorted(offen)))
+        daten = ok(c.uid("FETCH", folge, "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])"),
+                   "Kopfprüfung vor APPEND")
+        for i, teil in enumerate(daten):
+            if not isinstance(teil, tuple):
+                continue
+            meta, kopf = teil
+            if i + 1 < len(daten) and isinstance(daten[i + 1], bytes):
+                meta += b" " + daten[i + 1]
+            uids = re.findall(rb"\bUID (\d+)\b", meta)
+            if len(uids) != 1 or int(uids[0]) not in offen:
+                raise Stopp("Uneindeutige Kopfprüfung. Keine Testmail erstellt.")
+            offen.remove(int(uids[0]))
+            header = kopf.split(b"\r\n\r\n", 1)[0].lower()
+            if any(wert.lower() in header for _, wert in _TESTMAIL_MERKMALE):
+                raise Stopp(f"Frühere Testmail in „{name}“ gefunden. Keine zweite Testmail.")
+        if offen:
+            raise Stopp("Unvollständige Kopfprüfung. Keine Testmail erstellt.")
+
+
+def _testmail_bestand(c):
+    liste = _uid_suche(c, "Ordnerbestand vor APPEND", "ALL")
+    if c.untagged_responses.get("EXISTS") != [str(len(liste)).encode()]:
+        raise Stopp("Ordnerbestand vor APPEND unklar. Keine Testmail erstellt.")
+    return liste
+
+
 def _keine_fruehere_testmail(c, o):
     """Vor jedem APPEND lesend in allen Ordnern suchen. Der lokale Nachweis allein genügt nicht."""
+    bestand = {}
     for name in sorted(o, key=str.casefold):
         if o[name][1] & {b"\\noselect", b"\\nonexistent"}:
             continue
-        oeffne(c, o, name)
+        val = oeffne(c, o, name)
         for feld, wert in _TESTMAIL_MERKMALE:
             if _uid_suche(c, "Suche nach früherer Testmail", feld, zitat(wert)):
                 raise Stopp(f"Frühere Testmail in „{name}“ gefunden. Keine zweite Testmail. "
                             "Nur mit dem ursprünglichen Nachweis und move-test --fortsetzen weiter.")
+        liste = _testmail_bestand(c)
+        _testmail_kopfkontrolle(c, name, liste)
+        bestand[name] = (val, sha(str(liste).encode()))
+    # Eine Mail könnte zwischen zwei Ordnerprüfungen in einen bereits geprüften Ordner wandern.
+    if ordnerliste(c) != o:
+        raise Stopp("Ordnerliste geändert. Keine Testmail erstellt.")
+    for name, stand in bestand.items():
+        val = oeffne(c, o, name)
+        if (val, sha(str(_testmail_bestand(c)).encode())) != stand:
+            raise Stopp("Ordnerbestand geändert. Keine Testmail erstellt.")
+        if name in ("INBOX", testordner()):
+            sicher, grund = _pruefe_keine_deleted(c, name)
+            if not sicher:
+                raise Stopp(grund)
 
 
 def _suchsperre_selbstpruefung(c, o, d):
@@ -1217,8 +1268,16 @@ def cmd_move_test(a, z):
                 if d is None or (iv, zv) != (d["inbox_val"], d["ziel_val"]):
                     raise Stopp("Nachweis fehlt oder UIDVALIDITY geändert. Keine Wiederaufnahme.")
             else:
-                _keine_fruehere_testmail(c, o)
-                d = _test_anlegen(c, o, iv, zv, pfad)
+                # Auch verschiedene --zustand-Pfade derselben Installation serialisieren.
+                with open(__file__, "rb") as probe:
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        raise Stopp("Andere MOVE-Probe läuft. Kein APPEND.") from None
+                    _keine_fruehere_testmail(c, o)
+                    if status_uidvalidity(c, o, testordner()) != zv:
+                        raise Stopp("Testordner ersetzt. Kein APPEND.")
+                    d = _test_anlegen(c, o, iv, zv, pfad)
             digest, stand = _test_append_pruefen(c, o, d, fortsetzen=a.fortsetzen)
             if a.fortsetzen:
                 print(_suchsperre_selbstpruefung(c, o, d))
@@ -1227,6 +1286,13 @@ def cmd_move_test(a, z):
                 _test_quelle(c, o, testordner(), uid, zv, digest, schreiben=False, stand=stand)
                 print("Wiederaufnahme geprüft. Testmail eindeutig, kein APPEND, kein MOVE. Nachweis unverändert.")
                 return
+
+            # Beide Quellen vor dem Hinweg prüfen, damit die Probe nicht in der INBOX strandet.
+            for name in (testordner(), "INBOX"):
+                oeffne(c, o, name)
+                sicher, grund = _pruefe_keine_deleted(c, name)
+                if not sicher:
+                    raise Stopp(grund)
 
             def hinweg_beginnen():
                 # Vor dem Senden dauerhaft sperren. Ein unklarer MOVE darf nie wiederholt werden.
@@ -3431,6 +3497,7 @@ def _testmail_orte(c, o, namen, digest):
                 if not hd["flags_ok"] or b"\\deleted" in hd["flags"]:
                     raise Stopp(f"Testmail in „{name}“ ist zum Löschen markiert oder ihre Flags sind unklar. "
                                 "Ordner prüfen. Nichts geändert.")
+                _teststand(c, hd)
                 treffer.append(uid)
         funde[name] = (val, treffer)
     return funde

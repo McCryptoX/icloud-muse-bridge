@@ -175,6 +175,13 @@ class RealSitzung(socketserver.StreamRequestHandler):
                     elif tr or s.leere_suche == "zeile":
                         aus("* SEARCH" + "".join(f" {u}" for u in tr))
                     aus(t + " OK done")
+                elif bef == "FETCH" and "HEADER.FIELDS (FROM SUBJECT)" in rest:
+                    for u in map(int, rest.split(" ")[2].split(",")):
+                        if u in box.mails:
+                            kopf = box.mails[u]["roh"].split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+                            aus(f'* {box.seq(u)} FETCH (BODY[HEADER.FIELDS (FROM SUBJECT)] {{{len(kopf)}}}'.encode()
+                                + b"\r\n" + kopf + f" UID {u})".encode())
+                    aus(t + " OK done")
                 elif bef == "FETCH":
                     u = int(rest.split(" ")[2])
                     x = box.mails.get(u)
@@ -629,6 +636,47 @@ class TestPatchRegulaer(basis.MailTestBasis):
 
 
 class TestM3KeineZweiteTestmail(Basis):
+    def test_blinder_index_kein_zweites_append(self):
+        self.starten()
+        for _ in range(201):
+            self.s.neu("INBOX", b"From: a@example.invalid\r\n\r\nx")
+        self.s.neu("INBOX", VORLAGE)
+        self.s.suche_leer = {"FROM", "SUBJECT"}
+        self.gesperrt()
+
+    def test_testmail_waehrend_ordnersuche_verschoben(self):
+        self.starten()
+        uid = self.s.neu("Junk", VORLAGE)
+
+        def client(server, cmd, name):
+            if name == "Junk" and cmd.startswith("EXAMINE"):
+                server.nach.remove(client)
+                server.neu("Gefiltert", server.boxes["Junk"].mails.pop(uid)["roh"])
+        self.s.nach.append(client)
+        self.gesperrt()
+
+    def test_parallele_probe_anderes_zustandsverzeichnis(self):
+        self.starten()
+        echt = m._test_anlegen
+        zweiter_lauf = []
+
+        def dazwischen(*args):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(self, "z", Path(tmp)), \
+                    mock.patch.object(m, "_test_anlegen", echt):
+                zweiter_lauf.append(self.neuer_lauf())
+            return echt(*args)
+        with mock.patch.object(m, "_test_anlegen", dazwischen):
+            self.neuer_lauf()
+        self.assertEqual(len(self.appends()), 1)
+        self.assertEqual(zweiter_lauf, [1])
+
+    def test_probe_bei_deleted_kein_append_kein_verlust(self):
+        self.starten(move_loescht_deleted=True)
+        uid = self.s.neu("INBOX", b"From: a@example.invalid\r\n\r\nx", flags=[r"\Deleted"])
+        self.neuer_lauf()
+        self.assertIn(uid, self.s.boxes["INBOX"].mails)
+        self.assertFalse(self.appends())
+
     def neuer_lauf(self):
         return self.lauf("move-test", "--ausfuehren")
 
@@ -2846,6 +2894,31 @@ class TestPruefbericht16Zugang(_ZugangBasis):
 
 class TestPruefbericht16Umzug(_EinrichtungMixIn):
     """Regressionstests aus den Prüfungen von .15: Testmail, Umzug und MOVE."""
+    def test_fortsetzung_bei_deleted_keine_fremde_loeschung(self):
+        self.starten(move_loescht_deleted=True)
+        self.altstand()
+        uid = self.s.neu("Gefiltert", b"From: a@example.invalid\r\n\r\nx", flags=[r"\Deleted"])
+        self.lauf("move-test", "--fortsetzen", "--ausfuehren")
+        self.assertIn(uid, self.s.boxes["Gefiltert"].mails)
+        self.assertFalse(self.moves())
+
+    def test_umzug_ziel_nach_quellpruefung_ersetzt(self):
+        self._ziel()
+        def wechsel(server, cmd, name):
+            if name == "Gefiltert" and cmd.startswith("UID FETCH"):
+                server.nach.remove(wechsel)
+                server.boxes["Aussortiert"] = Box(777)
+        self.s.nach.append(wechsel)
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.assertFalse(self.moves())
+
+    def test_umzug_markierte_testmail_bleibt_offen(self):
+        self._abbruch_nach_move()
+        uid = next(iter(self.s.boxes["Aussortiert"].mails))
+        self.s.aendere("Aussortiert", uid, add=[r"\Flagged"])
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.assertIn("umzug", m.lade(self.protokoll, {}))
+
     _ziel = TestPruefberichtUmzug._ziel
 
     def _abbruch_nach_move(self):
