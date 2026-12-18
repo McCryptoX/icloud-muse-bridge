@@ -659,6 +659,21 @@ class Pruefbericht(Ablauf):
 class Pruefbericht6(Pruefbericht):
     """Regressionsfälle aus dem Prüfbericht zu Release 6 (U-Nummern im Testnamen)."""
 
+    def schreibschutz(self):
+        """Simulierter Schreibschutz für Ordner in der zurückgegebenen Menge. Unabhängig von Dateirechten,
+        denn als root (etwa in einem Container) sperrt chmod nichts."""
+        gesperrt = set()
+        original = tempfile.mkstemp
+
+        def mkstemp(*a, dir=None, **kw):
+            if dir is not None and Path(dir).resolve() in gesperrt:
+                raise PermissionError("schreibgeschützt (simuliert)")
+            return original(*a, dir=dir, **kw)
+        p = mock.patch.object(u.tempfile, "mkstemp", mkstemp)
+        p.start()
+        self.addCleanup(p.stop)
+        return gesperrt
+
     def sicherung(self, paket):
         li = self.zustand()["letzte_installation"]
         return self.z / "sicherungen" / li.get("sicherungen", {}).get(paket, li["ordner"]) / paket
@@ -727,18 +742,19 @@ class Pruefbericht6(Pruefbericht):
         ordner = self.inst["kalender"]
         alt = self.schnappschuss(ordner)
 
+        gesperrt = self.schreibschutz()
+
         def schreiben(pfad, daten, rechte=0o600):
             if Path(pfad).parent.resolve() == ordner.resolve() and Path(pfad).name == "test_paket.py":
-                os.chmod(ordner, 0o500)
+                gesperrt.add(ordner.resolve())  # ab jetzt auch die Wiederherstellung
                 raise PermissionError("simuliert")
             return original(pfad, daten, rechte)
-        self.addCleanup(os.chmod, ordner, 0o700)
         self.veroeffentlichen(2, {"kalender": "2"})
         with mock.patch.object(u, "_schreibe_atomar", schreiben):
             text = self.stopp("installieren", "--release", "2")
         self.assertIn("Gemischter Stand", text)
         self.assertNotIn("Nichts installiert", text)
-        os.chmod(ordner, 0o700)
+        gesperrt.clear()
         self.assertEqual(self.zustand()["letzte_installation"]["pakete"], ["kalender"])
         self.ok("zurueck")
         self.assertEqual(self.schnappschuss(ordner), alt)
@@ -768,13 +784,13 @@ class Pruefbericht6(Pruefbericht):
     def test_u6_schreibgeschuetztes_ziel_stoppt_zurueck_vor_der_ersten_ersetzung(self):
         self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
         self.ok("installieren", "--release", "2")
-        os.chmod(self.inst["mail"], 0o500)
-        self.addCleanup(os.chmod, self.inst["mail"], 0o700)
+        gesperrt = self.schreibschutz()
+        gesperrt.add(self.inst["mail"].resolve())
         self.assertIn("Nichts zurückgesetzt", self.stopp("zurueck"))
         self.assertEqual((self.version("mail"), self.version("kalender")), ("2", "2"))
         self.assertEqual(self.zustand()["release"], 2)
         self.assertFalse([p for p in self.inst["kalender"].iterdir() if p.name.startswith(".tmp-update")])
-        os.chmod(self.inst["mail"], 0o700)
+        gesperrt.clear()
         self.ok("zurueck")
         self.assertEqual((self.version("mail"), self.version("kalender")), ("1", "1"))
 
