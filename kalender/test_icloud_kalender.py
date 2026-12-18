@@ -378,6 +378,48 @@ class Einrichtung(Basis):
 
 
 class Schreiben(Basis):
+    def test_termin_und_aufgabe_nie_gemeinsam_loeschen(self):
+        text = ics("A", self.um(1, 8), self.um(1, 9)).replace(
+            "END:VCALENDAR", "BEGIN:VTODO\r\nUID:B\r\nEND:VTODO\r\nEND:VCALENDAR")
+        self.server.ablegen("home", "A.ics", text)
+        self.assertNotEqual(self.lauf("loeschen", "--kalender", "Privat", "--id", "A")[0], 0)
+        self.assertNotIn("DELETE", self.server.log)
+
+    def test_dauer_aus_ics_bei_zeitumstellung(self):
+        text = ("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:A\r\n"
+                "DTSTART:20990329T003000Z\r\nDURATION:PT2H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        termin = k._ics_auswerten(text, "Privat")[0][0]
+        self.assertEqual(termin["ende"], "2099-03-29T04:30:00+02:00")
+
+
+    def test_einzeltermin_mit_zeitzonenregel(self):
+        zone = ("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\n"
+                "DTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n"
+                "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n")
+        text = ics("A", self.um(1, 8), self.um(1, 9)).replace("BEGIN:VEVENT", zone + "BEGIN:VEVENT")
+        self.server.ablegen("home", "A.ics", text)
+        self.ok("aendern", "--kalender", "Privat", "--id", "A", "--titel", "Test")
+        self.assertIn(zone, next(iter(self.server.res.values()))["ics"])
+
+    def test_eigenschaften_vor_alarm(self):
+        termin = self.neu("--erinnerung", "5")["termin"]
+        self.ok("aendern", "--kalender", "Privat", "--id", termin["id"], "--titel", "Neu")
+        text = next(iter(self.server.res.values()))["ics"]
+        self.assertLess(text.index("SUMMARY:Neu"), text.index("BEGIN:VALARM"))
+
+    def test_zwei_uids_im_termin_sperren(self):
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9), extra="UID:B\r\n"))
+        self.assertNotEqual(self.lauf("loeschen", "--kalender", "Privat", "--id", "A")[0], 0)
+        self.assertNotIn("DELETE", self.server.log)
+
+    def test_unbekannte_zeitzone_nicht_umschreiben(self):
+        text = ics("A", self.um(1, 8), self.um(1, 9))
+        text = re.sub(r"DTSTART:(\d+T\d+)Z", r"DTSTART;TZID=Unbekannt:\1", text)
+        self.server.ablegen("home", "A.ics", text)
+        self.assertNotEqual(self.lauf("verschieben", "--kalender", "Privat", "--id", "A",
+                                      "--datum", "uebermorgen")[0], 0)
+        self.assertNotIn("PUT", self.server.log)
+
     def test_sommerzeit_dauer_ist_echte_zeit(self):
         for tag in ("2099-03-29", "2099-10-25"):
             with self.subTest(tag=tag):

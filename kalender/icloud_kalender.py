@@ -1043,9 +1043,15 @@ def _termin_bauen(props: dict, kalendername: str) -> dict | None:
     if "DTEND" in props:
         ende, _ = _zeitpunkt(*props["DTEND"])
     elif "DURATION" in props:
-        dauer = _dauer(props["DURATION"][0])
+        wert = props["DURATION"][0]
+        dauer = _dauer(wert)
         if dauer is not None:
-            ende = beginn + dauer
+            if isinstance(beginn, datetime) and "T" in wert:
+                # Kalendertage zuerst, dann tatsächlich verstrichene Stunden.
+                tage = _dauer(wert.partition("T")[0]) or timedelta()
+                ende = _nach_dauer(beginn + tage, dauer - tage)
+            else:
+                ende = beginn + dauer
     termin = {
         "kalender": kalendername,
         "titel": _text_dekodieren(props.get("SUMMARY", ("", {}))[0]),
@@ -1266,20 +1272,50 @@ def _zeitraum_suchen(sitzung: Sitzung, kalender: dict,
 
 
 def _aenderbar_pruefen(ics: str) -> None:
-    zeilen = [z.upper() for z in _entfalten(ics)]
-    if sum(1 for z in zeilen if z == "BEGIN:VEVENT") != 1 or any(
-            z.startswith(("RRULE", "RDATE", "RECURRENCE-ID")) for z in zeilen):
-        raise Fehler("Serientermin: Aendern/Loeschen nur in der Kalender-App.",
-                     "nicht_erlaubt")
-    if any(z.startswith(("ORGANIZER", "ATTENDEE")) for z in zeilen):
-        raise Fehler("Einladung mit Teilnehmern: Aendern/Loeschen nur in der "
-                     "Kalender-App (sonst gehen Nachrichten an Teilnehmer).",
-                     "nicht_erlaubt")
+    stapel = []
+    termine = uids = 0
+    for zeile in _entfalten(ics):
+        teil = _zeile_zerlegen(zeile)
+        if not teil:
+            raise Fehler("Unlesbare Kalenderzeile.", "nicht_erlaubt")
+        name, param, wert = teil
+        art = wert.strip().upper()
+        if name == "BEGIN":
+            if stapel == ["VCALENDAR"] and art not in ("VEVENT", "VTIMEZONE"):
+                raise Fehler("Weitere Komponente im Kalenderobjekt.", "nicht_erlaubt")
+            if art == "VEVENT":
+                if stapel != ["VCALENDAR"]:
+                    raise Fehler("Unerwartete Verschachtelung.", "nicht_erlaubt")
+                termine += 1
+            stapel.append(art)
+        elif name == "END":
+            if not stapel or stapel.pop() != art:
+                raise Fehler("Kalenderobjekt nicht eindeutig.", "nicht_erlaubt")
+        elif name in ("ORGANIZER", "ATTENDEE"):
+            raise Fehler("Einladung mit Teilnehmern: Aendern/Loeschen nur in der "
+                         "Kalender-App (sonst gehen Nachrichten an Teilnehmer).",
+                         "nicht_erlaubt")
+        elif name in ("RRULE", "RDATE", "RECURRENCE-ID"):
+            # Regeln der Zeitzone machen den Termin nicht zur Serie.
+            if stapel[:2] != ["VCALENDAR", "VTIMEZONE"]:
+                raise Fehler("Serientermin: Aendern/Loeschen nur in der Kalender-App.",
+                             "nicht_erlaubt")
+        elif stapel == ["VCALENDAR", "VEVENT"]:
+            if name == "UID":
+                uids += 1
+            if name in ("DTSTART", "DTEND") and "TZID" in param:
+                try:
+                    ZoneInfo(param["TZID"])
+                except (KeyError, ValueError):
+                    raise Fehler("Unbekannte Zeitzone. Bitte Kalender-App verwenden.",
+                                 "nicht_erlaubt") from None
+    if stapel or termine != 1 or uids != 1:
+        raise Fehler("Genau ein Einzeltermin mit einer UID erforderlich.", "nicht_erlaubt")
 
 
 def _ics_umschreiben(ics: str, entfernen: set[str], neu: list[str]) -> str:
     """Entfernt Eigenschaften des VEVENT (nicht aus VALARM usw.) und haengt
-    neue Zeilen an. Alles andere (Erinnerungen, Notizen, Anhaenge) bleibt."""
+    neue Zeilen vor der ersten Unterkomponente an. Alles andere (Erinnerungen, Notizen, Anhaenge) bleibt."""
     ausgabe: list[str] = []
     im_termin, tiefe = False, 0
     for zeile in _entfalten(ics):
@@ -1288,6 +1324,9 @@ def _ics_umschreiben(ics: str, entfernen: set[str], neu: list[str]) -> str:
         if name == "BEGIN" and wert == "VEVENT" and not im_termin:
             im_termin, tiefe = True, 0
         elif im_termin and name == "BEGIN":
+            if tiefe == 0 and neu:
+                ausgabe.extend(neu)
+                neu = []
             tiefe += 1
         elif im_termin and name == "END" and tiefe > 0:
             tiefe -= 1
