@@ -1,8 +1,8 @@
 {
  "format": 1,
- "release": 7,
+ "release": 8,
  "datum": "2026-12-19",
- "commit": "84a8c32e858cc6d79fb9da047c298b4b916cca0f",
+ "commit": "7184d02cd7aff160039ed09a0bb8cfc8c09a4d73",
  "pakete": {
   "mail": {
    "version": "2026-12-18.24",
@@ -10,7 +10,7 @@
     "icloud_mail.py": "c78e20865ba20a48e935b21b8d402a01c717add78986b256c42b104294c9fb5a",
     "bestand.py": "c616a95a876d933bd4e6a70e96f13b1eef8e7c0a9606268d0c5cdf17821e254a",
     "header_fixtures.json": "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2",
-    "test_icloud_mail.py": "a12e79a09526047e12cd16263359e98554fd0b853d0c9e1aa889de4bf02c8bfa",
+    "test_icloud_mail.py": "795e3596c12f1ed106ebff038de3576c13cb739b8836dec4cc740caf25430060",
     "test_icloud_realistisch.py": "9ae379af2af822e0da1a908cfe12abe8bb8ccd2900022668f742a28cb1796913",
     "BETRIEB.md": "b1b9f12770882f52183a1a107f0182740714f12a86c4810f791bae24d4d4ddeb",
     "MUSE-PROMPT.txt": "580fb57cec0836ffab0198540f92a4a64a5c4338b1fc34be57df7511977e1d08",
@@ -38,11 +38,6 @@
   }
  },
  "aenderungen": [
-  "Mail .24: korrigieren verlangt --sha256 der Mail. Kontobindung auch für Anhänge, Transfers und Freigaben. Abgeschlossene Freigaben lösen sich selbst, offene verwirft freigabe-verwerfen.",
-  "Mail .24: Lernregeln und Verlauf werden gemeinsam gespeichert. Lesende UID-Suchen lehnen ESEARCH ab. Der Testmail-Umzug liest alle Kopfzeilen, auch bei hinkendem Suchindex.",
-  "Kalender 1.8.2: Kennungen mit Leerzeichen am Rand sind nicht änderbar. Dublettenprüfung stoppt bei unlesbaren Terminen und Serien. Ein Tag als Dauer bleibt beim Verschieben ein Kalendertag.",
-  "Kalender 1.8.2: Die Vorschau zeigt eine geänderte Notiz. Ganztägige Termine ohne Ende bleiben ohne Ende.",
-  "Update 1.2.0: Rückweg steht vor dem ersten Austausch fest, auch für einen zweiten Versuch. zurueck bereitet alle Ziele vor und prüft die Sicherungsliste. update-bereit nur aus geprüfter Kopie.",
-  "Update 1.2.0: einrichten unter der Updatesperre, ein Ordner je Paket, vollständige Prüfung von update.json, relativer Zustandsordner, abgelehnte Rückstufung zählt als fehlgeschlagen."
+  "Mail-Tests: Abmeldedaten in Berliner Zeit. Zwischen 0 und 1 Uhr Berliner Zeit scheiterte auf Rechnern in UTC sonst ein Test und damit die Installation. Das Mailprogramm selbst ist unverändert."
  ]
 }
