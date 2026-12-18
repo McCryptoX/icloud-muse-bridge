@@ -8,13 +8,14 @@ Neben dem Script einen privaten Ordner `zustand/` anlegen (Rechte 700):
 
 | Datei | Inhalt | Pflicht |
 | --- | --- | --- |
-| `zustand/zugang.json` | `benutzername` (Apple-Account) und `app_kennwort` (**app-spezifisches** Passwort), Rechte **600**. Vorlage: [`zugang.example.json`](zugang.example.json) | ja |
+| `zustand/zugang.json` | Apple-Account und **app-spezifisches** Passwort, Rechte **600**. Legt `zugang --einlesen DATEI` aus der hochgeladenen Zugangsdatei an (JSON oder ZIP mit genau einer JSON-Datei, Schlüssel `apple_id` und `app_kennwort`, optional `app_kennwort_kalender`). Vorlage: [`zugang.example.json`](zugang.example.json) | ja |
 | `zustand/einstellungen.json` | `lesen` und `schreiben` (Listen von Kalendernamen, `schreiben` ⊆ `lesen`), optional `vorschau_tage` (z. B. `{"Abfallkalender": 2}`). Legt `einrichten --speichern` an. Vorlage: [`einstellungen.example.json`](einstellungen.example.json). Ohne Datei sind nur `verbindung` und `einrichten` möglich. | ja |
 | `zustand/cache.json`, `zustand/ids.json` | legt das Script selbst an (Kalenderadressen, Adressen gelesener Termine). Löschen ist jederzeit gefahrlos. | – |
 
 ```sh
 python3 -B -m unittest -q          # Offline-Tests, ohne Konto
 python3 -B icloud_kalender.py --version
+python3 -B icloud_kalender.py zugang --einlesen ZUGANG.zip  # Zugangsdatei übernehmen, Passwort wird nie ausgegeben
 python3 -B icloud_kalender.py verbindung                    # alle Kalender auflisten
 python3 -B icloud_kalender.py einrichten --fragen           # Auswahlfragen mit den echten Namen
 python3 -B icloud_kalender.py einrichten --speichern A.json # Auswahl prüfen und speichern
@@ -27,6 +28,7 @@ python3 -B icloud_kalender.py einrichten --zeigen
 
 ```text
 S = python3 icloud_kalender.py
+S zugang --einlesen DATEI
 S verbindung
 S einrichten --fragen | --zeigen | --speichern DATEI
 S termine --datum <heute|morgen|uebermorgen|gestern|YYYY-MM-DD> [--tage 1-7] [--kalender A,B]

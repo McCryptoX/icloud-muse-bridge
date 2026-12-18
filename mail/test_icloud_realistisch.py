@@ -1889,7 +1889,7 @@ class TestEinrichtungDialog(_EinrichtungMixIn):
     def test_D4_zielordner_nach_move_test_aenderbar_nachweis_bleibt(self):
         self._mit_move_nachweis()
         self.assertEqual(self.speichern(zielordner="Aussortiert"), 0, self.aus)
-        self.assertIn("Testmail und bleibt bestehen", self.aus)
+        self.assertIn("Testmail liegt noch in „Gefiltert“", self.aus)
         daten = json.loads((self.z / "einstellungen.json").read_text())
         self.assertEqual((daten["zielordner"], daten["testordner"], daten["fruehere_zielordner"]),
                          ("Aussortiert", "Gefiltert", ["Gefiltert"]))
@@ -2114,6 +2114,237 @@ class TestZielordnerWechsel(_EinrichtungMixIn):
             m.einstellungen_anwenden({"fruehere_zielordner": ["Junk"]})
         with self.assertRaises(m.Stopp):
             m.einstellungen_anwenden({"fruehere_zielordner": [f"Ordner {i}" for i in range(21)]})
+
+
+class TestTestmailUmzug(_EinrichtungMixIn):
+    def _mit_testmail(self):
+        """Bestätigter Nachweis, Testmail liegt (wie bei echten Installationen) weiter in Gefiltert."""
+        self.starten()
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.phase(), "bestaetigt")
+        self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 1)
+        self.s.befehle.clear()
+
+    def _wechseln(self):
+        self._mit_testmail()
+        self.assertEqual(self.speichern(zielordner="Aussortiert"), 0, self.aus)
+        self.s.befehle.clear()
+
+    def _nur_moves(self):
+        return [b for _, b in self.s.befehle if b.startswith(("UID MOVE", "APPEND", "CREATE"))]
+
+    def test_U1_umzug_alter_ordner_danach_entbehrlich(self):
+        self._wechseln()
+        self.assertEqual(self.lauf("zielordner", "--anlegen", "--umziehen"), 0, self.aus)
+        self.assertIn("umgezogen", self.aus)
+        self.assertEqual(len(self._nur_moves()), 2)
+        self.assertEqual(self._nur_moves()[0], 'CREATE "Aussortiert"')
+        self.assertRegex(self._nur_moves()[1], r'^UID MOVE \d+ "Aussortiert"$')
+        self.assertFalse(self.s.boxes["Gefiltert"].mails)
+        self.assertEqual(len(self.s.boxes["Aussortiert"].mails), 1)
+        daten = json.loads((self.z / "einstellungen.json").read_text())
+        self.assertNotIn("testordner", daten)
+        d = m.lade(self.protokoll, {})
+        self.assertNotIn("umzug", d)
+        self.assertEqual(d["standort"]["ordner_val"], self.s.boxes["Aussortiert"].val)
+        # Der alte Ordner darf jetzt weg. Nachweis gilt, keine zweite Testmail, Sortieren läuft.
+        del self.s.boxes["Gefiltert"]
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0, self.aus)
+        self.assertIn("bereits bestätigt", self.aus)
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0, self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.boxes["Aussortiert"].mails), 2)
+        self.assertFalse([x for x in self._nur_moves() if x.startswith(("APPEND", "CREATE"))])
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertIn("bereits im Zielordner", self.aus)
+
+    def test_U2_abbruch_nach_move_wird_abgeschlossen(self):
+        self._wechseln()
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        with mock.patch.object(m, "_umzug_abschliessen", side_effect=m.Stopp("Abbruch simuliert")):
+            self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertEqual(m.lade(self.protokoll, {})["umzug"]["phase"], "vor_move")
+        self.assertEqual(len(self.s.boxes["Aussortiert"].mails), 1)
+        # Bis zum Abschluss: kein Sortieren, keine Einstellungsänderung
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0, self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertIn("Umzug der Testmail nicht abgeschlossen", self.aus)
+        self.assertEqual(self.speichern(zielordner="Ablage"), 1, self.aus)
+        self.assertIn("Umzug der Testmail nicht abgeschlossen", self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertIn("umgezogen", self.aus)
+        self.assertFalse(self._nur_moves())
+        self.assertNotIn("umzug", m.lade(self.protokoll, {}))
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0, self.aus)
+        self.assertIn("bereits bestätigt", self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.boxes["Aussortiert"].mails), 2)
+
+    def test_U3_abbruch_vor_move_nichts_passiert(self):
+        self._wechseln()
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        echt = m._test_schritt
+
+        def abbruch(*args, vor_move=None, **kw):
+            vor_move()
+            raise m.Stopp("Verbindung weg")
+        with mock.patch.object(m, "_test_schritt", side_effect=abbruch):
+            self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertEqual(m.lade(self.protokoll, {})["umzug"]["phase"], "vor_move")
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertIn("nicht stattgefunden", self.aus)
+        self.assertFalse(self._nur_moves())
+        self.assertNotIn("umzug", m.lade(self.protokoll, {}))
+        self.assertIs(m._test_schritt, echt)
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertIn("umgezogen", self.aus)
+        self.assertEqual(len(self.s.boxes["Aussortiert"].mails), 1)
+
+    def test_U4_unklarer_stand_stoppt(self):
+        self._wechseln()
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+
+        def abbruch(*args, vor_move=None, **kw):
+            vor_move()
+            raise m.Stopp("Verbindung weg")
+        with mock.patch.object(m, "_test_schritt", side_effect=abbruch):
+            self.lauf("zielordner", "--umziehen")
+        kopie = next(iter(self.s.boxes["Gefiltert"].mails.values()))
+        self.s.neu("Aussortiert", kopie["roh"], [r"\Seen"], recent=False)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertIn("nicht eindeutig", self.aus)
+        self.assertFalse(self._nur_moves())
+
+    def test_U5_umzug_gesperrt_bei_offener_vormerkung_und_fehlendem_ziel(self):
+        self._wechseln()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertIn("Erst zielordner --anlegen", self.aus)
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        self.assertIn("zielordner --umziehen", self.aus)
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0, self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertIn("Offene Vormerkungen", self.aus)
+        self.assertFalse(self._nur_moves())
+
+    def test_U6_ohne_umzug_alter_ordner_pflicht(self):
+        self._wechseln()
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        del self.s.boxes["Gefiltert"]
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0, self.aus)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertFalse(self._nur_moves())
+
+
+class TestZielordnerSchutz(_EinrichtungMixIn):
+    def test_N1_fehlender_zielordner_wird_nicht_still_angelegt(self):
+        self._mit_move_nachweis()
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0, self.aus)
+        self.s.boxes["Umbenannt"] = self.s.boxes.pop("Gefiltert")
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertIn("umbenannt", self.aus)
+        self.assertFalse([b for _, b in self.s.befehle if b.startswith(("CREATE", "UID MOVE"))])
+
+    def test_N2_ersetzter_zielordner_stoppt_bis_bestaetigt(self):
+        self._mit_move_nachweis()
+        a, b, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0, self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(m.lade(self.z / "Zielordner.json", {})["uidvalidity"], self.s.boxes["Gefiltert"].val)
+        self.assertEqual(self._entscheide((b, "aussortieren", "werbung")), 0, self.aus)
+        self.s.boxes["Gefiltert"].val += 1000
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertFalse([x for _, x in self.s.befehle if x.startswith("UID MOVE")])
+
+
+def _zip(ziel, dateien):
+    import zipfile
+    with zipfile.ZipFile(ziel, "w") as zf:
+        for name, inhalt in dateien.items():
+            zf.writestr(name, inhalt)
+    return ziel
+
+
+class TestZugangEinlesen(unittest.TestCase):
+    KENNWORT = "wxyz-abcd-efgh-ijkl"
+
+    def setUp(self):
+        p = mock.patch.multiple(m, **{k: getattr(m, k) for k in _EINSTELLUNGS_GLOBALS})
+        p.start(); self.addCleanup(p.stop)
+        e = mock.patch.dict(os.environ, {"ICLOUD_MAIL_TESTMODUS": "1"}, clear=False)
+        e.start(); self.addCleanup(e.stop)
+        os.environ.pop("ICLOUD_APP_PASSWORT", None)
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.tmp = Path(t.name)
+        self.z = self.tmp / "zustand"
+        self.upload = self.tmp / "upload"
+        self.upload.mkdir()
+
+    def lauf(self, *a):
+        o = io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(o):
+            rc = m.main(["--zustand", str(self.z), *map(str, a)])
+        self.aus = o.getvalue()
+        self.assertNotIn(self.KENNWORT, self.aus)
+        self.assertNotIn(self.KENNWORT.replace("-", ""), self.aus)
+        return rc
+
+    def test_Z1_mac_zip_wird_uebernommen_600_ohne_ausgabe(self):
+        inhalt = json.dumps({"apple_id": "person@example.invalid", "app_kennwort": self.KENNWORT})
+        datei = _zip(self.upload / "zugang.zip", {"zugang.json": inhalt, "__MACOSX/._zugang.json": "x",
+                                                  ".DS_Store": "x"})
+        self.assertEqual(self.lauf("zugang", "--einlesen", datei), 0, self.aus)
+        self.assertIn("gespeichert für p…@example.invalid", self.aus)
+        pfad = self.z / "zugang.json"
+        self.assertEqual(pfad.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+        self.assertEqual(m._zugang_konto(self.z), "person@example.invalid")
+        # Kontofrage bekommt den Apple-Account als Vorschlag
+        self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)
+        konto = next(f for f in json.loads(self.aus)["fragen"] if f["schluessel"] == "konto")
+        self.assertEqual(konto["standard"], "person@example.invalid")
+        # Erneut einlesen ersetzt, z. B. nach neuem App-Passwort
+        self.assertEqual(self.lauf("zugang", "--einlesen", datei), 0, self.aus)
+        self.assertIn("ersetzt", self.aus)
+
+    def test_Z2_json_direkt_und_eigenes_mailkennwort(self):
+        datei = self.upload / "zugang.json"
+        datei.write_text(json.dumps({"apple_id": "person@example.invalid", "app_kennwort": "aaaa-bbbb-cccc-dddd",
+                                     "app_kennwort_mail": self.KENNWORT}))
+        self.assertEqual(self.lauf("zugang", "--einlesen", datei), 0, self.aus)
+        self.assertEqual(m.passwort(self.z), self.KENNWORT)
+
+    def test_Z3_ungueltig_schreibt_nichts(self):
+        gut = {"apple_id": "person@example.invalid", "app_kennwort": self.KENNWORT}
+        faelle = {
+            "zwei": _zip(self.upload / "zwei.zip", {"a.json": json.dumps(gut), "b.json": json.dumps(gut)}),
+            "keine_json": _zip(self.upload / "txt.zip", {"zugang.txt": json.dumps(gut)}),
+            "apple_passwort": _zip(self.upload / "pw.zip", {"z.json": json.dumps({**gut, "app_kennwort": "Geheim123!"})}),
+            "ohne_konto": _zip(self.upload / "ok.zip", {"z.json": json.dumps({"app_kennwort": self.KENNWORT})}),
+            "kaputt": _zip(self.upload / "k.zip", {"z.json": "{kein json"}),
+            "liste": _zip(self.upload / "l.zip", {"z.json": "[]"}),
+        }
+        link = self.upload / "link.zip"
+        link.symlink_to(faelle["zwei"])
+        faelle["symlink"] = link
+        for name, datei in faelle.items():
+            with self.subTest(name):
+                self.assertEqual(self.lauf("zugang", "--einlesen", datei), 1, self.aus)
+                self.assertIn("GESTOPPT", self.aus)
+                self.assertFalse((self.z / "zugang.json").exists())
 
 
 if __name__ == "__main__":

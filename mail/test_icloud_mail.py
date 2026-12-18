@@ -54,7 +54,7 @@ class Server(socketserver.ThreadingTCPServer):
                  copyuid_senden=True, falsche_copyuid_src=False, abbruch_bei=None, hook=None,
                  gemischtes_fetch=None, login_ablehnen=False, ohne_flags=False, nachgereicht_flags=None,
                  list_literal=None, move_capability=None, iscream=False, append_transform=None,
-                 exakte_message_id_suche=True):
+                 exakte_message_id_suche=True, ziel=True):
         super().__init__(("127.0.0.1", 0), Sitzung)
         self.ordner = {
             "INBOX": {"val": 1, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren"], "mails": {}},
@@ -62,6 +62,9 @@ class Server(socketserver.ThreadingTCPServer):
             "Deleted Messages": {"val": 3, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren", "\\Trash"], "mails": {}},
             "Entw&APw-rfe": {"val": 4, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren", "\\Drafts"], "mails": {}},
         }
+        if ziel:
+            # Seit .13 legt verschieben keinen Zielordner mehr an. Eingerichtet ist er vorhanden.
+            self.ordner["Gefiltert"] = {"val": 5, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren"], "mails": {}}
         self.move, self.uidplus, self.condstore, self.kopie_kaputt = move, uidplus, condstore, kopie_kaputt
         self.move_capability = move if move_capability is None else move_capability
         self.iscream = iscream
@@ -456,7 +459,7 @@ class Test(MailTestBasis):
         for args in ([], ["--erlaube-uidplus"]):
             self.assertEqual(self.lauf("verschieben", "--ausfuehren", *args), 1, self.aus)
         self.assertIn(1, self.s.ordner["INBOX"]["mails"])
-        self.assertNotIn("Gefiltert", self.s.ordner)
+        self.assertFalse(self.s.ordner["Gefiltert"]["mails"])
         self.assertFalse(any(re.match("UID (STORE|COPY|MOVE|EXPUNGE)|CREATE|EXPUNGE", x) for x in self.s.befehle))
 
     def test_10_hoechstens_20(self):

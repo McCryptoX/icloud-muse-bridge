@@ -44,13 +44,16 @@ import argparse
 import base64
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 from xml.sax.saxutils import escape as xml_escape
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, time, timedelta, timezone
@@ -85,7 +88,7 @@ SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
 VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
 EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
@@ -231,6 +234,79 @@ def _einstellungen_tolerant() -> bool:
         return False
 
 
+# ---------- Zugangsdaten aus einer hochgeladenen Datei (ZIP oder JSON) ----------
+_ZUGANG_NUTZER = ("apple_id", "benutzername", "konto")
+_ZUGANG_KENNWORT = ("app_kennwort", "icloud_app_passwort")
+
+
+def _zugang_upload_lesen(pfad, eigenes_kennwort):
+    """Liest Apple-Account und app-spezifisches Passwort, ohne etwas zu entpacken oder auszugeben.
+
+    Erlaubt: eine JSON-Datei oder eine ZIP mit genau einer JSON-Datei (Mac-Beiwerk wird ignoriert).
+    """
+    p = Path(pfad)
+    if p.is_symlink() or not p.is_file() or p.stat().st_size > 65536:
+        raise Fehler("Upload fehlt, ist keine reguläre Datei oder zu groß.", "konfiguration")
+    roh = p.read_bytes()
+    if roh[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(roh)) as zf:
+                teile = [i for i in zf.infolist() if not i.is_dir()
+                         and not i.filename.startswith("__MACOSX/")
+                         and Path(i.filename).name not in (".DS_Store",)]
+                if len(teile) != 1 or not teile[0].filename.lower().endswith(".json"):
+                    raise Fehler("Die ZIP muss genau eine JSON-Datei enthalten.", "konfiguration")
+                info = teile[0]
+                if info.flag_bits & 0x1:
+                    raise Fehler("Verschlüsselte ZIP wird nicht unterstützt.", "konfiguration")
+                if info.file_size > 4096 or ".." in Path(info.filename).parts:
+                    raise Fehler("Die JSON-Datei in der ZIP ist ungültig.", "konfiguration")
+                roh = zf.read(info)
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError):
+            raise Fehler("ZIP nicht lesbar.", "konfiguration") from None
+    try:
+        daten = json.loads(roh.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        raise Fehler("Zugangsdatei ist kein gültiges JSON.", "konfiguration") from None
+    if not isinstance(daten, dict):
+        raise Fehler("Zugangsdatei muss ein JSON-Objekt sein.", "konfiguration")
+    nutzer = next((daten[k] for k in _ZUGANG_NUTZER if daten.get(k)), "")
+    kennwort = next((daten[k] for k in (eigenes_kennwort, *_ZUGANG_KENNWORT) if daten.get(k)), "")
+    if not isinstance(nutzer, str) or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", nutzer.strip()):
+        raise Fehler("apple_id fehlt oder ist keine Mailadresse.", "konfiguration")
+    kennwort = re.sub(r"\s", "", kennwort) if isinstance(kennwort, str) else ""
+    if not re.fullmatch(r"[A-Za-z0-9-]{16,19}", kennwort):
+        raise Fehler("app_kennwort fehlt oder ist kein app-spezifisches Passwort "
+                            "(16 Zeichen, oft xxxx-xxxx-xxxx-xxxx). Nie das Apple-Passwort verwenden.", "konfiguration")
+    return nutzer.strip(), kennwort
+
+
+def _maskiert(adresse):
+    name, _, domain = adresse.partition("@")
+    return f"{name[:1]}…@{domain}"
+
+
+def _zugang_einlesen(pfad) -> dict:
+    nutzer, kennwort = _zugang_upload_lesen(pfad, "app_kennwort_kalender")
+    if ZUGANG.is_symlink():
+        raise Fehler("zustand/zugang.json darf kein Symlink sein.", "konfiguration")
+    ZUGANG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    vorher = ZUGANG.exists()
+    fd, tmp = tempfile.mkstemp(dir=ZUGANG.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"benutzername": nutzer, "app_kennwort": kennwort}, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ZUGANG)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return {"ok": True, "zugang": "ersetzt" if vorher else "gespeichert", "benutzer": _maskiert(nutzer),
+            "hinweis": "Die hochgeladene Datei jetzt löschen."}
+
+
 def zugang_laden() -> tuple[str, str]:
     if not ZUGANG.exists():
         raise Fehler("Keine Zugangsdaten hinterlegt (zustand/zugang.json fehlt).",
@@ -246,7 +322,7 @@ def zugang_laden() -> tuple[str, str]:
                      "konfiguration") from None
     if not isinstance(daten, dict):
         raise Fehler("zugang.json muss ein JSON-Objekt sein.", "konfiguration")
-    benutzer = str(daten.get("benutzername", "")).strip()
+    benutzer = str(daten.get("benutzername") or daten.get("apple_id") or "").strip()
     kennwort = str(daten.get("app_kennwort", "")).strip()
     if not benutzer or not kennwort:
         raise Fehler("zugang.json unvollstaendig (benutzername/app_kennwort).",
@@ -1298,6 +1374,8 @@ def main() -> int:
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="befehl", required=True)
     sub.add_parser("verbindung", help="Verbindung testen und Kalenderliste neu holen")
+    p_zug = sub.add_parser("zugang", help="Hochgeladene Zugangsdatei (ZIP oder JSON) übernehmen")
+    p_zug.add_argument("--einlesen", metavar="DATEI", required=True)
     p_ein = sub.add_parser("einrichten", help="Kalenderauswahl abfragen, zeigen oder speichern")
     g_ein = p_ein.add_mutually_exclusive_group(required=True)
     g_ein.add_argument("--fragen", action="store_true")
@@ -1357,6 +1435,9 @@ def main() -> int:
     befehl = {"verschieben": "aendern", "ändern": "aendern",
               "löschen": "loeschen"}.get(args.befehl, args.befehl)
     try:
+        if befehl == "zugang":
+            print(json.dumps(_zugang_einlesen(args.einlesen), ensure_ascii=False))
+            return 0
         if BERLIN is None:
             raise Fehler("Zeitzone Europe/Berlin nicht verfuegbar "
                          "(Python >= 3.9 und Paket 'tzdata' erforderlich).", "konfiguration")

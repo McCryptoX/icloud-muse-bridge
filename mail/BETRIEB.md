@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-18.12
+# Mailbetrieb · 2026-12-18.13
 
 ## Persönliche Einstellungen
 
@@ -13,7 +13,7 @@ Konto, Anzeigename, Schutzlisten und das Verhalten beim Aussortieren stehen nich
 | `sortieren` | `aus` (nur lesen und berichten), `vorschlagen` (Vorschläge vormerken, Verschieben nur einzeln mit `--nur-instanz` nach Freigabe) oder `automatisch` (vorgemerkte Mails im Lauf verschieben). Fehlt der Schlüssel, gilt `automatisch` wie in früheren Fassungen. |
 | `aussortieren` | Arten, die aussortiert werden dürfen: `werbung`, `newsletter`, `umfrage`, `gewinnspiel`, `social`, `spam`, `code`, `sonstiges`. Rechnungen, Verträge, Behördenpost und andere Behalten-Arten sind nie wählbar. Fehlt der Schlüssel, sind alle wählbaren Arten erlaubt. |
 | `zielordner` | Ordner für aussortierte Post, Standard `Gefiltert`. Nur ein Ordner auf oberster Ebene, 1–64 Zeichen aus Buchstaben (auch Umlaute), Ziffern, Leerzeichen, `-` und `_`. Systemordner sind gesperrt. Jederzeit änderbar, solange nichts vorgemerkt ist (siehe unten). |
-| `testordner`, `fruehere_zielordner` | Trägt `einrichten` selbst ein, wenn der Zielordner nach dem MOVE-Test wechselt. Nicht von Hand setzen. |
+| `testordner`, `fruehere_zielordner` | Trägt `einrichten` selbst ein, wenn der Zielordner nach dem MOVE-Test wechselt. `zielordner --umziehen` entfernt `testordner` wieder. Nicht von Hand setzen. |
 
 Beim Umstieg von einer Fassung mit fest eingetragenen Werten die bisherigen Werte genau so übernehmen. Der Kontowert fließt in die Bindung offener MOVE-Nachweise ein und muss deshalb unverändert bleiben.
 
@@ -23,21 +23,25 @@ Beim Umstieg von einer Fassung mit fest eingetragenen Werten die bisherigen Wert
 python3.12 -B icloud_mail.py einrichten --fragen          # Fragen als JSON, ohne Anmeldung
 python3.12 -B icloud_mail.py einrichten --speichern A.json # Antworten prüfen und speichern
 python3.12 -B icloud_mail.py einrichten --zeigen           # wirksame Einstellungen
-python3.12 -B icloud_mail.py zielordner [--anlegen]        # Zielordner übernehmen oder anlegen
+python3.12 -B icloud_mail.py zugang --einlesen ZUGANG.zip  # hochgeladene Zugangsdatei übernehmen
+python3.12 -B icloud_mail.py zielordner [--anlegen] [--umziehen]  # übernehmen, anlegen, Testmail mitnehmen
 ```
 
 - `einrichten --fragen` liefert je Frage `schluessel`, `frage`, `typ`, `optionen`, `standard`, `aktuell` und gegebenenfalls `nur_wenn` und `aenderbar`.
 - `einrichten --speichern` nimmt ein JSON-Objekt mit den beantworteten Schlüsseln. Bestehende Werte bleiben erhalten. Jeder Wert wird geprüft. Bei einem Fehler wird nichts geschrieben.
 - Den Zielordner ändert `einrichten` nur, wenn keine Vormerkung, Freigabe oder kein Transfer offen ist.
-- **Wechsel nach dem MOVE-Test:** Der Nachweis bleibt an den Ordner gebunden, in dem die Testmail liegt. `einrichten` trägt ihn als `testordner` ein, den bisherigen Zielordner zusätzlich unter `fruehere_zielordner`. Es gibt keinen neuen Test und keine zweite Testmail. Der Testordner muss bestehen bleiben. Fehlt er oder ändert sich seine UIDVALIDITY, stoppt das Verschieben.
+- **Wechsel nach dem MOVE-Test:** Der Nachweis bleibt an den Ordner gebunden, in dem die Testmail liegt. `einrichten` trägt ihn als `testordner` ein, den bisherigen Zielordner zusätzlich unter `fruehere_zielordner`. Es gibt keinen neuen Test und keine zweite Testmail.
+- **Testmail mitnehmen:** `zielordner --umziehen` verschiebt die Testmail per UID MOVE in den aktuellen Zielordner (`--anlegen` legt ihn vorher an, falls er fehlt). Vor dem MOVE wird der Umzug in `MoveNachweis.json` vermerkt. Nach einem Abbruch prüft derselbe Befehl zuerst lesend, wo die Testmail liegt, und schließt ab oder verwirft den Umzug. Ein unklarer Stand stoppt. Bis zum Abschluss sind Verschieben und Einstellungsänderungen gesperrt. Danach wird der frühere Ordner für den Nachweis nicht mehr gebraucht.
+- Solange die Testmail nicht umgezogen ist, muss ihr Ordner bestehen bleiben. Fehlt er oder ändert sich seine UIDVALIDITY, stoppt das Verschieben.
 - Bereits aussortierte Mails bleiben im früheren Ordner. `zurueckholen --ordner NAME --uid N` holt sie von dort zurück, zugelassen sind nur der aktuelle und frühere Zielordner. Eine Freigabe gilt nur für den Ordner, für den sie erstellt wurde.
 - Die Abmelde-Überwachung schaut auch in frühere Zielordner.
-- `zielordner` übernimmt einen vorhandenen Ordner. Fehlt er, legt ihn erst `--anlegen` an, mit IMAP CREATE und Kontrolle über die Ordnerliste. Systemordner und eine abweichende Groß- und Kleinschreibung sperren. Es wird nie eine Mail bewegt.
+- `zielordner` übernimmt einen vorhandenen Ordner und merkt sich seine UIDVALIDITY in `zustand/Zielordner.json`. Fehlt er, legt ihn erst `--anlegen` an, mit IMAP CREATE und Kontrolle über die Ordnerliste. Systemordner und eine abweichende Groß- und Kleinschreibung sperren. Außer der Testmail bei `--umziehen` wird nie eine Mail bewegt.
+- `verschieben` legt nie einen Ordner an. Fehlt der Zielordner (umbenannt, gelöscht) oder hat er eine andere UIDVALIDITY als gemerkt (gelöscht und neu angelegt), stoppt es, ohne etwas zu bewegen. Nach Prüfung bestätigt `zielordner` den Ordner neu.
 - Eine Mail wird nur mit einer Art vorgemerkt, die `aussortieren` erlaubt. Wird die Liste später verkleinert, bleiben bereits vorgemerkte Mails dieser Art liegen.
 
 ## Offline aktualisieren
 
-Dieses Paket setzt Python 3.12 mit Zeitzonendaten für Europe/Berlin voraus. `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py` und `test_icloud_realistisch.py` gemeinsam aktualisieren. `zustand/einstellungen.json` muss vorhanden sein (siehe oben). Eigene Daten und bisherige Entscheidungen im selben privaten `zustand/` behalten. `ICLOUD_APP_PASSWORT` aus dem Geheimnisspeicher bevorzugen. Nur nach ausdrücklicher Genehmigung die bestehende Klartext-Ausnahme `zustand/zugang.json` verwenden. Eine reguläre Datei im eigenen Besitz ohne weitere Links mit Modus 600 ist erforderlich. Weder Zugangsdaten noch Zustandsdateien in ein Update aufnehmen.
+Dieses Paket setzt Python 3.12 mit Zeitzonendaten für Europe/Berlin voraus. `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py` und `test_icloud_realistisch.py` gemeinsam aktualisieren. `zustand/einstellungen.json` muss vorhanden sein (siehe oben). Eigene Daten und bisherige Entscheidungen im selben privaten `zustand/` behalten. Das App-Passwort liest das Programm aus `ICLOUD_APP_PASSWORT` oder aus `zustand/zugang.json`. Diese Datei legt `zugang --einlesen` aus der hochgeladenen Zugangsdatei an (JSON oder ZIP mit genau einer JSON-Datei, Schlüssel `apple_id` und `app_kennwort`, optional `app_kennwort_mail`). Eine reguläre Datei im eigenen Besitz ohne weitere Links mit Modus 600 ist erforderlich. Das Passwort wird nie ausgegeben. Weder Zugangsdaten noch Zustandsdateien in ein Update aufnehmen.
 
 ```sh
 python3.12 -B icloud_mail.py --version
@@ -46,7 +50,7 @@ python3.12 -B icloud_mail.py --vorab
 python3.12 -B -m unittest -q
 ```
 
-Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Bei direkter Zustellung darf SPF seit 2026-12-17.10 auch für eine Bounce-Subdomain oder einen Weiterleiter (SRS) bestehen, aber nur, wenn DKIM exakt für die From-Domain besteht. Insgesamt sind 309 Tests zu erwarten: 204 in `test_icloud_mail.py` und 105 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
+Die sechs Offline-Beispiele bilden zwei Relay-Zustellungen und eine Direktzustellung mit synthetischen Werten nach. Die Gegenproben mit fremdem Hop, nicht eindeutiger Signatur und widersprüchlichem Ergebnis müssen gesperrt bleiben. Bei direkter Zustellung darf SPF seit 2026-12-17.10 auch für eine Bounce-Subdomain oder einen Weiterleiter (SRS) bestehen, aber nur, wenn DKIM exakt für die From-Domain besteht. Insgesamt sind 320 Tests zu erwarten: 204 in `test_icloud_mail.py` und 116 in `test_icloud_realistisch.py`. Der zweite Satz nutzt einen IMAP-Nachbau, der Flags beim MOVE erhält, `\Recent` kennt, COPYUID auch doppelt liefert und wie iCloud bei null Treffern keine SEARCH-Zeile sendet. Unter Linux kann `python3` verwendet werden, wenn es Version 3.12 ist.
 
 ## Bereits angelegte Testmail prüfen
 

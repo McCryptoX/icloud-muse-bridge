@@ -34,15 +34,20 @@ Sicherheit:
   Es wird nie ausgegeben oder protokolliert.
 Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
 import argparse, base64, binascii, contextlib, datetime as dt, email, email.policy, email.utils, fcntl, hashlib, html, http.client
-import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, urllib.parse
+import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, urllib.parse, zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.12"
-AENDERUNGEN = """2026-12-18.12
+VERSION = "2026-12-18.13"
+AENDERUNGEN = """2026-12-18.13
+  zielordner --umziehen nimmt die Testmail in den neuen Zielordner mit (Journal, wiederaufnehmbar).
+  Danach braucht der alte Ordner nicht mehr zu bestehen. verschieben legt keinen Ordner mehr an und
+  stoppt, wenn der Zielordner fehlt oder ersetzt wurde (Kennung in Zielordner.json).
+  zugang --einlesen übernimmt die hochgeladene Zugangsdatei (ZIP oder JSON) nach zustand/zugang.json (600).
+2026-12-18.12
   Zielordner auch nach dem MOVE-Test änderbar. Der Nachweis bleibt am Ordner mit der Testmail
   (testordner), kein neuer Test, keine zweite Testmail. Frühere Zielordner werden weiter überwacht,
   zurueckholen --ordner holt auch aus ihnen zurück. Wechsel nur ohne offene Vormerkungen.
@@ -276,19 +281,99 @@ def passwort(zustand):
     if not wert:
         pfad = zustand / "zugang.json"
         if pfad.is_symlink() or not pfad.is_file():
-            raise Stopp("Kein App-Passwort. ICLOUD_APP_PASSWORT setzen.")
+            raise Stopp("Kein App-Passwort. Zugangsdatei hochladen und mit zugang --einlesen übernehmen "
+                        "(oder ICLOUD_APP_PASSWORT setzen).")
         with os.fdopen(os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
             info = os.fstat(f.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                     or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 4096):
                 raise Stopp("Nur eine eigene reguläre zugang.json ohne weitere Links und mit Rechten 600 ist zulässig.")
-            wert = json.load(f).get("icloud_app_passwort")
+            daten = json.load(f)
+            wert = (daten.get("icloud_app_passwort") or daten.get("app_kennwort")) if isinstance(daten, dict) else None
     if not isinstance(wert, str):
         raise Stopp("Ungültiges App-Passwort.")
     wert = re.sub(r"\s", "", wert)
     if not re.fullmatch(r"[A-Za-z0-9-]{16,19}", wert):
         raise Stopp("Erwartet wird ein app-spezifisches Passwort (16 bis 19 Zeichen), nicht das Apple-ID-Kennwort.")
     return wert
+
+
+# ---------- Zugangsdaten aus einer hochgeladenen Datei (ZIP oder JSON) ----------
+_ZUGANG_NUTZER = ("apple_id", "benutzername", "konto")
+_ZUGANG_KENNWORT = ("app_kennwort", "icloud_app_passwort")
+
+
+def _zugang_upload_lesen(pfad, eigenes_kennwort):
+    """Liest Apple-Account und app-spezifisches Passwort, ohne etwas zu entpacken oder auszugeben.
+
+    Erlaubt: eine JSON-Datei oder eine ZIP mit genau einer JSON-Datei (Mac-Beiwerk wird ignoriert).
+    """
+    p = Path(pfad)
+    if p.is_symlink() or not p.is_file() or p.stat().st_size > 65536:
+        raise Stopp("Upload fehlt, ist keine reguläre Datei oder zu groß.")
+    roh = p.read_bytes()
+    if roh[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(roh)) as zf:
+                teile = [i for i in zf.infolist() if not i.is_dir()
+                         and not i.filename.startswith("__MACOSX/")
+                         and Path(i.filename).name not in (".DS_Store",)]
+                if len(teile) != 1 or not teile[0].filename.lower().endswith(".json"):
+                    raise Stopp("Die ZIP muss genau eine JSON-Datei enthalten.")
+                info = teile[0]
+                if info.flag_bits & 0x1:
+                    raise Stopp("Verschlüsselte ZIP wird nicht unterstützt.")
+                if info.file_size > 4096 or ".." in Path(info.filename).parts:
+                    raise Stopp("Die JSON-Datei in der ZIP ist ungültig.")
+                roh = zf.read(info)
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError):
+            raise Stopp("ZIP nicht lesbar.") from None
+    try:
+        daten = json.loads(roh.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        raise Stopp("Zugangsdatei ist kein gültiges JSON.") from None
+    if not isinstance(daten, dict):
+        raise Stopp("Zugangsdatei muss ein JSON-Objekt sein.")
+    nutzer = next((daten[k] for k in _ZUGANG_NUTZER if daten.get(k)), "")
+    kennwort = next((daten[k] for k in (eigenes_kennwort, *_ZUGANG_KENNWORT) if daten.get(k)), "")
+    if not isinstance(nutzer, str) or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", nutzer.strip()):
+        raise Stopp("apple_id fehlt oder ist keine Mailadresse.")
+    kennwort = re.sub(r"\s", "", kennwort) if isinstance(kennwort, str) else ""
+    if not re.fullmatch(r"[A-Za-z0-9-]{16,19}", kennwort):
+        raise Stopp("app_kennwort fehlt oder ist kein app-spezifisches Passwort "
+                            "(16 Zeichen, oft xxxx-xxxx-xxxx-xxxx). Nie das Apple-Passwort verwenden.")
+    return nutzer.strip(), kennwort
+
+
+def _maskiert(adresse):
+    name, _, domain = adresse.partition("@")
+    return f"{name[:1]}…@{domain}"
+
+
+def _zugang_konto(z):
+    """Nur den Apple-Account aus zustand/zugang.json, als Vorschlag für die Kontofrage."""
+    try:
+        d = json.loads((z / "zugang.json").read_text(encoding="utf-8"))
+        wert = next((d[k] for k in _ZUGANG_NUTZER if isinstance(d.get(k), str) and d[k]), "")
+        return wert.strip() if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", wert.strip()) else ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def cmd_zugang(a, z):
+    """Zugangsdaten aus der hochgeladenen Datei nach zustand/zugang.json (600). Gibt nie das Passwort aus."""
+    nutzer, kennwort = _zugang_upload_lesen(a.einlesen, "app_kennwort_mail")
+    with sperre(z):
+        ziel = z / "zugang.json"
+        if ziel.is_symlink():
+            raise Stopp("zustand/zugang.json darf kein Symlink sein.")
+        vorher = ziel.exists()
+        schreibe(ziel, {"apple_id": nutzer, "icloud_app_passwort": kennwort})
+    print(f"Zugang {'ersetzt' if vorher else 'gespeichert'} für {_maskiert(nutzer)}. "
+          "Die hochgeladene Datei jetzt löschen.")
+    if KONTO in ("", "name@example.invalid"):
+        print("Die Mailadresse fragt der Einrichtungsdialog ab, Vorschlag ist dieser Apple-Account.")
+    return 0
 
 
 # ---------- Verlauf-Helfer (kompatibel zu Alt-Keys sha256 und neuen instanz_id-Keys) ----------
@@ -474,8 +559,8 @@ def verbinde(zustand):
     try:
         c.capabilities = tuple(ok(c.capability(), "Serverfunktionen")[-1].decode("ascii", "replace").upper().split())
         c.move_zustand = zustand
-        c.move_bindung = sha(json.dumps([KONTO.casefold(), c.host, c.port, bool(test),
-                                       "INBOX", testordner()], ensure_ascii=True).encode())
+        c.move_testmodus = bool(test)
+        c.move_bindung = _bindung(c, testordner())
         c.move_endpoint_ok = ((c.host, c.port) == (("127.0.0.1", int(p)) if test else (HOST, PORT)))
         return c
     except Exception:
@@ -484,11 +569,17 @@ def verbinde(zustand):
         raise
 
 
+def _bindung(c, ordner):
+    """Nachweis an Konto, Server und den Ordner mit der Testmail binden."""
+    return sha(json.dumps([KONTO.casefold(), c.host, c.port, c.move_testmodus,
+                           "INBOX", ordner], ensure_ascii=True).encode())
+
+
 def _uid_zahl(n):
     return type(n) is int and 0 < n <= 0xffffffff
 
 
-def _move_protokoll(c, *, fortsetzen=False):
+def _move_protokoll(c, *, fortsetzen=False, umzug=False):
     """Offene Nachweise sind nur zur gezielten Prüfung vor dem ersten MOVE lesbar."""
     z = getattr(c, "move_zustand", None)
     if z is None:
@@ -504,8 +595,19 @@ def _move_protokoll(c, *, fortsetzen=False):
                 or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 8192):
             raise ValueError
         d = lade(p, {})
+        u = d.get("umzug") if isinstance(d, dict) else None
+        if u is not None and (not isinstance(u, dict) or u.get("phase") not in ("vor_move", "verschoben")
+                              or not all(isinstance(u.get(k), str) and u[k] for k in ("von", "nach"))
+                              or not all(_uid_zahl(u.get(k)) for k in ("von_val", "nach_val", "uid"))
+                              or not re.fullmatch(r"[a-f0-9]{64}", str(u.get("neue_bindung", "")))
+                              or (u["phase"] == "verschoben" and not _uid_zahl(u.get("neue_uid")))):
+            raise ValueError
+        if u is not None and not umzug:
+            raise Stopp("Umzug der Testmail nicht abgeschlossen. Nur mit zielordner --umziehen "
+                        "weiter (prüft zuerst lesend, wo die Testmail liegt).")
         if (not isinstance(d, dict) or type(d.get("format")) is not int or d["format"] != 1
-                or d.get("bindung") != c.move_bindung
+                or (d.get("bindung") != c.move_bindung
+                    and not (u is not None and u.get("neue_bindung") == c.move_bindung))
                 or not re.fullmatch(r"[a-f0-9]{64}", d.get("sha256", ""))
                 or not all(_uid_zahl(d.get(k)) for k in ("inbox_val", "ziel_val", "append_uid"))):
             raise ValueError
@@ -524,7 +626,10 @@ def _move_protokoll(c, *, fortsetzen=False):
                 and d["ziel_uid"] > d["append_uid"]
                 and all(type(d.get(k)) is list and all(map(_uid_zahl, d[k])) for k in ("hin", "zurueck"))
                 and d.get("hin") == [d["inbox_val"], d["append_uid"], d["inbox_uid"]]
-                and d.get("zurueck") == [d["ziel_val"], d["inbox_uid"], d["ziel_uid"]]):
+                and d.get("zurueck") == [d["ziel_val"], d["inbox_uid"], d["ziel_uid"]]
+                and (d.get("standort") is None
+                     or (isinstance(d["standort"], dict)
+                         and all(_uid_zahl(d["standort"].get(k)) for k in ("ordner_val", "uid"))))):
             return d
     except (OSError, ValueError, TypeError, RecursionError):
         pass
@@ -540,16 +645,25 @@ def hat_move(c):
         return "MOVE" in getattr(c, "capabilities", ())
     o = ordnerliste(c)
     _testordner(o)
-    if oeffne(c, o, "INBOX") != d["inbox_val"] or oeffne(c, o, testordner()) != d["ziel_val"]:
+    if (oeffne(c, o, "INBOX") != d["inbox_val"]
+            or oeffne(c, o, testordner()) != _standort(d)["ordner_val"]):
         raise Stopp("UIDVALIDITY seit dem MOVE-Test geändert. Nachweis und Ordner manuell prüfen.")
     return True
+
+
+def _standort(d):
+    """Wo die Testmail laut Nachweis liegt: nach einem Umzug der neue Ordner, sonst das Testziel."""
+    return d.get("standort") or {"ordner_val": d["ziel_val"], "uid": d["ziel_uid"]}
 
 
 def _testordner(o):
     pruefe_ziel(o)
     t = testordner()
     pruefe_ordner(o, t)
-    if "INBOX" not in o or t not in o or b"\\noselect" in o["INBOX"][1]:
+    if t not in o:
+        raise Stopp(f"Ordner „{t}“ mit der Testmail fehlt. Wurde er umbenannt oder gelöscht? Nichts verschoben. "
+                    "Ordner wiederherstellen oder umbenennen rückgängig machen.")
+    if "INBOX" not in o or b"\\noselect" in o["INBOX"][1]:
         raise Stopp("MOVE-Test erfordert einen vorhandenen Posteingang und Testordner.")
     if (t.casefold() == "inbox" or o["INBOX"][0] == o[t][0]
             or o["INBOX"][1] & {b"\\junk", b"\\trash", b"\\sent", b"\\drafts"}):
@@ -2756,6 +2870,27 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
     return status, grund, z_info
 
 
+def ziel_bestaetigen(c, o, z, *, merken=False):
+    """Zielordner muss da sein und dieselbe Kennung (UIDVALIDITY) haben wie beim Einrichten.
+
+    Im Betrieb wird nie ein Ordner angelegt. Ein umbenannter oder ersetzter Ordner stoppt.
+    """
+    pruefe_ziel(o)
+    if ZIEL not in o:
+        raise Stopp(f"Zielordner „{ZIEL}“ fehlt. Wurde er umbenannt oder gelöscht? Nichts verschoben. "
+                    "Neu anlegen nur bewusst mit zielordner --anlegen.")
+    val = oeffne(c, o, ZIEL)
+    pfad = z / "Zielordner.json"
+    alt = lade(pfad, {})
+    gleich = isinstance(alt, dict) and alt.get("name") == ZIEL
+    if gleich and alt.get("uidvalidity") != val and not merken:
+        raise Stopp(f"Zielordner „{ZIEL}“ wurde ersetzt (andere Kennung als beim Einrichten). Nichts verschoben. "
+                    "Ordner prüfen und mit zielordner bestätigen.")
+    if merken or not gleich:
+        schreibe(pfad, {"name": ZIEL, "uidvalidity": val, "zeit_utc": jetzt()})
+    return o
+
+
 def ziel_anlegen(c, o):
     pruefe_ziel(o)
     if ZIEL not in o:
@@ -2824,8 +2959,8 @@ def _einrichtung_fragen(move_nachweis):
         {"schluessel": "zielordner", "typ": "text", "standard": ZIEL_STANDARD,
          "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": True,
          "frage": "In welchen Ordner soll aussortierte Post? Gibt es ihn schon, übernehme ich ihn. Sonst lege "
-                  "ich ihn nach deinem Ja an. Später änderbar. Ein bisheriger Ordner bleibt mit seinem "
-                  "Inhalt bestehen" + (" und behält die Testmail." if move_nachweis else ".")},
+                  "ich ihn nach deinem Ja an. Später änderbar. Bereits aussortierte Mails bleiben im "
+                  "bisherigen Ordner" + ("; die Testmail ziehe ich nach deinem Ja mit um." if move_nachweis else ".")},
         {"schluessel": "immer_behalten", "typ": "liste", "standard": list(IMMER_BEHALTEN_STANDARD),
          "frage": "Welche Absender sollen nie aussortiert werden? Teile der Absenderdomain, z. B. finanzamt "
                   "oder der Name deiner Bank."},
@@ -2844,6 +2979,8 @@ def cmd_einrichten(a, z):
         fragen = _einrichtung_fragen(move_nachweis)
         for f in fragen:
             f["aktuell"] = aktuell[f["schluessel"]]
+            if f["schluessel"] == "konto" and _zugang_konto(z):
+                f["standard"] = _zugang_konto(z)
         print(json.dumps({"version": VERSION, "fragen": fragen}, ensure_ascii=False, indent=1))
         return 0
     if a.zeigen:
@@ -2870,6 +3007,8 @@ def cmd_einrichten(a, z):
     zusammen = {**datei, **neu}
     neues_ziel = zielname_pruefen(zusammen["zielordner"]) if "zielordner" in zusammen else ZIEL_STANDARD
     with sperre(z):
+        if "umzug" in lade(z / "MoveNachweis.json", {}):
+            raise Stopp("Umzug der Testmail nicht abgeschlossen. Erst zielordner --umziehen. Nichts gespeichert.")
         if neues_ziel != ZIEL:
             if _offene_vorgaenge(z):
                 raise Stopp("Offene Vormerkungen, Freigaben oder Transfers. Erst abschließen, dann den "
@@ -2885,28 +3024,131 @@ def cmd_einrichten(a, z):
         schreibe(pfad, zusammen)
     print("Einstellungen gespeichert.")
     if move_nachweis and zusammen.get("testordner") and zusammen["testordner"] != ZIEL:
-        print(f"Hinweis: Der Ordner „{zusammen['testordner']}“ enthält die Testmail und bleibt bestehen. "
-              "Nicht löschen, sonst stoppt das Sortieren.")
+        print(f"Hinweis: Die Testmail liegt noch in „{zusammen['testordner']}“. Diesen Ordner nicht löschen. "
+              "Mit zielordner --umziehen nehme ich sie in den neuen Zielordner mit.")
     print(json.dumps(_wirksame_einstellungen(zusammen), ensure_ascii=False, indent=1))
     if not zusammen.get("konto") and not os.environ.get("ICLOUD_KONTO"):
         print("Hinweis: Konto fehlt noch.")
     return 0
 
 
+def _testmail_orte(c, o, namen, digest):
+    """Nur lesend: je Ordner (UIDVALIDITY, UIDs mit genau dem Inhalt der Testmail)."""
+    funde = {}
+    for name in namen:
+        if name not in o:
+            funde[name] = None
+            continue
+        val = oeffne(c, o, name)
+        treffer = []
+        for uid in _uid_suche(c, "Testmail suchen", "FROM", zitat(_TESTMAIL_MERKMALE[0][1])):
+            hd = hole_detail(c, uid)
+            if hd and sha(hd["roh"]) == digest:
+                treffer.append(uid)
+        funde[name] = (val, treffer)
+    return funde
+
+
+def _umzug_abschliessen(z, pfad, d, neue_uid):
+    """Reihenfolge: Nachweis (verschoben), Einstellungen, Nachweis (fertig). Jeder Schritt ist wiederholbar."""
+    global TESTORDNER
+    u = d["umzug"]
+    u.update(phase="verschoben", neue_uid=neue_uid)
+    schreibe(pfad, d)
+    pfad_e, datei = _einstellungen_datei(z)
+    if datei.get("zielordner", ZIEL_STANDARD) != u["nach"]:
+        raise Stopp("Zielordner wurde während des Umzugs geändert. Einstellungen prüfen.")
+    if "testordner" in datei:
+        del datei["testordner"]
+        schreibe(pfad_e, datei)
+    TESTORDNER = None
+    d.update(bindung=u["neue_bindung"], standort={"ordner_val": u["nach_val"], "uid": neue_uid})
+    d["umzuege"] = (d.get("umzuege", []) + [{"von": u["von"], "nach": u["nach"], "zeit_utc": jetzt()}])[-5:]
+    del d["umzug"]
+    schreibe(pfad, d)
+    print(f"Testmail nach „{u['nach']}“ umgezogen. Der MOVE-Nachweis gilt weiter. "
+          f"„{u['von']}“ wird für die Testmail nicht mehr gebraucht.")
+
+
+def _testmail_umziehen(c, o, z):
+    pfad = z / "MoveNachweis.json"
+    d = _move_protokoll(c, umzug=True)
+    if d is None or d.get("phase") != "bestaetigt":
+        raise Stopp("Kein bestätigter MOVE-Nachweis. Nichts umzuziehen.")
+    digest = d.get("server_sha256", d["sha256"])
+    u = d.get("umzug")
+    if u is not None:
+        # Wiederaufnahme: zuerst nur lesend feststellen, wo die Testmail liegt.
+        if u["phase"] == "verschoben":
+            return _umzug_abschliessen(z, pfad, d, u["neue_uid"])
+        funde = _testmail_orte(c, o, (u["von"], u["nach"]), digest)
+        von, nach = funde[u["von"]], funde[u["nach"]]
+        if von == (u["von_val"], [u["uid"]]) and nach == (u["nach_val"], []):
+            del d["umzug"]
+            schreibe(pfad, d)
+            print(f"Der Umzug hat nicht stattgefunden. Die Testmail liegt weiter in „{u['von']}“. Nichts geändert.")
+            return
+        if von == (u["von_val"], []) and nach is not None and nach[0] == u["nach_val"] and len(nach[1]) == 1:
+            return _umzug_abschliessen(z, pfad, d, nach[1][0])
+        raise Stopp("Testmail nach abgebrochenem Umzug nicht eindeutig. Beide Ordner prüfen. Nichts verschoben.")
+    alt, neu = testordner(), ZIEL
+    if alt == neu:
+        print(f"Die Testmail liegt bereits im Zielordner „{neu}“. Nichts zu tun.")
+        return
+    if _offene_vorgaenge(z):
+        raise Stopp("Offene Vormerkungen, Freigaben oder Transfers. Erst abschließen. Nichts verschoben.")
+    pruefe_ordner(o, alt)
+    if neu not in o:
+        raise Stopp(f"Zielordner „{neu}“ fehlt. Erst zielordner --anlegen.")
+    st = _standort(d)
+    von_val = oeffne(c, o, alt, schreiben=True)
+    if von_val != st["ordner_val"]:
+        raise Stopp(f"Kennung von „{alt}“ geändert. Nachweis und Ordner prüfen. Nichts verschoben.")
+    ok_del, grund = _pruefe_keine_deleted(c, alt)
+    if not ok_del:
+        raise Stopp(grund)
+    nach_val = oeffne(c, o, neu)
+    u = {"phase": "vor_move", "von": alt, "nach": neu, "von_val": von_val, "nach_val": nach_val,
+         "uid": st["uid"], "neue_bindung": _bindung(c, neu), "zeit_utc": jetzt()}
+
+    def beginnen():
+        # Vor dem Senden dauerhaft vermerken. Ein unklarer MOVE wird nie blind wiederholt.
+        d["umzug"] = u
+        schreibe(pfad, d)
+
+    cu, _ = _test_schritt(c, o, alt, neu, st["uid"], von_val, nach_val, digest, vor_move=beginnen)
+    _umzug_abschliessen(z, pfad, d, cu[2])
+
+
 def cmd_zielordner(a, z):
-    """Zielordner prüfen: vorhandenen übernehmen oder mit --anlegen neu anlegen. Es wird keine Mail bewegt."""
+    """Zielordner bestätigen, mit --anlegen neu anlegen oder mit --umziehen die Testmail mitnehmen.
+
+    Es wird keine echte Mail bewegt.
+    """
     zielname_pruefen(ZIEL)
     with sperre(z), sitzung(z) as c:
         o = ordnerliste(c)
         pruefe_ziel(o)
-        if ZIEL in o:
-            print(f"Zielordner „{ZIEL}“ ist vorhanden und wird übernommen. Nichts geändert.")
+        if a.umziehen:
+            if ZIEL not in o and a.anlegen:
+                o = ziel_anlegen(c, o)
+            _testmail_umziehen(c, o, z)
+            if ZIEL in o:
+                ziel_bestaetigen(c, ordnerliste(c), z, merken=True)
             return 0
-        if not a.anlegen:
+        if ZIEL in o:
+            ziel_bestaetigen(c, o, z, merken=True)
+            print(f"Zielordner „{ZIEL}“ ist vorhanden und wird übernommen. Nichts geändert.")
+        elif not a.anlegen:
             print(f"Zielordner „{ZIEL}“ fehlt. Mit zielordner --anlegen lege ich ihn an. Es wird nichts verschoben.")
             return 0
-        ziel_anlegen(c, o)
-        print(f"Zielordner „{ZIEL}“ angelegt. Es wurde nichts verschoben.")
+        else:
+            o = ziel_anlegen(c, o)
+            ziel_bestaetigen(c, o, z, merken=True)
+            print(f"Zielordner „{ZIEL}“ angelegt. Es wurde nichts verschoben.")
+        if testordner() != ZIEL and (z / "MoveNachweis.json").exists():
+            print(f"Die Testmail liegt noch in „{testordner()}“. Mit zielordner --umziehen nehme ich sie mit. "
+                  f"Danach wird „{testordner()}“ dafür nicht mehr gebraucht.")
     return 0
 
 
@@ -2976,7 +3218,7 @@ def cmd_verschieben(a, z):
                 raise Stopp("Quellordner ist weder INBOX noch der aktuelle Spamordner. Nichts verschoben.")
             if ZIEL not in o and any(v.get("transfer") is not None for _, v in offen):
                 raise Stopp("Zielordner nach Transfer nicht gefunden. Beide Ordner prüfen.")
-            o = ziel_anlegen(c, o)
+            o = ziel_bestaetigen(c, o, z)
             for h_key, v in offen[:MAX_VERSCHIEBEN]:
                 soll_sha = verlauf_hash(h_key, v)
                 info_move = {}
@@ -3432,7 +3674,8 @@ def cmd_abmeldungen(a, z):
                 for soll_name in UEBERWACHT:
                     name = finde_ordner(o, soll_name, attr_map.get(soll_name))
                     if not name:
-                        fehlende_ordner.append(soll_name)
+                        if soll_name not in FRUEHERE_ZIEL:
+                            fehlende_ordner.append(soll_name)
                         continue
                     val = oeffne(c, o, name)
                     nummern = uids(c, "SINCE", imap_datum(ab))
@@ -3621,10 +3864,13 @@ def main(argv=None):
     x.add_argument("--fortsetzen", action="store_true",
                    help="Nur vorhandene Testmail prüfen. Ohne --ausfuehren rein lesend. Nie ein neues APPEND.")
     s.add_parser("verbindung")
+    x = s.add_parser("zugang", help="Hochgeladene Zugangsdatei (ZIP oder JSON) übernehmen")
+    x.add_argument("--einlesen", metavar="DATEI", required=True)
     x = s.add_parser("einrichten"); g = x.add_mutually_exclusive_group(required=True)
     g.add_argument("--fragen", action="store_true"); g.add_argument("--zeigen", action="store_true")
     g.add_argument("--speichern", metavar="DATEI")
     x = s.add_parser("zielordner"); x.add_argument("--anlegen", action="store_true")
+    x.add_argument("--umziehen", action="store_true", help="Testmail in den aktuellen Zielordner mitnehmen")
     x = s.add_parser("pruefen"); x.add_argument("--max", type=int, default=60)
     x = s.add_parser("lesen"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True); x.add_argument("--anhaenge")
     x = s.add_parser("suchen"); x.add_argument("--max", type=int, default=50)
@@ -3681,7 +3927,7 @@ def main(argv=None):
             try:
                 einstellungen_laden(z)
             except Stopp as ex:
-                if a.befehl != "einrichten":
+                if a.befehl not in ("einrichten", "zugang"):
                     raise
                 # Eine fehlerhafte Datei soll sich über den Dialog reparieren lassen.
                 print(f"Hinweis: Bisherige Einstellungen unvollständig gelesen ({ex}).", file=sys.stderr)

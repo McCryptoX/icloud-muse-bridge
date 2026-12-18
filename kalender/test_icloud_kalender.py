@@ -543,5 +543,50 @@ class Parser(unittest.TestCase):
             compile(quelle, "icloud_kalender.py", "exec")
 
 
+class Zugang(Basis):
+    KENNWORT = "wxyz-abcd-efgh-ijkl"
+
+    def setUp(self):
+        super().setUp()
+        k.ZUGANG.unlink()
+        self.upload = self.tmp / "upload"
+        self.upload.mkdir()
+
+    def _zip(self, name, dateien):
+        import zipfile
+        ziel = self.upload / name
+        with zipfile.ZipFile(ziel, "w") as zf:
+            for n, inhalt in dateien.items():
+                zf.writestr(n, inhalt)
+        return ziel
+
+    def test_zip_einlesen_ohne_kennwort_in_ausgabe(self):
+        datei = self._zip("zugang.zip", {"zugang.json": json.dumps(
+            {"apple_id": "person@example.invalid", "app_kennwort": self.KENNWORT}), "__MACOSX/._zugang.json": "x"})
+        code, d = self.lauf("zugang", "--einlesen", datei)
+        self.assertEqual((code, d["zugang"], d["benutzer"]), (0, "gespeichert", "p…@example.invalid"))
+        self.assertNotIn(self.KENNWORT, json.dumps(d))
+        self.assertEqual(k.ZUGANG.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(k.zugang_laden(), ("person@example.invalid", self.KENNWORT))
+        self.ok("verbindung")
+
+    def test_eigenes_kalenderkennwort_und_altes_format(self):
+        datei = self.upload / "z.json"
+        datei.write_text(json.dumps({"benutzername": "person@example.invalid", "app_kennwort": "aaaa-bbbb-cccc-dddd",
+                                     "app_kennwort_kalender": self.KENNWORT}))
+        self.ok("zugang", "--einlesen", datei)
+        self.assertEqual(k.zugang_laden()[1], self.KENNWORT)
+
+    def test_ungueltig_schreibt_nichts(self):
+        gut = {"apple_id": "person@example.invalid", "app_kennwort": self.KENNWORT}
+        for name, dateien in {"zwei": {"a.json": json.dumps(gut), "b.json": json.dumps(gut)},
+                              "apple_passwort": {"z.json": json.dumps({**gut, "app_kennwort": "Geheim123!"})},
+                              "kaputt": {"z.json": "{"}}.items():
+            with self.subTest(name):
+                d = self.fehler("konfiguration", "zugang", "--einlesen", self._zip(name + ".zip", dateien))
+                self.assertNotIn(self.KENNWORT, json.dumps(d))
+                self.assertFalse(k.ZUGANG.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
