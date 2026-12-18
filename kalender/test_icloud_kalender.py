@@ -392,6 +392,45 @@ class Schreiben(Basis):
         self.assertEqual(termin["ende"], "2099-03-29T04:30:00+02:00")
 
 
+    def test_ganzer_tag_als_dauer_bei_utc_beginn_sind_24_stunden(self):
+        # Prüfbericht 17: P1D ab UTC-Beginn über die Zeitumstellung.
+        text = ("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:A\r\n"
+                "DTSTART:20991024T120000Z\r\nDURATION:P1D\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        t = k._ics_auswerten(text, "Privat")[0][0]
+        self.assertEqual(datetime.fromisoformat(t["ende"]) - datetime.fromisoformat(t["start"]), timedelta(hours=24))
+        # Mit Berliner TZID ist P1D derselbe Ortszeitpunkt am Folgetag (25 Stunden).
+        text = text.replace("DTSTART:20991024T120000Z", "DTSTART;TZID=Europe/Berlin:20991024T140000")
+        t = k._ics_auswerten(text, "Privat")[0][0]
+        self.assertEqual(t["ende"], "2099-10-25T14:00:00+01:00")
+
+    def test_unbekannte_zeitzone_wird_gekennzeichnet(self):
+        # Prüfbericht 18: nicht still als Berliner Zeit ausgeben.
+        text = ("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:A\r\n"
+                "DTSTART;TZID=Nirgendwo Standardzeit:20991024T140000\r\n"
+                "DTEND;TZID=Nirgendwo Standardzeit:20991024T150000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        t = k._ics_auswerten(text, "Privat")[0][0]
+        self.assertEqual(t["zeitzone_unbekannt"], "Nirgendwo Standardzeit")
+        self.assertIn("Berliner Zeit angenommen", t["hinweis_zeitzone"])
+        t = k._ics_auswerten(ics("B", self.um(1, 8), self.um(1, 9)), "Privat")[0][0]
+        self.assertNotIn("zeitzone_unbekannt", t)
+
+    def test_termin_ohne_ende_bleibt_beim_verschieben_ohne_ende(self):
+        # Prüfbericht 19: kein erfundenes Ende von einer Stunde.
+        utc = "%Y%m%dT%H%M%SZ"
+        text = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:A\r\n"
+                f"DTSTART:{self.um(1, 8).astimezone(k.timezone.utc).strftime(utc)}\r\n"
+                "SUMMARY:Erinnerung\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        self.server.ablegen("home", "A.ics", text)
+        d = self.ok("verschieben", "--kalender", "Privat", "--id", "A", "--von", "09:30")
+        self.assertIsNone(d["nachher"]["ende"])
+        neu = next(r["ics"] for r in self.server.res.values() if "UID:A" in r["ics"])
+        self.assertNotIn("DTEND", neu)
+        self.assertNotIn("DURATION", neu)
+        self.assertIn(f"DTSTART:{self.um(1, 9, 30).astimezone(k.timezone.utc).strftime(utc)}", neu)
+        # Mit ausdrücklicher Dauer bekommt er ein Ende.
+        d = self.ok("verschieben", "--kalender", "Privat", "--id", "A", "--dauer", 30)
+        self.assertEqual(datetime.fromisoformat(d["nachher"]["ende"]), self.um(1, 10))
+
     def test_einzeltermin_mit_zeitzonenregel(self):
         zone = ("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\n"
                 "DTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n"
@@ -419,6 +458,32 @@ class Schreiben(Basis):
         self.assertNotEqual(self.lauf("verschieben", "--kalender", "Privat", "--id", "A",
                                       "--datum", "uebermorgen")[0], 0)
         self.assertNotIn("PUT", self.server.log)
+
+    def test_teilfehler_im_multistatus_verhindert_doppeltes_anlegen(self):
+        # Prüfbericht 10: 207 mit einer Ressource im Status 503 ist kein leeres Ergebnis.
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 10), self.um(1, 11), "Zahnarzt"))
+        echt = self.server.anfrage
+        teil = ('<response><href>/123456/calendars/home/kaputt.ics</href>'
+                '<status>HTTP/1.1 503 Service Unavailable</status></response>')
+
+        def anfrage(sitzung, methode, url, koerper=None, tiefe=None, kopf=None):
+            if methode == "REPORT" and b"calendar-query" in (koerper or b""):
+                return 207, "", self.server._ms(teil)
+            return echt(sitzung, methode, url, koerper, tiefe, kopf)
+        with mock.patch.object(self.server, "anfrage", anfrage):
+            d = self.fehler("server", "anlegen", "--kalender", "Privat", "--titel", "Zahnarzt",
+                            "--datum", "morgen", "--von", "10:00")
+            self.assertIn("Teilfehler", d["fehler"])
+            self.fehler("server", "termine", "--datum", "morgen")
+        self.assertNotIn("PUT", self.server.log)
+        # 404 einer einzelnen Eigenschaft ist kein Teilfehler.
+        k._multistatus_pruefen(self.server._ms(
+            "<response><href>/x.ics</href><propstat><prop><getetag/></prop>"
+            "<status>HTTP/1.1 404 Not Found</status></propstat></response>"))
+        with self.assertRaises(k.Fehler):
+            k._multistatus_pruefen(self.server._ms(
+                "<response><href>/x.ics</href><propstat><prop><C:calendar-data/></prop>"
+                "<status>HTTP/1.1 500 Internal Server Error</status></propstat></response>"))
 
     def test_sommerzeit_dauer_ist_echte_zeit(self):
         for tag in ("2099-03-29", "2099-10-25"):

@@ -42,8 +42,14 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.21"
-AENDERUNGEN = """2026-12-18.21
+VERSION = "2026-12-18.22"
+AENDERUNGEN = """2026-12-18.22
+  Relay-Adresse mit kodierter Ursprungsdomain: Apples eigene Relay-Nachweise belegen diese Domain
+  nicht. korrigieren nur für eine schon entschiedene Mail desselben Kontos, optional --sha256.
+  UID-Index und bekannte Einträge an das Konto gebunden. Wiederholtes entscheiden ändert nichts und
+  zählt nicht doppelt. Suchfehler vor dem MOVE ist ein Fehler (Exit 1), die Vormerkung bleibt.
+  Testmail-Umzug nur bei genau einer Testmail und leerem neuen Ziel. Auffällige Mails: beleg "keiner".
+2026-12-18.21
   Anhänge von Mails mit Beleg "apple-relay" dürfen wie bei "absender" bereitgelegt werden
   (Wunsch des Nutzers). Lernregeln und Abmeldung über das Programm bleiben bei "apple-relay"
   gesperrt. Auffällige Mails, auch Hide My Email unter icloud.com, bleiben ganz gesperrt.
@@ -2366,7 +2372,8 @@ def header_pruefung(mail):
         "dkim_eintraege": dkim_eintraege,
         "urteil": "auffaellig" if warn else "ok",
         # absender: Absenderdomain von iCloud belegt. apple-relay: nur der Anbieter hinter der Relay-Adresse.
-        "beleg": "apple-relay" if apple_beleg else "absender",
+        # keiner: auffällig, nichts belegt.
+        "beleg": "keiner" if warn else ("apple-relay" if apple_beleg else "absender"),
         "warnungen": warn,
     }
 

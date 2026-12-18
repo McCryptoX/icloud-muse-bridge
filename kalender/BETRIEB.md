@@ -1,4 +1,4 @@
-# Kalenderbetrieb · 1.7.2
+# Kalenderbetrieb · 1.8.0
 
 Lesen, Anlegen, Ändern/Verschieben und Löschen von iCloud-Terminen per CalDAV. Nur Python-Standardbibliothek, Python ≥ 3.9 mit Zeitzonendaten (`tzdata`).
 
@@ -58,12 +58,14 @@ S loeschen --kalender K --id ID [--probe]
 
 Fachbefehle liefern eine JSON-Zeile auf stdout. Hilfe und Version sind Text. Exit 0 = ok, 1 = Fehler, 2 = Aufruf falsch.
 
-Felder je Termin: `kalender`, `titel`, `ort`, `ganztaegig`, `start`, `ende` (bei ganztägigen Terminen exklusiv), `ende_inklusiv`, `uhrzeit`, `wochentag`, `id`, optional `erinnerungen_min`, `abgesagt`, `auch_in`, `serie`, `serie_nicht_expandiert`.
+Felder je Termin: `kalender`, `titel`, `ort`, `ganztaegig`, `start`, `ende` (bei ganztägigen Terminen exklusiv), `ende_inklusiv`, `uhrzeit`, `wochentag`, `id`, optional `erinnerungen_min`, `abgesagt`, `auch_in`, `serie`, `serie_nicht_expandiert`, `zeitzone_unbekannt` mit `hinweis_zeitzone`.
+
+Ein Termin ohne Ende hat `ende: null` und bleibt beim Verschieben ohne Ende, solange weder `--bis` noch `--dauer` angegeben ist. `DURATION` mit ganzen Tagen zählt in der Zeitzone von DTSTART, bei UTC also genau 24 Stunden je Tag. Ist eine Zeitzone unbekannt (etwa ein Windows-Name), zeigt das Programm die Uhrzeit als Berliner Zeit und setzt `zeitzone_unbekannt`. Dann dem Nutzer sagen, dass die Uhrzeit abweichen kann. Ändern geht für solche Termine nur in der Kalender-App.
 
 | `fehlerart` | Bedeutung | Reaktion |
 | --- | --- | --- |
 | `anmeldung` | Zugang abgelehnt (401) | nicht wiederholen, Nutzer informieren |
-| `netzwerk`, `server` | Verbindung oder iCloud gestört | Lesezugriffe höchstens einmal später wiederholen. Nach Schreibfehlern zuerst den Stand prüfen |
+| `netzwerk`, `server` | Verbindung oder iCloud gestört, auch ein Teilfehler einzelner Termine in einer Sammelantwort | Lesezugriffe höchstens einmal später wiederholen. Nach Schreibfehlern zuerst den Stand prüfen. Bei einem Teilfehler legt `anlegen` nichts an |
 | `konflikt` | Konflikt oder unklarer Schreibstatus | neu lesen, neu fragen |
 | `nicht_gefunden` | `id` existiert in diesem Kalender nicht | mit `termine` neu suchen |
 | `nicht_erlaubt` | Serie, Einladung, unklare Struktur oder unbekannte Zeitzone | nur in der Kalender-App ändern |

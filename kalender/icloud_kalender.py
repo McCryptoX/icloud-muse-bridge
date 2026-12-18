@@ -95,7 +95,7 @@ SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
 VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
 EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.7.2"
+VERSION = "1.8.0"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
@@ -751,6 +751,23 @@ def _xml(daten: bytes):
         raise Fehler("Antwort des Servers ist kein gueltiges XML.", "server") from None
 
 
+def _multistatus_pruefen(daten: bytes, *, fehlend_ok: bool = False) -> None:
+    """Eine 207-Antwort ist nur vollständig, wenn keine Ressource einen Fehler meldet.
+
+    Erlaubt sind 2xx, 404 für eine einzelne fehlende Eigenschaft und, nur bei
+    calendar-multiget, 404 für eine angefragte Adresse, die es nicht gibt."""
+    for antwort in _xml(daten).iter("{DAV:}response"):
+        stati = [(x.text or "", fehlend_ok) for x in antwort.findall("D:status", NS)]
+        stati += [(x.text or "", True) for x in antwort.findall("D:propstat/D:status", NS)]
+        for text, nicht_da_ok in stati:
+            m = re.search(r"HTTP/\d(?:\.\d)?\s+(\d{3})", text)
+            code = int(m[1]) if m else None
+            if code is not None and (200 <= code < 300 or (code == 404 and nicht_da_ok)):
+                continue
+            raise Fehler(f"Kalender meldet einen Teilfehler ({text.strip() or 'Status unlesbar'}). "
+                         "Ergebnis unvollständig, nichts geändert.", "server", code)
+
+
 def _text(element, pfad: str) -> str:
     gefunden = element.find(pfad, NS)
     return (gefunden.text or "").strip() if gefunden is not None else ""
@@ -931,16 +948,23 @@ def _zeitpunkt(wert: str, parameter: dict[str, str]) -> tuple[datetime | date, b
     wert = wert.strip()
     if parameter.get("VALUE", "").upper() == "DATE" or re.fullmatch(r"\d{8}", wert):
         return date(int(wert[0:4]), int(wert[4:6]), int(wert[6:8])), True
-    tz = BERLIN
-    if wert.endswith("Z"):
-        tz = timezone.utc
-    elif parameter.get("TZID"):
-        try:
-            tz = ZoneInfo(parameter["TZID"])
-        except Exception:
-            tz = BERLIN  # unbekannte/Windows-TZID: als Berliner Zeit annehmen
+    tz, _ = _zone(wert, parameter)
     dt = datetime.strptime(wert.rstrip("Z"), "%Y%m%dT%H%M%S").replace(tzinfo=tz)
     return dt.astimezone(BERLIN), False
+
+
+def _zone(wert: str, parameter: dict[str, str]):
+    """(Zeitzone des Werts, unbekannte TZID oder None). Ohne Angabe gilt Berliner Zeit."""
+    if wert.strip().endswith("Z"):
+        return timezone.utc, None
+    tzid = parameter.get("TZID", "").strip()
+    if not tzid:
+        return BERLIN, None
+    try:
+        return ZoneInfo(tzid), None
+    except Exception:
+        # Unbekannte oder Windows-TZID: als Berliner Zeit anzeigen und kennzeichnen.
+        return BERLIN, tzid
 
 
 def _dauer(wert: str) -> timedelta | None:
@@ -1046,10 +1070,12 @@ def _termin_bauen(props: dict, kalendername: str) -> dict | None:
         wert = props["DURATION"][0]
         dauer = _dauer(wert)
         if dauer is not None:
-            if isinstance(beginn, datetime) and "T" in wert:
-                # Kalendertage zuerst, dann tatsächlich verstrichene Stunden.
+            if isinstance(beginn, datetime):
+                # Kalendertage in der Zeitzone von DTSTART (bei UTC genau 24 Stunden),
+                # dann tatsächlich verstrichene Stunden.
+                zone, _ = _zone(*props["DTSTART"])
                 tage = _dauer(wert.partition("T")[0]) or timedelta()
-                ende = _nach_dauer(beginn + tage, dauer - tage)
+                ende = _nach_dauer(beginn.astimezone(zone) + tage, dauer - tage)
             else:
                 ende = beginn + dauer
     termin = {
@@ -1063,6 +1089,10 @@ def _termin_bauen(props: dict, kalendername: str) -> dict | None:
         "ende": ende.isoformat() if ende is not None else None,
     }
     termin.update(_lesbar(beginn, ende, ganz))
+    unbekannt = sorted({z for f in ("DTSTART", "DTEND") if f in props for z in [_zone(*props[f])[1]] if z})
+    if unbekannt and not ganz:
+        termin["zeitzone_unbekannt"] = ", ".join(unbekannt)
+        termin["hinweis_zeitzone"] = "Zeitzone unbekannt, Uhrzeit als Berliner Zeit angenommen. In der Kalender-App prüfen."
     status = props.get("STATUS", ("", {}))[0].strip().upper()
     if status == "CANCELLED":
         termin["abgesagt"] = True
@@ -1163,6 +1193,7 @@ def _abrufen(sitzung: Sitzung, auswahl: list[dict],
     for k in auswahl:
         # REPORT je Kalender (Wiederholungen expandiert der Server)
         _, _, daten = sitzung.anfrage("REPORT", k["url"], koerper, tiefe="1")
+        _multistatus_pruefen(daten)
         gefunden: list[dict] = []
         for url, _, ics in _antworten(daten, k["url"]):
             teil, defekt = _ics_auswerten(ics, k["name"])
@@ -1250,6 +1281,7 @@ def _multiget_suchen(sitzung: Sitzung, kalender: dict, kandidaten: list[str],
         if e.code in (400, 403, 404, 412, 415, 422, 501):
             return None  # naechste Suchstufe versuchen
         raise
+    _multistatus_pruefen(daten, fehlend_ok=True)
     return _eindeutiger_termin(daten, kalender["url"], uid)
 
 
@@ -1268,6 +1300,7 @@ def _zeitraum_suchen(sitzung: Sitzung, kalender: dict,
         '</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>'
     ).encode("utf-8")
     _, _, daten = sitzung.anfrage("REPORT", kalender["url"], koerper, tiefe="1")
+    _multistatus_pruefen(daten)
     return _eindeutiger_termin(daten, kalender["url"], uid)
 
 
@@ -1351,7 +1384,7 @@ def _nach_dauer(beginn, dauer):
     return (beginn.astimezone(timezone.utc) + dauer).astimezone(BERLIN)
 
 
-def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date, bool] | None:
+def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date | None, bool] | None:
     """Berechnet neuen Beginn/Ende aus den Argumenten; None = Zeit unveraendert."""
     if not any([args.datum, args.von, args.bis, args.dauer is not None,
                 args.tage is not None, args.ganztaegig]):
@@ -1398,17 +1431,21 @@ def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date, bool]
         if not 1 <= args.dauer <= 7 * 1440:
             raise Fehler("--dauer muss zwischen 1 und 10080 Minuten liegen.", "aufruf")
         ende = _nach_dauer(beginn, timedelta(minutes=args.dauer))
+    elif not alt_ganz and not alt["ende"]:
+        ende = None  # Termin ohne Ende bleibt ohne Ende (RFC 5545: Dauer null)
     else:
         ende = _nach_dauer(beginn, alt_dauer)  # Dauer beibehalten
     return beginn, ende, False
 
 
-def _zeit_zeilen(beginn: datetime | date, ende: datetime | date, ganz: bool) -> list[str]:
+def _zeit_zeilen(beginn: datetime | date, ende: datetime | date | None, ganz: bool) -> list[str]:
     if ganz:
         return [f"DTSTART;VALUE=DATE:{beginn:%Y%m%d}", f"DTEND;VALUE=DATE:{ende:%Y%m%d}"]
     utc = "%Y%m%dT%H%M%SZ"
-    return [f"DTSTART:{beginn.astimezone(timezone.utc).strftime(utc)}",
-            f"DTEND:{ende.astimezone(timezone.utc).strftime(utc)}"]
+    zeilen = [f"DTSTART:{beginn.astimezone(timezone.utc).strftime(utc)}"]
+    if ende is not None:
+        zeilen.append(f"DTEND:{ende.astimezone(timezone.utc).strftime(utc)}")
+    return zeilen
 
 
 def _nur_ein_termin(ics: str, kal: str) -> dict:
@@ -1703,6 +1740,7 @@ def _doppelt_suchen(sitzung: Sitzung, kalender: dict, neu: dict,
     """Sucht einen bestehenden Termin mit gleichem Titel und gleichem Beginn."""
     _, _, daten = sitzung.anfrage("REPORT", kalender["url"],
                                   _abfrage_koerper(tag, tage), tiefe="1")
+    _multistatus_pruefen(daten)
     vorhandene, _ = _termine_auswerten(_xml(daten), kalender["name"])
     for t in vorhandene:
         t.pop("_schluessel", None)

@@ -3496,13 +3496,15 @@ class TestAppleRelayBeleg(unittest.TestCase):
                                   "To unsigniert": dict(h="Content-Type:Date:From:Subject")}.items():
                     with self.subTest(ziel + " " + name):
                         e = m.header_pruefung(self.neue_domain(self.kopf(von=von, **abw), ziel=ziel))
-                        self.assertEqual(e["urteil"], "auffaellig", e)
+                        self.assertEqual((e["urteil"], e["beleg"]), ("auffaellig", "keiner"), e)
                         self.assertFalse(m.anhaenge_erlaubt(e) or m.echtheit_voll(e))
 
     def test_hide_my_email_auch_mit_stimmigen_ergebnissen_ohne_beleg(self):
         # Hide My Email liegt unter icloud.com. Dorthin darf jeder schreiben, auch wenn alles zusammenpasst.
         e = m.header_pruefung(self.neue_domain(self.kopf(), ziel="icloud.com"))
         self.assertNotEqual(e["beleg"], "apple-relay", e)
+        if e["urteil"] == "auffaellig":
+            self.assertEqual(e["beleg"], "keiner", e)
         self.assertFalse(m.echtheit_voll(e) and e["urteil"] == "ok" and e["ueber_apple_relay"], e)
 
     def test_echtheit_voll(self):
