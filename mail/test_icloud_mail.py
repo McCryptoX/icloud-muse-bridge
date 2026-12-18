@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline-Tests für icloud_mail.py gegen einen nachgebauten IMAP-Server auf 127.0.0.1.
 Kein Zugriff auf iCloud, keine echten Mails. Aufruf: python3 test_icloud_mail.py"""
-import atexit, contextlib, datetime as dt, hashlib, io, json, os, re, shutil, socket, socketserver, sys, tempfile, threading, unittest
+import atexit, contextlib, datetime as dt, email, email.policy, hashlib, io, json, os, re, shutil, socket, socketserver, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -3265,6 +3265,112 @@ class TestUpdateBereit(unittest.TestCase):
         (self.z / "Verlauf.json").symlink_to(ziel)
         code, text = self.lauf()
         self.assertEqual(code, 1)
+
+
+class TestAppleRelayBeleg(unittest.TestCase):
+    """„Mit Apple anmelden“ über Apples Relay: nur der Anbieter ist belegt, nicht die Absenderdomain.
+
+    Aufbau nach dem beobachteten Layout von Apples Relay. Adressen, Kennungen und Signaturen sind synthetisch.
+    """
+
+    @staticmethod
+    def kopf(von="noreply_at_mail_shop_test_abc123xyz9_1a2b3c4d@privaterelay.appleid.com",
+             an=("abc123xyz9@privaterelay.appleid.com",), dmarc_from="privaterelay.appleid.com",
+             mailfrom="privaterelay.bounce.abc123xyz9@privaterelay.appleid.com",
+             h="Content-Type:Date:From:Mime-Version:Message-ID:Subject:To", extra_ar=(), extra_sig=()):
+        felder = [
+            "Return-Path: <privaterelay.bounce.abc123xyz9@privaterelay.appleid.com>",
+            "Received: from p00-icloudmta-smtpin-sample by p179-mailgateway-smtp-sample",
+            "X-Apple-Test: 1",
+            "Received: from outbound.pv.icloud.com by p00-icloudmta-smtpin-sample",
+            "X-Test: 1",
+            "Authentication-Results: bimi.icloud.com; bimi=none",
+            "X-Test: 2",
+            "Authentication-Results: arc.icloud.com; arc=none",
+            f"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from={dmarc_from}",
+            "X-Test: 3",
+            "Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=privaterelay.appleid.com "
+            "header.i=@privaterelay.appleid.com header.b=RELAY123",
+            *extra_ar,
+            f"Received-SPF: pass (spf.icloud.com: domain of {mailfrom} designates 192.0.2.1 as permitted sender)",
+            f"Authentication-Results: spf.icloud.com; spf=pass (spf.icloud.com: domain of {mailfrom} designates "
+            f"192.0.2.1 as permitted sender) smtp.mailfrom={mailfrom}",
+            f"DKIM-Signature: v=1; a=rsa-sha256; d=privaterelay.appleid.com; s=prv2019; h={h}; b=RELAY123abcdef",
+            "Received: from mx.shop.test by outbound.pv.icloud.com",
+            *extra_sig,
+            "Date: Fri, 18 Dec 2026 07:15:47 +0000",
+            f"From: Shop <{von}>",
+            "Subject: Test",
+            *[f"To: {x}" for x in an],
+        ]
+        return email.message_from_bytes("\r\n".join(felder).encode(), policy=email.policy.default)
+
+    def test_apple_relay_gilt_mit_eingeschraenktem_beleg(self):
+        mail = self.kopf()
+        e = m.header_pruefung(mail)
+        self.assertEqual((e["urteil"], e["beleg"], e["ueber_apple_relay"], e["originaldomain"]),
+                         ("ok", "apple-relay", True, "mail.shop.test"), e["warnungen"])
+        self.assertFalse(m.echtheit_voll(e))
+        self.assertFalse(m.oneclick_dkim_ok(mail, e))
+
+    def test_kaputte_signatur_des_absenders_ist_toleriert(self):
+        # Apples Relay verändert die Mail. Eine dadurch ungültige Absendersignatur ist zu erwarten.
+        e = m.header_pruefung(self.kopf(
+            extra_ar=("Authentication-Results: dkim-verifier.icloud.com; dkim=fail reason=\"signature did not verify\" "
+                      "header.d=shop.test header.i=@shop.test header.b=SHOP1234",),
+            extra_sig=("DKIM-Signature: v=1; d=shop.test; s=mail; h=from:to; b=SHOP1234abcd",)))
+        self.assertEqual((e["urteil"], e["beleg"]), ("ok", "apple-relay"), e["warnungen"])
+
+    def test_abweichungen_bleiben_auffaellig(self):
+        faelle = {
+            "andere Relay-Kennung in To": dict(an=("zzz999yyy8@privaterelay.appleid.com",)),
+            "zwei Empfänger": dict(an=("abc123xyz9@privaterelay.appleid.com", "x@example.test")),
+            "To nicht signiert": dict(h="Content-Type:Date:From:Subject"),
+            "Hide My Email unter icloud.com": dict(von="noreply_at_mail_shop_test_abc123xyz9_1a2b3c4d@icloud.com"),
+            "SPF für fremde Domain": dict(mailfrom="bounce@other.test"),
+            "DMARC für fremde Domain": dict(dmarc_from="other.test"),
+            "zweite DMARC-Zeile": dict(extra_ar=("Authentication-Results: dmarc.icloud.com; dmarc=pass "
+                                                 "header.from=privaterelay.appleid.com",)),
+            "Kennung nicht am Ende": dict(von="abc123xyz9_at_mail_shop_test_q1w2e3r4t5_1a2b3c4d@privaterelay.appleid.com"),
+        }
+        for name, abw in faelle.items():
+            with self.subTest(name):
+                e = m.header_pruefung(self.kopf(**abw))
+                self.assertFalse(e["urteil"] == "ok" and e["beleg"] == "apple-relay", (name, e))
+                self.assertFalse(m.echtheit_voll(e) and e["beleg"] == "apple-relay")
+
+    def test_ohne_apple_signatur_kein_beleg(self):
+        mail = self.kopf(h="Content-Type:Date:From:To")
+        roh = mail.as_bytes().replace(b"d=privaterelay.appleid.com; s=prv2019", b"d=other.test; s=prv2019")
+        e = m.header_pruefung(email.message_from_bytes(roh, policy=email.policy.default))
+        self.assertEqual(e["urteil"], "auffaellig")
+
+    def test_beleg_prueft_auch_direkt_uebergebene_ergebnisse(self):
+        # Die Kette verwirft doppelte Ergebnisse schon vorher. Die Prüfung selbst muss sie trotzdem ablehnen.
+        mail = self.kopf()
+        dmarc = "dmarc.icloud.com; dmarc=pass header.from=privaterelay.appleid.com"
+        dkim = ("dkim-verifier.icloud.com; dkim=pass header.d=privaterelay.appleid.com "
+                "header.i=@privaterelay.appleid.com header.b=RELAY123")
+        spf = "spf.icloud.com; spf=pass smtp.mailfrom=privaterelay.bounce.abc123xyz9@privaterelay.appleid.com"
+        self.assertTrue(m._apple_relay_beleg(mail, [dmarc, dkim, spf]))
+        for name, auth in {"zwei DMARC": [dmarc, dmarc, dkim, spf], "zwei SPF": [dmarc, dkim, spf, spf],
+                           "DMARC fremd": [dmarc.replace("privaterelay.appleid.com", "other.test"), dkim, spf],
+                           "DMARC fail": [dmarc.replace("=pass", "=fail"), dkim, spf],
+                           "ohne SPF": [dmarc, dkim], "ohne DKIM": [dmarc, spf]}.items():
+            with self.subTest(name):
+                self.assertFalse(m._apple_relay_beleg(mail, auth))
+
+    def test_echtheit_voll(self):
+        self.assertTrue(m.echtheit_voll({"urteil": "ok", "beleg": "absender"}))
+        self.assertFalse(m.echtheit_voll({"urteil": "ok", "beleg": "apple-relay"}))
+        self.assertFalse(m.echtheit_voll({"urteil": "auffaellig", "beleg": "absender"}))
+        self.assertFalse(m.echtheit_voll({"urteil": "ok"}))
+
+    def test_relay_kennung_mit_beliebiger_endung(self):
+        self.assertEqual(m._relay_claim("hello_at_news_shop_app_k3n8p2r6t9w4ab_9x2c7v1m@icloud.com"), "news.shop.app")
+        self.assertEqual(m._relay_claim("noreply_at_tm_example_io_q7m2k9x4v1_5e8a1c3b@privaterelay.appleid.com"),
+                         "tm.example.io")
+        self.assertEqual(m._relay_claim("info_at_shop_test_abc12345@privaterelay.appleid.com"), "shop.test")
 
 
 

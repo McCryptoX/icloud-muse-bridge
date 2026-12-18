@@ -42,8 +42,14 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.18"
-AENDERUNGEN = """2026-12-18.18
+VERSION = "2026-12-18.19"
+AENDERUNGEN = """2026-12-18.19
+  Relay-Absender: Ursprungsdomain auch mit Endungen außerhalb der festen Liste (z. B. .app).
+  „Mit Apple anmelden“ (privaterelay.appleid.com) über Apples Relay ohne Signatur des Absenders:
+  urteil ok mit beleg "apple-relay", wenn Apples Signatur From und To deckt, SPF und DMARC für
+  privaterelay.appleid.com bestehen und die Relay-Kennung zu To passt. Dann Sortieren erlaubt,
+  Anhänge gesperrt, keine Lernregel und keine Abmeldung über das Programm.
+2026-12-18.18
   Neuer Befehl update-bereit (nur lesend, ohne Anmeldung) für das Update-Programm: meldet, ob ein
   Transfer, eine Freigabe oder der MOVE-Nachweis mitten in einer Aktion steht.
 2026-12-18.17
@@ -2023,7 +2029,7 @@ def _apple_einzelblock(mail, block):
         verwendet.add(schluessel)
         if passt(e["d"], ref) and not _ist_suffix_stamm(e["d"]) and "." in e["d"]:
             zugeordnet = True
-    return auth if zugeordnet else []
+    return auth if (zugeordnet or _apple_relay_beleg(mail, auth)) else []
 
 
 # Übergang nach einem bestätigten Eingangs-Hop. Die kompakte Folge ohne
@@ -2151,7 +2157,8 @@ def _relay_claim(von):
     teile = m[1].split("_")
     treffer = None
     for i in range(1, len(teile)):
-        if teile[i].lower() in _RELAY_TLD or (
+        # Endungen sind rein alphabetisch. Die feste Liste bleibt für Endungen mit Sonderfällen.
+        if teile[i].lower() in _RELAY_TLD or re.fullmatch(r"[a-z]{2,24}", teile[i].lower()) or (
                 i >= 2 and ".".join(x.lower() for x in teile[i - 1:i + 1]) in PUBLIC_SUFFIX_2):
             rest = teile[i + 1:]
             # Nur werten, wenn danach ausschließlich Apple-Kennungen folgen
@@ -2161,6 +2168,59 @@ def _relay_claim(von):
     if treffer is not None:
         return ".".join(teile[:treffer + 1]).lower()
     return legacy
+
+
+_APPLE_RELAY = "privaterelay.appleid.com"
+
+
+def _apple_relay_beleg(mail, auth):
+    """„Mit Apple anmelden“: Apples Relay leitet nur Mails registrierter Absender des Anbieters weiter.
+
+    Belegt ist damit der Anbieter, zu dem die Relay-Adresse gehört, nicht die Absenderdomain. Verlangt:
+    eine Relay-Adresse als einziger Empfänger, deren Kennung im umgeschriebenen Absender steht, DMARC
+    und SPF für privaterelay.appleid.com und genau eine passende Apple-Signatur über From und To.
+    Für Hide-My-Email-Adressen unter icloud.com gilt das nicht, dorthin darf jeder schreiben.
+    """
+    von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
+    if domain(von) != _APPLE_RELAY or not _relay_claim(von):
+        return False
+    an = mail.get_all("To") or []
+    adressen = email.utils.getaddresses([str(x) for x in an])
+    if len(an) != 1 or len(adressen) != 1:
+        return False
+    empfaenger = adressen[0][1].lower()
+    kennung = empfaenger.partition("@")[0]
+    if domain(empfaenger) != _APPLE_RELAY or not re.fullmatch(r"[a-z0-9]{6,}", kennung):
+        return False
+    if kennung not in von.partition("@")[0].split("_")[-2:]:
+        return False
+    text = [z.lower() for z in auth]
+    dmarc = [z for z in text if z.startswith("dmarc.icloud.com;")]
+    spf = [z for z in text if z.startswith("spf.icloud.com;")]
+    if (len(dmarc) != 1 or not re.fullmatch(r"dmarc\.icloud\.com;\s*dmarc\s*=\s*pass\s+header\.from\s*=\s*"
+                                            r"privaterelay\.appleid\.com", dmarc[0].strip())):
+        return False
+    if len(spf) != 1:
+        return False
+    treffer_spf = re.fullmatch(r"spf\.icloud\.com;\s*spf\s*=\s*pass\b.*?\bsmtp\.mailfrom\s*=\s*([^\s;]+)",
+                               _ohne_kommentar(spf[0]).strip())
+    if not treffer_spf or domain(treffer_spf[1].strip("<>")) != _APPLE_RELAY:
+        return False
+    signaturen = _signaturen(mail)
+    for e in _parse_dkim_auth_results(auth):
+        if e["status"] != "pass" or e["d"] != _APPLE_RELAY or len(e["b"]) < 4:
+            continue
+        # Apple nennt hier keinen Selektor. Domain und Signaturanfang müssen eindeutig passen.
+        treffer = _dkim_treffer(e, signaturen, ohne_selektor_erlaubt=True)
+        if (len(treffer) == 1 and treffer[0]["d"].lower() == _APPLE_RELAY
+                and {"from", "to"} <= set(treffer[0]["h"].lower().replace(" ", "").split(":"))):
+            return True
+    return False
+
+
+def echtheit_voll(echt):
+    """Echt und Absenderdomain selbst belegt. Nur dann Anhänge, Lernregeln und Abmeldung."""
+    return echt.get("urteil") == "ok" and echt.get("beleg") == "absender"
 
 
 def header_pruefung(mail):
@@ -2213,8 +2273,10 @@ def header_pruefung(mail):
         ref = relay_claim or dmarc_from or vd
         if relay_claim and dmarc_from and not (passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from == "privaterelay.appleid.com"):
             warn.append(f"Apple-Relay-Absender ({relay_claim}) weicht von DMARC header.from ({dmarc_from}) ab")
-        if relay_claim and not any(passt(d, relay_claim) for d in gut + spf_pass_doms
-                                   + ([dmarc_from] if dmarc == "pass" else [])):
+        herkunft_belegt = not relay_claim or any(passt(d, relay_claim) for d in gut + spf_pass_doms
+                                                     + ([dmarc_from] if dmarc == "pass" else []))
+        apple_beleg = not herkunft_belegt and bool(auth_list) and _apple_relay_beleg(mail, auth_list)
+        if not herkunft_belegt and not apple_beleg:
             warn.append("Ursprungsdomain der Relay-Adresse nicht bestätigt")
         relay_dom_ok = (not relay_claim) or (not dmarc_from) or passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from == "privaterelay.appleid.com"
         relay_belegt = bool(auth_list) and relay_dom_ok and (
@@ -2225,7 +2287,7 @@ def header_pruefung(mail):
         relay = relay_belegt
     else:
         ref = vd
-        relay = False
+        relay = apple_beleg = False
         if dmarc_from and vd and dmarc_from != vd:
             warn.append(f"Absenderdomain ({vd}) weicht von DMARC-Header ({dmarc_from}) ab")
 
@@ -2261,6 +2323,8 @@ def header_pruefung(mail):
         "dkim_pass_domains": sorted(set(gut)),
         "dkim_eintraege": dkim_eintraege,
         "urteil": "auffaellig" if warn else "ok",
+        # absender: Absenderdomain von iCloud belegt. apple-relay: nur der Anbieter hinter der Relay-Adresse.
+        "beleg": "apple-relay" if apple_beleg else "absender",
         "warnungen": warn,
     }
 
@@ -2268,7 +2332,7 @@ def header_pruefung(mail):
 def oneclick_dkim_ok(mail, echt=None):
     """Prüft nach RFC 8058, ob genau die erfolgreiche DKIM-Signatur List-Unsubscribe und List-Unsubscribe-Post signiert."""
     echt = echt or header_pruefung(mail)
-    if echt.get("urteil") != "ok":
+    if not echtheit_voll(echt):
         return False
     if any(sum(k.lower() == name for k, _ in mail.raw_items()) != 1
            for name in ("list-unsubscribe", "list-unsubscribe-post")):
@@ -2570,6 +2634,8 @@ def cmd_lesen(a, z):
         echt = header_pruefung(mail)
         if echt["urteil"] != "ok":
             raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + ". Anhänge nicht exportiert.")
+        if not echtheit_voll(echt):
+            raise Stopp("Absenderdomain nur über Apples Relay belegt. Anhänge nicht exportiert.")
         verlauf = lade(z / "Verlauf.json", {})
         _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val_lesen, a.uid, sha(roh))
         if v and (v.get("entscheidung") != "behalten" or v.get("anhaenge_status") == "gesperrt"):
@@ -2716,8 +2782,8 @@ def cmd_entscheiden(a, z):
             }
             if n["entscheidung"] == "behalten" and e["anhaenge"]:
                 # Auffällige Mails: Anhänge nicht anfassen, nur melden
-                verlauf[e_iid]["anhaenge_status"] = "offen" if e["echtheit"]["urteil"] == "ok" else "gesperrt"
-            if e["echtheit"]["urteil"] == "ok" and e["echtheit"]["originaldomain"]:
+                verlauf[e_iid]["anhaenge_status"] = "offen" if echtheit_voll(e["echtheit"]) else "gesperrt"
+            if echtheit_voll(e["echtheit"]) and e["echtheit"]["originaldomain"]:
                 r = lern.setdefault(e["echtheit"]["originaldomain"], {"behalten": 0, "aussortieren": 0, "arten": {}})
                 r[n["entscheidung"]] += 1
                 r["arten"][n["art"]] = r["arten"].get(n["art"], 0) + 1
@@ -2810,13 +2876,13 @@ def cmd_korrigieren(a, z):
             "status": "offen" if a.entscheidung == "aussortieren" else "bleibt",
         }
         if a.entscheidung == "behalten" and inhalt["anhaenge"]:
-            neu_v["anhaenge_status"] = "offen" if echt["urteil"] == "ok" else "gesperrt"
+            neu_v["anhaenge_status"] = "offen" if echtheit_voll(echt) else "gesperrt"
         elif a.entscheidung == "aussortieren":
             neu_v.pop("anhaenge_status", None)
         if alt_k and alt_k != iid and alt_k in verlauf:
             del verlauf[alt_k]
         verlauf[iid] = neu_v
-        if echt["urteil"] == "ok" and echt["originaldomain"]:
+        if echtheit_voll(echt) and echt["originaldomain"]:
             _lernregel_anpassen(lern, echt["originaldomain"], a.entscheidung, a.art, alt_ent, alt_art, a.grund)
         schreibe(z / "Verlauf.json", verlauf)
         schreibe(z / "Lernregeln.json", lern)
@@ -2941,6 +3007,8 @@ def cmd_anhaenge(a, z):
         echt = header_pruefung(mail)
         if echt["urteil"] != "ok":
             raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + f". Anhänge nicht anfassen, {NUTZER} melden.")
+        if not echtheit_voll(echt):
+            raise Stopp(f"Absenderdomain nur über Apples Relay belegt. Anhänge nicht anfassen, {NUTZER} melden.")
         verlauf, journal = lade(z / "Verlauf.json", {}), lade(z / "AnhangJournal.json", {})
         _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h_mail)
         if not v or v.get("entscheidung") != "behalten":
@@ -3939,13 +4007,13 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
                 neu_e["quellalarm"] = alarm
                 neu_e["status_grund"] = alarm["meldung"]
             if inhalt_ret["anhaenge"]:
-                neu_e["anhaenge_status"] = "offen" if echt_ret["urteil"] == "ok" else "gesperrt"
+                neu_e["anhaenge_status"] = "offen" if echtheit_voll(echt_ret) else "gesperrt"
             if alt_k and alt_k != neu_iid and alt_k in verlauf:
                 del verlauf[alt_k]
             verlauf[neu_iid] = neu_e
             schreibe(z / "Verlauf.json", verlauf)
             _verbrauche_freigabe(z, a.freigabe)
-            if echt_ret["urteil"] == "ok" and echt_ret["originaldomain"]:
+            if echtheit_voll(echt_ret) and echt_ret["originaldomain"]:
                 lern = lade(z / "Lernregeln.json", {})
                 _lernregel_anpassen(lern, echt_ret["originaldomain"], "behalten", neu_e.get("art", "sonstiges"),
                                    alt.get("entscheidung"), alt.get("art"), grund_text)
@@ -4175,6 +4243,9 @@ def cmd_abmelden(a, z):
                 raise Stopp(f"{e['name']} ist von {NUTZER} ausgenommen. Keine Abmeldung.")
         if echt["urteil"] != "ok":
             raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + ". Keine Abmeldung, keine Links öffnen.")
+        if not echtheit_voll(echt):
+            raise Stopp("Über „Mit Apple anmelden“ zugestellt, Absenderdomain nicht belegt. Keine Abmeldung über das "
+                        "Programm. Die Weiterleitung lässt sich in den Einstellungen des Apple-Accounts abschalten.")
         if not ziel:
             raise Stopp("Der Absender bietet keine One-Click-Abmeldung an. Abmeldelink der Mail im Browser nutzen, "
                         "danach mit abmeldung-eintragen festhalten.")
