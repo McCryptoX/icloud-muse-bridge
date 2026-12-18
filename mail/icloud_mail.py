@@ -42,8 +42,13 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.22"
-AENDERUNGEN = """2026-12-18.22
+VERSION = "2026-12-18.23"
+AENDERUNGEN = """2026-12-18.23
+  icloud.com und Subdomains der Relay-Domains belegen als Apples Transport keine kodierte
+  Ursprungsdomain. Verlaufseinträge eines anderen Kontos zählen auch in entscheiden, lesen,
+  anhaenge, retten und zurueckholen nicht als eigene. entscheiden lässt abgeschlossene Mails
+  (verschoben, zurückgelegt, gerettet, zurückgeholt) und den Anhangsstand bei gleicher Entscheidung.
+2026-12-18.22
   Relay-Adresse mit kodierter Ursprungsdomain: Apples eigene Relay-Nachweise belegen diese Domain
   nicht. korrigieren nur für eine schon entschiedene Mail desselben Kontos, optional --sha256.
   UID-Index und bekannte Einträge an das Konto gebunden. Wiederholtes entscheiden ändert nichts und
@@ -1828,6 +1833,14 @@ def passt(a, b):
     return bool(a and b) and (a == b or a.endswith("." + b) or b.endswith("." + a))
 
 
+def _apple_transport(d):
+    """Domains, unter denen Apple selbst weiterleitet (Hide My Email, Relay), samt Subdomains.
+
+    Ihre Nachweise belegen nur den Transport, nie eine in der Relay-Adresse kodierte Ursprungsdomain."""
+    d = (d or "").strip("[](). ").lower()
+    return any(d == t or d.endswith("." + t) for t in ("icloud.com", "privaterelay.appleid.com"))
+
+
 def _ist_apple_host(h):
     h = (h or "").strip("[](). ").lower()
     return any(h == d or h.endswith("." + d) for d in APPLE_AUTH_HOSTS)
@@ -2321,7 +2334,7 @@ def header_pruefung(mail):
         # Apples eigene Relay-Nachweise belegen nur den Transport, nie die kodierte Ursprungsdomain,
         # auch nicht als übergeordnete Domain (etwa icloud.com über private.icloud.com).
         herkunft_belegt = not relay_claim or any(
-            passt(d, relay_claim) and d not in _APPLE_RELAYS
+            passt(d, relay_claim) and not _apple_transport(d)
             for d in gut + spf_pass_doms + ([dmarc_from] if dmarc == "pass" else []))
         apple_beleg = not herkunft_belegt and bool(auth_list) and _apple_relay_beleg(mail, auth_list)
         if not herkunft_belegt and not apple_beleg:
@@ -2689,6 +2702,7 @@ def cmd_lesen(a, z):
             raise Stopp("Echtheit nicht belegt. Anhänge nicht exportiert.")
         verlauf = lade(z / "Verlauf.json", {})
         _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val_lesen, a.uid, sha(roh))
+        v = _eigener_eintrag(v)
         if v and (v.get("entscheidung") != "behalten" or v.get("anhaenge_status") == "gesperrt"):
             raise Stopp("Anhänge dieser Mail sind gesperrt oder nicht zum Behalten entschieden.")
         ziel = Path(a.anhaenge)
@@ -2787,6 +2801,11 @@ def cmd_entscheiden(a, z):
             if alt_v and alt_v.get("transfer") is not None:
                 probleme.append(f"{kurz}: Transfer ungeklärt, beide Ordner prüfen")
                 continue
+            # Ein Eintrag eines anderen Kontos zählt nicht als frühere Entscheidung dieses Kontos.
+            alt_v = _eigener_eintrag(alt_v)
+            if alt_v and alt_v.get("status") in ("verschoben", "zurueckgelegt", "gerettet", "zurueckgeholt"):
+                probleme.append(f"{kurz}: bereits abgeschlossen ({alt_v['status']}), nicht neu entschieden")
+                continue
             if alt_v and alt_v.get("entscheidung") == "behalten" and n.get("entscheidung") == "aussortieren":
                 probleme.append(f"{kurz}: bereits mit 'behalten' entschieden – zum Ändern sperrt entsch.")
                 continue
@@ -2841,6 +2860,12 @@ def cmd_entscheiden(a, z):
             if n["entscheidung"] == "behalten" and e["anhaenge"]:
                 # Auffällige Mails: Anhänge nicht anfassen, nur melden
                 verlauf[e_iid]["anhaenge_status"] = "offen" if anhaenge_erlaubt(e["echtheit"]) else "gesperrt"
+                if (alt_v and alt_v.get("entscheidung") == "behalten" and anhaenge_erlaubt(e["echtheit"])
+                        and alt_v.get("anhaenge_status") in ("offen", "fertig")):
+                    # Nur die Art ändert sich: Stand der Anhänge bleibt.
+                    verlauf[e_iid]["anhaenge_status"] = alt_v["anhaenge_status"]
+                    if "anhaenge" in alt_v:
+                        verlauf[e_iid]["anhaenge"] = alt_v["anhaenge"]
             if echtheit_voll(e["echtheit"]) and e["echtheit"]["originaldomain"]:
                 if alt_v and alt_v.get("entscheidung"):
                     # Frühere Entscheidung derselben Mail ersetzen, nicht zusätzlich zählen.
@@ -3085,6 +3110,7 @@ def cmd_anhaenge(a, z):
             raise Stopp(f"Echtheit nicht belegt. Anhänge nicht anfassen, {NUTZER} melden.")
         verlauf, journal = lade(z / "Verlauf.json", {}), lade(z / "AnhangJournal.json", {})
         _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h_mail)
+        v = _eigener_eintrag(v)
         if not v or v.get("entscheidung") != "behalten":
             raise Stopp("Anhänge nur für entschiedene Mails („behalten“) bereitlegen. Aktueller Stand/UID weicht ab.")
         if v.get("ordner") and v.get("uid") is not None and (v["ordner"] != a.ordner or v["uid"] != a.uid or v.get("uidvalidity") != val):
@@ -4087,14 +4113,14 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
         if status == "verschoben":
             verlauf = lade(z / "Verlauf.json", {})
             alt_k, alt = verlauf_nach_instanz_oder_hash(verlauf, quell_real, val, a.uid, h)
-            alt = alt or {"sha256": h, "von": kopf(mail, "From"), "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")), "art": "sonstiges"}
+            alt = _eigener_eintrag(alt) or {"sha256": h, "von": kopf(mail, "From"), "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")), "art": "sonstiges"}
             neu_val = z_info[0] if z_info else val
             neu_uid = z_info[1] if z_info else a.uid
             neu_iid = instanz_id("INBOX", neu_val, neu_uid, h)
             echt_ret = header_pruefung(mail)
             inhalt_ret = zerlege(roh)[1]
             alarm = info_move.get("quellalarm")
-            neu_e = {**alt, "sha256": h, "ordner": "INBOX", "uidvalidity": neu_val, "uid": neu_uid,
+            neu_e = {**alt, "konto_hash": _konto_hash(), "sha256": h, "ordner": "INBOX", "uidvalidity": neu_val, "uid": neu_uid,
                      "entscheidung": "behalten", "status": ziel_status, "grund": grund_text, "status_utc": jetzt()}
             if alarm:
                 neu_e["quellalarm"] = alarm

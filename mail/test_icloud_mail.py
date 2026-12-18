@@ -395,6 +395,44 @@ class Test(MailTestBasis):
         self.assertEqual(json.loads((self.z / "Verlauf.json").read_text()), verlauf)
         self.assertEqual(json.loads((self.z / "Lernregeln.json").read_text()), lern)
 
+    def test_entscheiden_laesst_abgeschlossene_und_fertige_staende(self):
+        # Prüfbericht Release 5, B3.
+        datei, p = self._arbeitskopie()
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 0, self.aus)
+        e = self.liste()[0]
+        self.assertEqual(self.entscheide((e, "behalten", "vertrag")), 0, self.aus)
+        v = next(iter(json.loads((self.z / "Verlauf.json").read_text()).values()))
+        self.assertEqual((v["art"], v["anhaenge_status"]), ("vertrag", "fertig"))
+        self.assertTrue(v["anhaenge"])
+        # Verschobene Mail: dieselbe Entscheidung aus einer alten Prüfliste setzt nichts zurück.
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        k = next(iter(verlauf))
+        verlauf[k].update(entscheidung="aussortieren", art="werbung", status="verschoben",
+                          ziel_ordner="Gefiltert", ziel_uid=99)
+        m.schreibe(self.z / "Verlauf.json", verlauf)
+        self.assertEqual(self.entscheide((e, "aussortieren", "werbung")), 1, self.aus)
+        self.assertIn("bereits abgeschlossen (verschoben)", self.aus)
+        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text()), verlauf)
+
+    def test_entscheiden_behandelt_eintrag_eines_anderen_kontos_nicht_als_eigenen(self):
+        # Prüfbericht Release 5, B2.
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Rechnung A"))
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
+        with mock.patch.object(m, "KONTO", "anderes@example.invalid"):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            e = self.liste()[0]
+            self.assertEqual(self.entscheide((e, "behalten", "rechnung")), 0, self.aus)
+            self.assertNotIn("schon genauso entschieden", self.aus)
+            v = json.loads((self.z / "Verlauf.json").read_text())[e["instanz_id"]]
+            self.assertEqual(v["konto_hash"], m._konto_hash())
+        # Ein offener Transfer des anderen Kontos wird nie überschrieben.
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf[e["instanz_id"]]["transfer"] = {"phase": "vor_move"}
+        m.schreibe(self.z / "Verlauf.json", verlauf)
+        self.assertEqual(self.entscheide((e, "behalten", "vertrag")), 1, self.aus)
+        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text()), verlauf)
+
     def test_journalfehler_behaelt_arbeitskopie(self):
         datei, p = self._arbeitskopie()
         with mock.patch.object(m, "schreibe", side_effect=OSError("Abbruch")):
@@ -3498,6 +3536,49 @@ class TestAppleRelayBeleg(unittest.TestCase):
                         e = m.header_pruefung(self.neue_domain(self.kopf(von=von, **abw), ziel=ziel))
                         self.assertEqual((e["urteil"], e["beleg"]), ("auffaellig", "keiner"), e)
                         self.assertFalse(m.anhaenge_erlaubt(e) or m.echtheit_voll(e))
+
+    @staticmethod
+    def nachweise_unter(mail, domain):
+        """Alle Echtheitsnachweise (DMARC, DKIM, SPF, Signatur) unter einer anderen Domain, From und To bleiben."""
+        zeilen = []
+        for k, v in mail.raw_items():
+            z = f"{k}: {v}"
+            if k.lower() in ("authentication-results", "dkim-signature", "received-spf", "return-path"):
+                z = z.replace("privaterelay.appleid.com", domain)
+            zeilen.append(z)
+        return email.message_from_bytes("\r\n".join(zeilen).encode(), policy=email.policy.default)
+
+    def test_apples_transportdomains_belegen_keine_kodierte_ursprungsdomain(self):
+        # Prüfbericht Release 5, B1: icloud.com und Subdomains der Relays sind Apples Transport.
+        faelle = {
+            "Hide My Email, Ursprung icloud.com": (
+                "support_at_icloud_com_abc123xyz9@icloud.com", "icloud.com", ("other@example.invalid",)),
+            "Hide My Email, Ursprung Subdomain": (
+                "support_at_foo_icloud_com_abc123xyz9@icloud.com", "icloud.com", ("abc123xyz9@icloud.com",)),
+            "private.icloud.com, Nachweis Subdomain": (
+                "x_at_icloud_com_abc123xyz9@private.icloud.com", "bounce.private.icloud.com",
+                ("abc123xyz9@private.icloud.com",)),
+            "privaterelay, Nachweis Subdomain": (
+                "x_at_privaterelay_appleid_com_abc123xyz9@privaterelay.appleid.com", "sub.privaterelay.appleid.com",
+                ("abc123xyz9@privaterelay.appleid.com",)),
+            "private.icloud.com, Nachweis icloud.com": (
+                "x_at_mail_icloud_com_abc123xyz9@private.icloud.com", "icloud.com",
+                ("abc123xyz9@private.icloud.com",)),
+        }
+        for name, (von, domain, an) in faelle.items():
+            with self.subTest(name):
+                mail = self.nachweise_unter(self.kopf(von=von, an=an, dmarc_from="privaterelay.appleid.com",
+                                                      mailfrom="b@privaterelay.appleid.com"), domain)
+                e = m.header_pruefung(mail)
+                self.assertFalse(m.echtheit_voll(e), (name, e))
+                self.assertNotEqual(e["beleg"], "absender", (name, e))
+                self.assertFalse(m.oneclick_dkim_ok(mail, e), name)
+        # Gegenprobe: Hide My Email mit eigener Signatur des Absenders bleibt belegt.
+        mail = self.nachweise_unter(self.kopf(von="news_at_shop_test_abc123xyz9@icloud.com", an=("abc123xyz9@icloud.com",),
+                                              dmarc_from="privaterelay.appleid.com", mailfrom="b@privaterelay.appleid.com"),
+                                    "shop.test")
+        e = m.header_pruefung(mail)
+        self.assertEqual((e["urteil"], e["beleg"], e["originaldomain"]), ("ok", "absender", "shop.test"), e)
 
     def test_hide_my_email_auch_mit_stimmigen_ergebnissen_ohne_beleg(self):
         # Hide My Email liegt unter icloud.com. Dorthin darf jeder schreiben, auch wenn alles zusammenpasst.

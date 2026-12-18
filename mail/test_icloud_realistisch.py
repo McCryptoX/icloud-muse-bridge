@@ -1374,6 +1374,7 @@ class TestM2RettenZurueckholenFlagged(_TestMixIn):
         verlauf = json.loads((self.z / "Verlauf.json").read_text())
         v = next(iter(verlauf.values()))
         self.assertEqual((v["ordner"], v["entscheidung"], v["status"]), ("INBOX", "behalten", "gerettet"))
+        self.assertEqual(v["konto_hash"], m._konto_hash())
         self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
 
         # Zurückholen aus Gefiltert mit \Flagged
