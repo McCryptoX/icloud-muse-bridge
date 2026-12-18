@@ -3424,5 +3424,106 @@ class TestAppleRelayBeleg(unittest.TestCase):
 
 
 
+class TestAppleRelayAnhaenge(MailTestBasis):
+    """Anhänge über Apples Relay: bereitlegen erlaubt, Lernregel weiter gesperrt. Auffälliges bleibt gesperrt."""
+
+    @staticmethod
+    def roh(domain="privaterelay.appleid.com", anhang="Beleg.pdf", **abw):
+        kopf = TestAppleRelayBeleg.neue_domain(TestAppleRelayBeleg.kopf(**abw), ziel=domain)
+        datum = email.utils.format_datetime(dt.datetime.now(dt.timezone.utc))
+        zeilen = [f"{k}: {datum if k.lower() == 'date' else v}" for k, v in kopf.raw_items()]
+        zeilen += [f"Message-ID: <relay-{hashlib.md5((domain + anhang).encode()).hexdigest()}@mail.test>",
+                   "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="B"', "",
+                   "--B", "Content-Type: text/plain; charset=utf-8", "", "Hallo",
+                   "--B", "Content-Type: application/pdf",
+                   f'Content-Disposition: attachment; filename="{anhang}"',
+                   "Content-Transfer-Encoding: base64", "", "JVBERi0xLjQ=", "--B--", ""]
+        return "\r\n".join(zeilen).encode()
+
+    def behalten(self, roh):
+        self.start()
+        self.s.neu("INBOX", roh)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e = self.liste()[0]
+        self.assertEqual(self.entscheide((e, "behalten", "rechnung")), 0, self.aus)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        return e, next(iter(verlauf.values()))
+
+    def test_relay_anhaenge_fuer_beide_domains(self):
+        for domain in ("privaterelay.appleid.com", "private.icloud.com"):
+            with self.subTest(domain):
+                e, v = self.behalten(self.roh(domain))
+                self.assertEqual((e["echtheit"]["urteil"], e["echtheit"]["beleg"]), ("ok", "apple-relay"), e["echtheit"])
+                self.assertEqual(v["anhaenge_status"], "offen")
+                self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1, "--anhaenge", self.z / "out"), 0, self.aus)
+                self.assertIn("Anhang gespeichert", self.aus)
+                self.assertIn("Über Apple-Relay, Absenderdomain nicht belegt", self.aus)
+                self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0, self.aus)
+                self.assertIn("Beleg.pdf", self.aus)
+                self.assertIn("Über Apple-Relay, Absenderdomain nicht belegt", self.aus)
+                self.assertEqual(self.lauf("anhaenge-offen"), 0, self.aus)
+                self.assertIn("1 Mails mit offenen Anhängen", self.aus)
+                # Keine Lernregel für die nicht belegte Absenderdomain
+                lern = json.loads((self.z / "Lernregeln.json").read_text()) if (self.z / "Lernregeln.json").exists() else {}
+                self.assertEqual(lern, {})
+                self.doCleanups()
+
+    def test_auffaellige_anhaenge_bleiben_gesperrt(self):
+        faelle = {
+            "Hide My Email unter icloud.com": self.roh("icloud.com"),
+            "To unter der alten Domain": TestAppleRelayBeleg.neue_domain(
+                email.message_from_bytes(self.roh("private.icloud.com"), policy=email.policy.default),
+                ziel="private.icloud.com").as_bytes().replace(b"To: abc123xyz9@private.icloud.com",
+                                                              b"To: abc123xyz9@privaterelay.appleid.com"),
+            "DMARC für fremde Domain": self.roh("private.icloud.com", dmarc_from="other.test"),
+            "fremde Relay-Kennung": self.roh(an=("zzz999yyy8@privaterelay.appleid.com",)),
+            "gewöhnliche Mail mit dmarc=fail": mail("Bank <a@bank.test>", "Phishing", anhang="evil.pdf", auth="dmarc=fail"),
+        }
+        for name, roh in faelle.items():
+            with self.subTest(name):
+                e, v = self.behalten(roh)
+                self.assertEqual(e["echtheit"]["urteil"], "auffaellig", (name, e["echtheit"]))
+                self.assertEqual(v["anhaenge_status"], "gesperrt")
+                self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1, "--anhaenge", self.z / "out"), 1)
+                self.assertNotIn("Anhang gespeichert", self.aus)
+                self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
+                self.assertFalse((self.z / "anhaenge").exists() and any((self.z / "anhaenge").rglob("*.pdf")))
+                self.doCleanups()
+
+    def test_frueher_gesperrte_relay_anhaenge_per_korrigieren_freigeben(self):
+        # Vor .21 entschiedene Relay-Mails stehen mit „gesperrt“ im Verlauf. Erneutes „behalten“ bewertet neu.
+        self.behalten(self.roh("private.icloud.com"))
+        pfad = self.z / "Verlauf.json"
+        verlauf = json.loads(pfad.read_text())
+        for v in verlauf.values():
+            v["anhaenge_status"] = "gesperrt"
+        pfad.write_text(json.dumps(verlauf))
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 1, "--entscheidung", "behalten",
+                                   "--art", "rechnung", "--grund", "Anhang sichern"), 0, self.aus)
+        self.assertEqual(next(iter(json.loads(pfad.read_text()).values()))["anhaenge_status"], "offen")
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0, self.aus)
+        lern = json.loads((self.z / "Lernregeln.json").read_text()) if (self.z / "Lernregeln.json").exists() else {}
+        self.assertEqual(lern, {})
+
+    def test_unbekannter_beleg_sperrt_anhaenge(self):
+        # Zweite Sperre hinter „urteil ok“: Nur bekannte Belege geben Anhänge frei.
+        echt = m.header_pruefung
+        self.behalten(self.roh())
+        with mock.patch.object(m, "header_pruefung", lambda mail: {**echt(mail), "beleg": "unbekannt"}):
+            self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1, "--anhaenge", self.z / "out"), 1)
+            self.assertNotIn("Anhang gespeichert", self.aus)
+            self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
+            self.assertIn("Echtheit nicht belegt", self.aus)
+
+    def test_anhaenge_erlaubt(self):
+        self.assertTrue(m.anhaenge_erlaubt({"urteil": "ok", "beleg": "absender"}))
+        self.assertTrue(m.anhaenge_erlaubt({"urteil": "ok", "beleg": "apple-relay"}))
+        self.assertFalse(m.anhaenge_erlaubt({"urteil": "auffaellig", "beleg": "absender"}))
+        self.assertFalse(m.anhaenge_erlaubt({"urteil": "auffaellig", "beleg": "apple-relay"}))
+        self.assertFalse(m.anhaenge_erlaubt({"urteil": "ok"}))
+        self.assertFalse(m.anhaenge_erlaubt({"urteil": "ok", "beleg": "sonstwas"}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

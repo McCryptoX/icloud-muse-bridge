@@ -42,8 +42,12 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.20"
-AENDERUNGEN = """2026-12-18.20
+VERSION = "2026-12-18.21"
+AENDERUNGEN = """2026-12-18.21
+  Anhänge von Mails mit Beleg "apple-relay" dürfen wie bei "absender" bereitgelegt werden
+  (Wunsch des Nutzers). Lernregeln und Abmeldung über das Programm bleiben bei "apple-relay"
+  gesperrt. Auffällige Mails, auch Hide My Email unter icloud.com, bleiben ganz gesperrt.
+2026-12-18.20
   „Mit Apple anmelden“ auch unter der neuen Relay-Domain private.icloud.com (Nachfolger von
   privaterelay.appleid.com). Gleiche Bedingungen für den Beleg "apple-relay". Hide My Email bleibt
   unter icloud.com und erhält diesen Beleg weiterhin nie.
@@ -2229,8 +2233,17 @@ def _apple_relay_beleg(mail, auth):
 
 
 def echtheit_voll(echt):
-    """Echt und Absenderdomain selbst belegt. Nur dann Anhänge, Lernregeln und Abmeldung."""
+    """Echt und Absenderdomain selbst belegt. Nur dann Lernregeln und Abmeldung."""
     return echt.get("urteil") == "ok" and echt.get("beleg") == "absender"
+
+
+def anhaenge_erlaubt(echt):
+    """Anhänge nur bei echten Mails: Absenderdomain belegt oder über Apples Relay („Mit Apple anmelden“)."""
+    return echt.get("urteil") == "ok" and echt.get("beleg") in ("absender", "apple-relay")
+
+
+def _relay_hinweis(echt):
+    return "Über Apple-Relay, Absenderdomain nicht belegt." if echt.get("beleg") == "apple-relay" else ""
 
 
 def header_pruefung(mail):
@@ -2644,8 +2657,8 @@ def cmd_lesen(a, z):
         echt = header_pruefung(mail)
         if echt["urteil"] != "ok":
             raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + ". Anhänge nicht exportiert.")
-        if not echtheit_voll(echt):
-            raise Stopp("Absenderdomain nur über Apples Relay belegt. Anhänge nicht exportiert.")
+        if not anhaenge_erlaubt(echt):
+            raise Stopp("Echtheit nicht belegt. Anhänge nicht exportiert.")
         verlauf = lade(z / "Verlauf.json", {})
         _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val_lesen, a.uid, sha(roh))
         if v and (v.get("entscheidung") != "behalten" or v.get("anhaenge_status") == "gesperrt"):
@@ -2659,6 +2672,8 @@ def cmd_lesen(a, z):
                 raise Stopp("Beschädigter Anhang wird nicht exportiert.")
             p, _ = _schreibe_exklusiv(ziel, _sicherer_name(name), daten)
             print(f"Anhang gespeichert: {p} ({len(daten)} Bytes, SHA-256 {sha(daten)})")
+        if _relay_hinweis(echt):
+            print("Hinweis: " + _relay_hinweis(echt) + f" Im Bericht an {NUTZER} so vermerken.")
 
 
 MONATE = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
@@ -2792,7 +2807,7 @@ def cmd_entscheiden(a, z):
             }
             if n["entscheidung"] == "behalten" and e["anhaenge"]:
                 # Auffällige Mails: Anhänge nicht anfassen, nur melden
-                verlauf[e_iid]["anhaenge_status"] = "offen" if echtheit_voll(e["echtheit"]) else "gesperrt"
+                verlauf[e_iid]["anhaenge_status"] = "offen" if anhaenge_erlaubt(e["echtheit"]) else "gesperrt"
             if echtheit_voll(e["echtheit"]) and e["echtheit"]["originaldomain"]:
                 r = lern.setdefault(e["echtheit"]["originaldomain"], {"behalten": 0, "aussortieren": 0, "arten": {}})
                 r[n["entscheidung"]] += 1
@@ -2886,7 +2901,7 @@ def cmd_korrigieren(a, z):
             "status": "offen" if a.entscheidung == "aussortieren" else "bleibt",
         }
         if a.entscheidung == "behalten" and inhalt["anhaenge"]:
-            neu_v["anhaenge_status"] = "offen" if echtheit_voll(echt) else "gesperrt"
+            neu_v["anhaenge_status"] = "offen" if anhaenge_erlaubt(echt) else "gesperrt"
         elif a.entscheidung == "aussortieren":
             neu_v.pop("anhaenge_status", None)
         if alt_k and alt_k != iid and alt_k in verlauf:
@@ -3017,8 +3032,8 @@ def cmd_anhaenge(a, z):
         echt = header_pruefung(mail)
         if echt["urteil"] != "ok":
             raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + f". Anhänge nicht anfassen, {NUTZER} melden.")
-        if not echtheit_voll(echt):
-            raise Stopp(f"Absenderdomain nur über Apples Relay belegt. Anhänge nicht anfassen, {NUTZER} melden.")
+        if not anhaenge_erlaubt(echt):
+            raise Stopp(f"Echtheit nicht belegt. Anhänge nicht anfassen, {NUTZER} melden.")
         verlauf, journal = lade(z / "Verlauf.json", {}), lade(z / "AnhangJournal.json", {})
         _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h_mail)
         if not v or v.get("entscheidung") != "behalten":
@@ -3090,6 +3105,8 @@ def cmd_anhaenge(a, z):
         schreibe(z / "AnhangJournal.json", journal)
         schreibe(z / "Verlauf.json", verlauf)
     print(json.dumps(erg, ensure_ascii=False, indent=1))
+    if _relay_hinweis(echt):
+        print("Hinweis: " + _relay_hinweis(echt) + f" Im Bericht an {NUTZER} so vermerken.")
     if bestand is None:
         print("Hinweis: ohne --bestand wurde nur gegen das eigene Journal geprüft, nicht gegen ganz Dropbox.")
 
@@ -4017,7 +4034,7 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
                 neu_e["quellalarm"] = alarm
                 neu_e["status_grund"] = alarm["meldung"]
             if inhalt_ret["anhaenge"]:
-                neu_e["anhaenge_status"] = "offen" if echtheit_voll(echt_ret) else "gesperrt"
+                neu_e["anhaenge_status"] = "offen" if anhaenge_erlaubt(echt_ret) else "gesperrt"
             if alt_k and alt_k != neu_iid and alt_k in verlauf:
                 del verlauf[alt_k]
             verlauf[neu_iid] = neu_e
