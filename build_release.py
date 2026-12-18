@@ -8,6 +8,9 @@ Ergebnis in dist/:
   SHA256SUMS   (Prüfsummen der ZIPs, Format von sha256sum)
   INHALT.txt   (Prüfsummen jeder Datei je Paket)
 
+Gleichlauf: Der Zugangs- und Verschlüsselungsteil steht in Mail und Kalender je einmal.
+Weicht er außer an den in GLEICHLAUF_ERLAUBT genannten Zeilen ab, bricht der Build ab.
+
 Private Sperrwörter: Liegt ~/.config/icloud-muse-bridge/sperrwoerter.txt vor
 (ein Wort pro Zeile, z. B. eigener Name, Domain, Ort), bricht der Build ab,
 sobald eines davon in einer Projektdatei vorkommt. Die Liste selbst gehört
@@ -15,6 +18,7 @@ nicht ins Repository.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import os
 import re
@@ -42,6 +46,41 @@ WEITERE = ("README.md", "MUSE-START.md", "SECURITY.md", "LICENSE", ".gitignore",
            ".github/workflows/test.yml")
 
 
+# Den Zugangs- und Verschlüsselungsteil gibt es in Mail und Kalender je einmal, weil beide Pakete
+# getrennt installiert werden. Er muss bis auf diese Zeilen gleich bleiben, sonst bricht der Bau ab.
+GLEICHLAUF = ("# ---------- App-Passwort verschlüsselt ablegen", "def _maskiert(")
+GLEICHLAUF_ERLAUBT = {
+    ("mail", '    if os.environ.get("ICLOUD_MAIL_TESTMODUS") == "1":'),
+    ("kalender", "    if False:"),
+    ("mail", '                or set(daten) != {"format", "apple_id", "app_kennwort_verschluesselt"}'),
+    ("kalender", '                or set(daten) != {"format", "benutzername", "app_kennwort_verschluesselt"}'),
+    ("mail", '                or not _nutzer_gueltig(daten["apple_id"])):'),
+    ("kalender", '                or not _nutzer_gueltig(daten["benutzername"])):'),
+    ("mail", '        nutzer = daten["apple_id"]'),
+    ("kalender", '        nutzer = daten["benutzername"]'),
+}
+
+
+def gleichlauf_pruefen() -> None:
+    teile = {}
+    for name, datei in (("mail", "mail/icloud_mail.py"), ("kalender", "kalender/icloud_kalender.py")):
+        text = lesen(ROOT / datei).decode("utf-8")
+        anfang, ende = text.find(GLEICHLAUF[0]), text.find(GLEICHLAUF[1])
+        if anfang < 0 or ende < anfang or text.count(GLEICHLAUF[0]) != 1:
+            sys.exit(f"ABBRUCH: Zugangsteil in {datei} nicht eindeutig gefunden.")
+        teile[name] = text[anfang:ende].splitlines()
+    abweichungen = {("mail" if z[0] == "-" else "kalender", z[1:])
+                    for z in difflib.unified_diff(teile["mail"], teile["kalender"], n=0, lineterm="")
+                    if z[:1] in "+-" and not z.startswith(("+++", "---"))}
+    if abweichungen != GLEICHLAUF_ERLAUBT:
+        neu = sorted(abweichungen - GLEICHLAUF_ERLAUBT)
+        fehlt = sorted(GLEICHLAUF_ERLAUBT - abweichungen)
+        sys.exit("ABBRUCH: Zugangsteil von Mail und Kalender läuft auseinander.\n"
+                 + "".join(f"  nur in {o}: {z.strip()}\n" for o, z in neu)
+                 + "".join(f"  erwartete Abweichung fehlt ({o}): {z.strip()}\n" for o, z in fehlt)
+                 + "Beide Dateien gleich ändern oder GLEICHLAUF_ERLAUBT bewusst anpassen.")
+
+
 def sha(daten: bytes) -> str:
     return hashlib.sha256(daten).hexdigest()
 
@@ -67,6 +106,7 @@ def pruefen(name: str, daten: bytes, woerter: list[str]) -> None:
 
 
 def main() -> int:
+    gleichlauf_pruefen()
     woerter = sperrwoerter()
     for name in WEITERE:
         pruefen(name, lesen(ROOT / name), woerter)
@@ -93,6 +133,7 @@ def main() -> int:
         print(f"{ziel.name}: {len(dateien)} Dateien, Version {version}")
     (DIST / "SHA256SUMS").write_text("\n".join(summen) + "\n", encoding="utf-8")
     (DIST / "INHALT.txt").write_text("\n".join(inhalt) + "\n", encoding="utf-8")
+    print("Gleichlauf des Zugangsteils: Mail und Kalender gleich bis auf die erlaubten Zeilen.")
     print("Sperrwortprüfung:", f"{len(woerter)} Wörter, keine Treffer" if woerter
           else f"keine Liste unter {SPERRLISTE}")
     return 0
