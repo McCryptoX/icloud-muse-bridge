@@ -1914,7 +1914,8 @@ class TestEinrichtungDialog(_EinrichtungMixIn):
         self.assertEqual(self.speichern(zielordner="Ablage"), 0, self.aus)
         daten = json.loads((self.z / "einstellungen.json").read_text())
         self.assertNotIn("testordner", daten)
-        self.assertNotIn("fruehere_zielordner", daten)
+        # Frühere Zielordner werden auch ohne lokalen MOVE-Nachweis gemerkt (Prüfbericht Nr. 8).
+        self.assertEqual(daten["fruehere_zielordner"], ["Gefiltert", "Aussortiert"])
 
     def test_D4c_interne_schluessel_nicht_ueber_dialog(self):
         self.starten()
@@ -2278,7 +2279,7 @@ def _zip(ziel, dateien):
     return ziel
 
 
-class TestZugangEinlesen(unittest.TestCase):
+class _ZugangBasis(unittest.TestCase):
     KENNWORT = "wxyz-abcd-efgh-ijkl"
 
     def setUp(self):
@@ -2302,12 +2303,19 @@ class TestZugangEinlesen(unittest.TestCase):
         self.assertNotIn(self.KENNWORT.replace("-", ""), self.aus)
         return rc
 
+    def eingabe(self, adresse="a@example.invalid"):
+        p = self.upload / "a.json"
+        p.write_text(json.dumps({"apple_id": adresse, "app_kennwort": self.KENNWORT}))
+        return p
+
+
+class TestZugangEinlesen(_ZugangBasis):
     def test_Z1_mac_zip_wird_uebernommen_600_ohne_ausgabe(self):
         inhalt = json.dumps({"apple_id": "person@example.invalid", "app_kennwort": self.KENNWORT})
         datei = _zip(self.upload / "zugang.zip", {"zugang.json": inhalt, "__MACOSX/._zugang.json": "x",
                                                   ".DS_Store": "x"})
         self.assertEqual(self.lauf("zugang", "--einlesen", datei), 0, self.aus)
-        self.assertIn("gespeichert für p…@example.invalid", self.aus)
+        self.assertIn("gespeichert für p…@…", self.aus)
         pfad = self.z / "zugang.json"
         self.assertEqual(pfad.stat().st_mode & 0o777, 0o600)
         self.assertEqual(m.passwort(self.z), self.KENNWORT)
@@ -2345,6 +2353,140 @@ class TestZugangEinlesen(unittest.TestCase):
                 self.assertEqual(self.lauf("zugang", "--einlesen", datei), 1, self.aus)
                 self.assertIn("GESTOPPT", self.aus)
                 self.assertFalse((self.z / "zugang.json").exists())
+
+
+class TestPruefberichtUmzug(_EinrichtungMixIn):
+    """Regressionstests aus der externen Prüfung von .13 (Befunde 1, 2, 4, 5, 8)."""
+    def _ziel(self):
+        self.starten()
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.speichern(zielordner="Aussortiert"), 0, self.aus)
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        self.s.befehle.clear()
+
+    def test_P1_zielordner_im_lauf_ersetzt_stoppt(self):
+        self._ziel()
+        a, b, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung"), (b, "aussortieren", "werbung")), 0)
+        echt = m.verschiebe
+
+        def ersetzen(*args, **kw):
+            r = echt(*args, **kw)
+            if self.s.boxes["Aussortiert"].val != 777:
+                self.s.boxes["Aussortiert"] = Box(777)
+            return r
+        with mock.patch.object(m, "verschiebe", ersetzen):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertIn("ersetzt", self.aus)
+        self.assertFalse(self.s.boxes["Aussortiert"].mails)
+
+    def test_P1b_copyuid_mit_fremder_kennung_ist_unklar(self):
+        self._ziel()
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0)
+        echt = m._parse_copyuid
+        with mock.patch.object(m, "_parse_copyuid", lambda c: (lambda cu: cu and (cu[0] + 1, *cu[1:]))(echt(c))):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        self.assertIn("ersetzt", self.aus)
+        self.assertIn("Transfer unklar", self.aus)
+
+    def test_P2_zurueckholen_nicht_aus_systemordner(self):
+        self._ziel()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.s.boxes["Gefiltert"] = Box(777, [r"\Trash"])
+        uid = self.s.neu("Gefiltert", basis.mail("Shop <news@shop.test>", "A"))
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Gefiltert", "--uid", uid), 1, self.aus)
+        self.assertIn("Systemordner", self.aus)
+        self.assertFalse(self.moves())
+
+    def test_P4_abschluss_ohne_testmail_stoppt(self):
+        self._ziel()
+        echt = m.schreibe
+
+        def abbruch(p, d):
+            if p == self.protokoll and "umzug" not in d:
+                raise m.Stopp("Abbruch simuliert")
+            echt(p, d)
+        with mock.patch.object(m, "schreibe", abbruch):
+            self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertNotIn("testordner", m.lade(self.z / "einstellungen.json", {}))
+        # Unverändertes Postfach: Wiederaufnahme schließt ohne MOVE ab
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertFalse(self.moves())
+
+    def test_P4b_abschluss_mit_fehlender_testmail_stoppt(self):
+        self._ziel()
+        echt = m.schreibe
+
+        def abbruch(p, d):
+            if p == self.protokoll and "umzug" not in d:
+                raise m.Stopp("Abbruch simuliert")
+            echt(p, d)
+        with mock.patch.object(m, "schreibe", abbruch):
+            self.lauf("zielordner", "--umziehen")
+        self.s.boxes["Aussortiert"].mails.clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1, self.aus)
+        self.assertIn("nicht an der erwarteten Stelle", self.aus)
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 1, self.aus)
+
+    def test_P5_testmail_nicht_zurueckholbar(self):
+        self._ziel()
+        uid = next(iter(self.s.boxes["Gefiltert"].mails))
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Gefiltert", "--uid", uid), 1, self.aus)
+        self.assertIn("Testmail des MOVE-Nachweises", self.aus)
+        self.assertFalse(self.moves())
+
+    def test_P8_fruehere_ordner_auch_ohne_lokalen_nachweis(self):
+        self.starten(caps_move=True)
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.speichern(zielordner="Neu"), 0, self.aus)
+        uid = next(iter(self.s.boxes["Gefiltert"].mails))
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Gefiltert", "--uid", uid), 0, self.aus)
+
+
+class TestPruefberichtZugang(_ZugangBasis):
+    """Regressionstests aus der externen Prüfung von .13 (Befunde 3, 6, 9, 11, 12)."""
+    def test_Q3_passwort_in_adresse_abgelehnt(self):
+        for adresse in ("a@" + self.KENNWORT + ".invalid", "a@" + self.KENNWORT.replace("-", "") + ".invalid"):
+            with self.subTest(adresse):
+                self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe(adresse)), 1, self.aus)
+                self.assertFalse((self.z / "zugang.json").exists())
+
+    def test_Q3b_fremde_domain_wird_nicht_angezeigt(self):
+        self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe("anna@firma.invalid")), 0, self.aus)
+        self.assertNotIn("firma", self.aus)
+
+    def test_Q6_symlink_upload_abgelehnt(self):
+        q = self.eingabe()
+        link = self.upload / "link.json"
+        link.symlink_to(q)
+        self.assertEqual(self.lauf("zugang", "--einlesen", link), 1, self.aus)
+        self.assertFalse((self.z / "zugang.json").exists())
+
+    def test_Q9_ueberlange_adresse_abgelehnt(self):
+        self.assertEqual(self.lauf("zugang", "--einlesen", self.eingabe("a" * 4100 + "@example.invalid")), 1)
+        self.assertFalse((self.z / "zugang.json").exists())
+
+    def test_Q11_json_unter_macosx_zaehlt_mit(self):
+        daten = self.eingabe().read_bytes()
+        datei = _zip(self.upload / "a.zip", {"a.json": daten, "__MACOSX/b.json": daten})
+        self.assertEqual(self.lauf("zugang", "--einlesen", datei), 1, self.aus)
+
+    def test_Q12_kaputter_datenstrom_ohne_traceback(self):
+        import zipfile
+        datei = self.upload / "a.zip"
+        with zipfile.ZipFile(datei, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("a.json", self.eingabe().read_bytes())
+        b = bytearray(datei.read_bytes())
+        b[36] |= 6
+        datei.write_bytes(b)
+        self.assertEqual(self.lauf("zugang", "--einlesen", datei), 1, self.aus)
+        self.assertIn("ZIP nicht lesbar", self.aus)
 
 
 if __name__ == "__main__":

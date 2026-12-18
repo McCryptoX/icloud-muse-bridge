@@ -564,7 +564,7 @@ class Zugang(Basis):
         datei = self._zip("zugang.zip", {"zugang.json": json.dumps(
             {"apple_id": "person@example.invalid", "app_kennwort": self.KENNWORT}), "__MACOSX/._zugang.json": "x"})
         code, d = self.lauf("zugang", "--einlesen", datei)
-        self.assertEqual((code, d["zugang"], d["benutzer"]), (0, "gespeichert", "p…@example.invalid"))
+        self.assertEqual((code, d["zugang"], d["benutzer"]), (0, "gespeichert", "p…@…"))
         self.assertNotIn(self.KENNWORT, json.dumps(d))
         self.assertEqual(k.ZUGANG.stat().st_mode & 0o777, 0o600)
         self.assertEqual(k.zugang_laden(), ("person@example.invalid", self.KENNWORT))
@@ -586,6 +586,37 @@ class Zugang(Basis):
                 d = self.fehler("konfiguration", "zugang", "--einlesen", self._zip(name + ".zip", dateien))
                 self.assertNotIn(self.KENNWORT, json.dumps(d))
                 self.assertFalse(k.ZUGANG.exists())
+
+
+class ZugangPruefbericht(Zugang):
+    """Regressionstests aus der externen Prüfung von 1.6.0 (Befunde 3, 6, 7, 11)."""
+    def daten(self, adresse="a@example.invalid"):
+        return json.dumps({"apple_id": adresse, "app_kennwort": self.KENNWORT})
+
+    def test_passwort_in_adresse_abgelehnt(self):
+        d = self.fehler("konfiguration", "zugang", "--einlesen",
+                        self._zip("a.zip", {"a.json": self.daten("a@" + self.KENNWORT + ".invalid")}))
+        self.assertNotIn(self.KENNWORT, json.dumps(d))
+        self.assertFalse(k.ZUGANG.exists())
+
+    def test_json_unter_macosx_zaehlt_mit(self):
+        self.fehler("konfiguration", "zugang", "--einlesen",
+                    self._zip("a.zip", {"a.json": self.daten(), "__MACOSX/b.json": self.daten()}))
+
+    def test_zustand_als_symlink_abgelehnt(self):
+        ziel = self.tmp / "fremd"
+        self.zustand.rename(ziel)
+        self.zustand.symlink_to(ziel, target_is_directory=True)
+        self.fehler("konfiguration", "zugang", "--einlesen", self._zip("a.zip", {"a.json": self.daten()}))
+        self.assertFalse((ziel / "zugang.json").exists())
+
+    def test_symlink_upload_abgelehnt(self):
+        q = self.upload / "q.json"
+        q.write_text(self.daten())
+        link = self.upload / "link.json"
+        link.symlink_to(q)
+        self.fehler("konfiguration", "zugang", "--einlesen", link)
+        self.assertFalse(k.ZUGANG.exists())
 
 
 if __name__ == "__main__":

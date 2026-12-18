@@ -8,7 +8,7 @@ Neben dem Script einen privaten Ordner `zustand/` anlegen (Rechte 700):
 
 | Datei | Inhalt | Pflicht |
 | --- | --- | --- |
-| `zustand/zugang.json` | Apple-Account und **app-spezifisches** Passwort, Rechte **600**. Legt `zugang --einlesen DATEI` aus der hochgeladenen Zugangsdatei an (JSON oder ZIP mit genau einer JSON-Datei, Schlüssel `apple_id` und `app_kennwort`, optional `app_kennwort_kalender`). Vorlage: [`zugang.example.json`](zugang.example.json) | ja |
+| `zustand/zugang.json` | Apple-Account und **app-spezifisches** Passwort, Rechte **600**. Legt `zugang --einlesen DATEI` aus der hochgeladenen Zugangsdatei an (JSON oder ZIP mit genau einer JSON-Datei, Schlüssel `apple_id` und `app_kennwort`, optional `app_kennwort_kalender`). Ignoriert werden nur Mac-Beidateien (`__MACOSX/._*`, `.DS_Store`). Upload und `zustand/` dürfen keine Symlinks sein. Eine `apple_id`, die das Passwort enthält, wird abgelehnt. Vorlage: [`zugang.example.json`](zugang.example.json) | ja |
 | `zustand/einstellungen.json` | `lesen` und `schreiben` (Listen von Kalendernamen, `schreiben` ⊆ `lesen`), optional `vorschau_tage` (z. B. `{"Abfallkalender": 2}`). Legt `einrichten --speichern` an. Vorlage: [`einstellungen.example.json`](einstellungen.example.json). Ohne Datei sind nur `verbindung` und `einrichten` möglich. | ja |
 | `zustand/cache.json`, `zustand/ids.json` | legt das Script selbst an (Kalenderadressen, Adressen gelesener Termine). Löschen ist jederzeit gefahrlos. | – |
 

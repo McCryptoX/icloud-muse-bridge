@@ -48,12 +48,14 @@ import io
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import urllib.error
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from xml.sax.saxutils import escape as xml_escape
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, time, timedelta, timezone
@@ -88,7 +90,7 @@ SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
 VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
 EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
@@ -242,27 +244,35 @@ _ZUGANG_KENNWORT = ("app_kennwort", "icloud_app_passwort")
 def _zugang_upload_lesen(pfad, eigenes_kennwort):
     """Liest Apple-Account und app-spezifisches Passwort, ohne etwas zu entpacken oder auszugeben.
 
-    Erlaubt: eine JSON-Datei oder eine ZIP mit genau einer JSON-Datei (Mac-Beiwerk wird ignoriert).
+    Erlaubt: eine JSON-Datei oder eine ZIP mit genau einer JSON-Datei. Ignoriert werden nur
+    Mac-Beidateien (__MACOSX/._*, .DS_Store). Geöffnet wird ohne Symlinks, gelesen über denselben Deskriptor.
     """
-    p = Path(pfad)
-    if p.is_symlink() or not p.is_file() or p.stat().st_size > 65536:
-        raise Fehler("Upload fehlt, ist keine reguläre Datei oder zu groß.", "konfiguration")
-    roh = p.read_bytes()
+    try:
+        fd = os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise Fehler("Upload fehlt, ist ein Symlink oder nicht lesbar.", "konfiguration") from None
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            raise Fehler("Upload ist keine reguläre Datei oder zu groß.", "konfiguration")
+        roh = f.read(65537)
+    if len(roh) > 65536:
+        raise Fehler("Upload ist zu groß.", "konfiguration")
     if roh[:4] == b"PK\x03\x04":
         try:
             with zipfile.ZipFile(io.BytesIO(roh)) as zf:
                 teile = [i for i in zf.infolist() if not i.is_dir()
-                         and not i.filename.startswith("__MACOSX/")
-                         and Path(i.filename).name not in (".DS_Store",)]
+                         and not (i.filename.startswith("__MACOSX/") and Path(i.filename).name.startswith("._"))
+                         and Path(i.filename).name != ".DS_Store"]
                 if len(teile) != 1 or not teile[0].filename.lower().endswith(".json"):
                     raise Fehler("Die ZIP muss genau eine JSON-Datei enthalten.", "konfiguration")
-                info = teile[0]
-                if info.flag_bits & 0x1:
+                eintrag = teile[0]
+                if eintrag.flag_bits & 0x1:
                     raise Fehler("Verschlüsselte ZIP wird nicht unterstützt.", "konfiguration")
-                if info.file_size > 4096 or ".." in Path(info.filename).parts:
+                if eintrag.file_size > 4096 or ".." in Path(eintrag.filename).parts:
                     raise Fehler("Die JSON-Datei in der ZIP ist ungültig.", "konfiguration")
-                roh = zf.read(info)
-        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError):
+                roh = zf.read(eintrag)
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError, ValueError, OSError):
             raise Fehler("ZIP nicht lesbar.", "konfiguration") from None
     try:
         daten = json.loads(roh.decode("utf-8-sig"))
@@ -270,27 +280,34 @@ def _zugang_upload_lesen(pfad, eigenes_kennwort):
         raise Fehler("Zugangsdatei ist kein gültiges JSON.", "konfiguration") from None
     if not isinstance(daten, dict):
         raise Fehler("Zugangsdatei muss ein JSON-Objekt sein.", "konfiguration")
-    nutzer = next((daten[k] for k in _ZUGANG_NUTZER if daten.get(k)), "")
-    kennwort = next((daten[k] for k in (eigenes_kennwort, *_ZUGANG_KENNWORT) if daten.get(k)), "")
-    if not isinstance(nutzer, str) or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", nutzer.strip()):
+    nutzer = next((daten[x] for x in _ZUGANG_NUTZER if daten.get(x)), "")
+    kennwort = next((daten[x] for x in (eigenes_kennwort, *_ZUGANG_KENNWORT) if daten.get(x)), "")
+    nutzer = nutzer.strip() if isinstance(nutzer, str) else ""
+    if len(nutzer) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", nutzer):
         raise Fehler("apple_id fehlt oder ist keine Mailadresse.", "konfiguration")
     kennwort = re.sub(r"\s", "", kennwort) if isinstance(kennwort, str) else ""
     if not re.fullmatch(r"[A-Za-z0-9-]{16,19}", kennwort):
         raise Fehler("app_kennwort fehlt oder ist kein app-spezifisches Passwort "
-                            "(16 Zeichen, oft xxxx-xxxx-xxxx-xxxx). Nie das Apple-Passwort verwenden.", "konfiguration")
-    return nutzer.strip(), kennwort
+                  "(16 Zeichen, oft xxxx-xxxx-xxxx-xxxx). Nie das Apple-Passwort verwenden.", "konfiguration")
+    if kennwort.replace("-", "").casefold() in nutzer.replace("-", "").casefold():
+        raise Fehler("apple_id enthält das Passwort. Datei prüfen und neu hochladen.", "konfiguration")
+    return nutzer, kennwort
 
 
 def _maskiert(adresse):
+    """Nur erster Buchstabe und, bei Apple-Domains, die Domain. Nichts sonst aus dem Upload."""
     name, _, domain = adresse.partition("@")
-    return f"{name[:1]}…@{domain}"
+    domain = domain.casefold()
+    return f"{name[:1]}…@" + (domain if domain in ("icloud.com", "me.com", "mac.com") else "…")
 
 
 def _zugang_einlesen(pfad) -> dict:
     nutzer, kennwort = _zugang_upload_lesen(pfad, "app_kennwort_kalender")
-    if ZUGANG.is_symlink():
-        raise Fehler("zustand/zugang.json darf kein Symlink sein.", "konfiguration")
+    if ZUGANG.parent.is_symlink() or ZUGANG.is_symlink():
+        raise Fehler("zustand/ und zustand/zugang.json dürfen keine Symlinks sein.", "konfiguration")
     ZUGANG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if ZUGANG.parent.is_symlink() or not ZUGANG.parent.is_dir():
+        raise Fehler("zustand/ ist kein normaler Ordner.", "konfiguration")
     vorher = ZUGANG.exists()
     fd, tmp = tempfile.mkstemp(dir=ZUGANG.parent, prefix=".tmp-")
     try:
