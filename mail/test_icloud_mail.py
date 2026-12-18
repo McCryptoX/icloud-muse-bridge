@@ -992,6 +992,20 @@ class Test(MailTestBasis):
         self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 1, "--entscheidung", "behalten",
                                    "--art", "sicherheit", "--grund", "x", "--sha256", a["sha256"]), 0, self.aus)
 
+    def test_kontowechsel_blendet_neue_mails_nicht_aus(self):
+        # Prüfbericht 09: gleicher Zustandsordner, anderes Konto, gleiche UIDVALIDITY und UID.
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Rechnung A"))
+        self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
+        self.s.ordner["INBOX"]["mails"][1][0] = mail("Bank <b@bank.test>", "Mail B")
+        with mock.patch.object(m, "KONTO", "anderes@example.invalid"):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            self.assertEqual([e["betreff"] for e in self.liste()], ["Mail B"])
+        # Zurück im ersten Konto: Index des anderen Kontos gilt nicht, A ist über den Verlauf bekannt.
+        self.s.ordner["INBOX"]["mails"][1][0] = mail("Shop <a@shop.test>", "Rechnung A")
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.liste(), [])
+
     def test_f16_alle_mime_teile_inline_pdf_eml_und_alt_text(self):
         # F16: namenloses Inline-PDF, angehängte EML, img alt-Text und normale Links
         self.start()

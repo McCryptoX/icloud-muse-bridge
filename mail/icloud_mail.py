@@ -771,6 +771,22 @@ def _konto_hash():
     return sha(KONTO.casefold().encode("utf-8"))
 
 
+def _lade_uid_index(z):
+    """UID-Index des aktuellen Kontos. Ein Index eines anderen Kontos gilt als leer.
+
+    Ein alter Index ohne Kontoangabe wird einmal übernommen (früher gab es keine Kontobindung)."""
+    index = lade(z / "UidIndex.json", {})
+    konto = index.pop("_konto", None)
+    if konto is not None and konto != _konto_hash():
+        return {}
+    return index
+
+
+def _eigener_eintrag(ve):
+    """Verlaufseinträge eines anderen Kontos zählen nicht als bekannt."""
+    return None if ve and ve.get("konto_hash") and ve["konto_hash"] != _konto_hash() else ve
+
+
 def instanz_id(ordner, val, uid, h):
     return f"{ordner}|{val}|{uid}|{h}"
 
@@ -2461,7 +2477,7 @@ def cmd_verbindung(a, z):
 
 def cmd_pruefen(a, z):
     with sperre(z), sitzung(z) as c:
-        verlauf, index = lade(z / "Verlauf.json", {}), lade(z / "UidIndex.json", {})
+        verlauf, index = lade(z / "Verlauf.json", {}), _lade_uid_index(z)
         bekannt_alt = set(lade(z / "Altbestand.json", {}).get("sha256", []))
         bekannt_legacy = bekannt_alt | verlauf_altbestand_hashes(verlauf)
         abm = lade(z / "Abmeldungen.json", {"eintraege": []})["eintraege"]
@@ -2478,6 +2494,7 @@ def cmd_pruefen(a, z):
                 h = index.get(key)
                 # Prüfen, ob ein bekannter Eintrag ein offenes Problem / Junk-Rettungsfall hat
                 vk, ve = verlauf_nach_instanz_oder_hash(verlauf, ordner_name, val, uid, h, allow_legacy_hash=False) if h else (None, None)
+                ve = _eigener_eintrag(ve)
                 hat_klaerung = bool(ve and (
                     ve.get("status") in ("fehler", "uebersprungen", "in_arbeit")
                     or (ve.get("status") == "offen" and (ve.get("ordner") != ordner_name or ve.get("uidvalidity") != val))
@@ -2500,6 +2517,7 @@ def cmd_pruefen(a, z):
                 h = sha(roh)
                 neuer_index[key] = h
                 vk, ve = verlauf_nach_instanz_oder_hash(verlauf, ordner_name, val, uid, h, allow_legacy_hash=False)
+                ve = _eigener_eintrag(ve)
                 hat_klaerung = bool(ve and (
                     ve.get("status") in ("fehler", "uebersprungen", "in_arbeit")
                     or (ve.get("status") == "offen" and (ve.get("ordner") != ordner_name or ve.get("uidvalidity") != val))
@@ -2546,7 +2564,7 @@ def cmd_pruefen(a, z):
                     junk_hinweise.append(eintrag)
                 if len(liste) < a.max or ist_junk_offen:
                     liste.append(eintrag)
-        schreibe(z / "UidIndex.json", neuer_index)
+        schreibe(z / "UidIndex.json", {"_konto": _konto_hash(), **neuer_index})
         schreibe(z / "Pruefliste.json", {
             "konto_hash": _konto_hash(),
             "erstellt_utc": jetzt(),
@@ -2730,7 +2748,7 @@ def cmd_entscheiden(a, z):
         eintraege = pruefliste["eintraege"]
         by_inst = {e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"]): e for e in eintraege}
         verlauf, lern = lade(z / "Verlauf.json", {}), lade(z / "Lernregeln.json", {})
-        index = lade(z / "UidIndex.json", {})
+        index = _lade_uid_index(z)
         fertig, probleme = [], []
         gesehene_iids_stapel = {}
         for n in neu:
