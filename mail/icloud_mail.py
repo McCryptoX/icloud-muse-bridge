@@ -742,6 +742,10 @@ def cmd_zugang(a, z):
 
 
 # ---------- Verlauf-Helfer (kompatibel zu Alt-Keys sha256 und neuen instanz_id-Keys) ----------
+def _konto_hash():
+    return sha(KONTO.casefold().encode("utf-8"))
+
+
 def instanz_id(ordner, val, uid, h):
     return f"{ordner}|{val}|{uid}|{h}"
 
@@ -2443,6 +2447,7 @@ def cmd_pruefen(a, z):
                     liste.append(eintrag)
         schreibe(z / "UidIndex.json", neuer_index)
         schreibe(z / "Pruefliste.json", {
+            "konto_hash": _konto_hash(),
             "erstellt_utc": jetzt(),
             "in_inbox_und_junk": gesamt,
             "neu": len(liste),
@@ -2614,7 +2619,10 @@ def cmd_suchen(a, z):
 def cmd_entscheiden(a, z):
     neu = json.loads(Path(a.datei).read_text(encoding="utf-8"))
     with sperre(z):
-        eintraege = lade(z / "Pruefliste.json", {"eintraege": []})["eintraege"]
+        pruefliste = lade(z / "Pruefliste.json", {"eintraege": []})
+        if pruefliste.get("konto_hash") != _konto_hash():
+            raise Stopp("Prüfliste ohne passende Kontobindung. Erst erneut pruefen.")
+        eintraege = pruefliste["eintraege"]
         by_inst = {e.get("instanz_id") or instanz_id(e["ordner"], e["uidvalidity"], e["uid"], e["sha256"]): e for e in eintraege}
         verlauf, lern = lade(z / "Verlauf.json", {}), lade(z / "Lernregeln.json", {})
         index = lade(z / "UidIndex.json", {})
@@ -2680,6 +2688,7 @@ def cmd_entscheiden(a, z):
         for n, e, e_iid in fertig:
             betr_safe = "(Anmeldecode, Betreff ausgeblendet)" if n["art"] == "code" else maskiere_codes(e["betreff"], e["betreff"])
             verlauf[e_iid] = {
+                "konto_hash": _konto_hash(),
                 "sha256": e["sha256"],
                 "entscheidung": n["entscheidung"],
                 "art": n["art"],
@@ -2758,6 +2767,8 @@ def cmd_korrigieren(a, z):
                 raise Stopp("Server lieferte keine FLAGS – Aussortieren gesperrt.")
             if b"\\flagged" in flags:
                 raise Stopp(f"Von {NUTZER} markierte Mail darf nicht aussortiert werden.")
+            if SORTIEREN == "aus" or a.art not in AUSSORTIEREN:
+                raise Stopp("Aussortieren dieser Art laut Einstellungen gesperrt.")
             if a.art in BEHALTEN_ARTEN:
                 raise Stopp(f"Widerspruch: Art „{a.art}“ darf nicht aussortiert werden.")
         h = sha(roh)
@@ -2771,6 +2782,7 @@ def cmd_korrigieren(a, z):
         betr = "(Anmeldecode, Betreff ausgeblendet)" if a.art == "code" else maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
         neu_v = {
             **(alt_v or {}),
+            "konto_hash": _konto_hash(),
             "sha256": h,
             "entscheidung": a.entscheidung,
             "art": a.art,
@@ -3194,7 +3206,7 @@ def _pruefe_quellbestand_nach_move(c, o, quelle, val, bewegte_uid, uids_vorher):
     return "", []
 
 
-def _bestaetige_move(c, o, quelle, ziel, soll_sha, ziel_val, ziel_uid, zustand=None, verlauf=None, h_key=None):
+def _bestaetige_move(c, o, quelle, ziel, soll_sha, ziel_val, ziel_uid, zustand=None, verlauf=None, h_key=None, quell_val=None):
     hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid)
     if not hd:
         return "fehler", "MOVE im Ziel nicht eindeutig bestätigt. Beide Ordner prüfen.", None
@@ -3207,11 +3219,15 @@ def _bestaetige_move(c, o, quelle, ziel, soll_sha, ziel_val, ziel_uid, zustand=N
         ok_del, grund_del = _pruefe_keine_deleted(c, ziel)
         if not ok_del:
             return "fehler", f"Zurücklegen gesperrt: {grund_del}", None
+        if (quell_val is None or status_uidvalidity(c, o, quelle) != quell_val
+                or ("CONDSTORE" in c.capabilities and aktuell["modseq"] is None)
+                or (aktuell["modseq"], aktuell["flags"]) != (hd["modseq"], hd["flags"])):
+            return "fehler", "Quelle oder Markierung vor Rückbewegung geändert. Beide Ordner prüfen.", None
         _speichere_transfer(zustand, verlauf, h_key, phase="vor_ruecklegen")
         c.response("COPYUID")
         ok(c.uid("MOVE", str(ziel_uid), zitat(o[quelle][0])), "Markierte Mail zurücklegen")
         cu = _parse_copyuid(c)
-        if not cu or cu[1] != ziel_uid:
+        if not cu or cu[:2] != (quell_val, ziel_uid):
             return "fehler", "Rückbewegung ohne eindeutiges COPYUID. Beide Ordner prüfen.", None
         _speichere_transfer(zustand, verlauf, h_key, phase="ruecklegen_bestaetigt", rueck_val=cu[0], rueck_uid=cu[2])
         if not _finde_kopie_im_ziel(c, o, quelle, soll_sha, cu[0], cu[2]):
@@ -3305,7 +3321,7 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
                           "MOVE nicht wiederholen, beide Ordner prüfen."), None
     _speichere_transfer(zustand, verlauf, h_key, phase="move_bestaetigt", ziel_val=cu[0], ziel_uid=cu[2])
     status, grund, z_info = _bestaetige_move(
-        c, o, quelle, ziel, soll_sha, cu[0], cu[2], zustand=zustand, verlauf=verlauf, h_key=h_key,
+        c, o, quelle, ziel, soll_sha, cu[0], cu[2], zustand=zustand, verlauf=verlauf, h_key=h_key, quell_val=val,
     )
     if status in ("verschoben", "zurueckgelegt"):
         quell_fehler, fehlend = _pruefe_quellbestand_nach_move(c, o, quelle, val, uid, uids_vorher)
@@ -3614,6 +3630,11 @@ def cmd_zielordner(a, z):
     return 0
 
 
+def _offene_mailfreigabe(z):
+    return any(f.get("aktion") in ("retten", "zurueckholen") and f.get("status") == "in_arbeit"
+               for f in lade(z / "Freigaben.json", {}).values())
+
+
 def cmd_verschieben(a, z):
     with sperre(z):
         verlauf = lade(z / "Verlauf.json", {})
@@ -3662,8 +3683,17 @@ def cmd_verschieben(a, z):
                 raise Stopp(f"Verschieben laut Einstellungen gesperrt (sortieren: {SORTIEREN}). "
                             + ("Einzeln nach Freigabe mit --nur-instanz möglich."
                                if SORTIEREN == "vorschlagen" else "Nichts verschoben."))
+        if _offene_mailfreigabe(z):
+            raise Stopp("Frühere Rückholung oder Rettung ungeklärt. Beide Ordner prüfen.")
+        for k, v in offen:
+            if v.get("transfer") is None:
+                if v.get("konto_hash") != _konto_hash():
+                    raise Stopp("Vormerkung ohne passende Kontobindung. Konto und Entscheidung prüfen.")
+                if (not _uid_zahl(v.get("uid")) or not _uid_zahl(v.get("uidvalidity"))
+                        or k != instanz_id(v["ordner"], v["uidvalidity"], v["uid"], v.get("sha256"))):
+                    raise Stopp("Instanz und gespeicherte Entscheidung stimmen nicht überein.")
         nicht_frei = [(k, v) for k, v in offen
-                      if v.get("transfer") is None and v.get("art") in ARTEN and v["art"] not in AUSSORTIEREN]
+                      if v.get("transfer") is None and v.get("art") not in AUSSORTIEREN]
         if nicht_frei:
             print(f"{len(nicht_frei)} vorgemerkte Mail(s) übersprungen: Art laut Einstellungen nicht mehr freigegeben.")
             offen = [x for x in offen if x not in nicht_frei]
@@ -3823,8 +3853,10 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
         if roh is None:
             raise Stopp(f"UID {a.uid} gibt es in „{quell_real}“ nicht.")
         mail, h = email.message_from_bytes(roh, policy=email.policy.default), sha(roh)
-        if aktion == "zurueckholen":
-            _testmail_sperre(z, quell_real, val, a.uid, h)  # auch am Inhalt, falls die UID neu ist
+        _testmail_sperre(z, quell_real, val, a.uid, h)  # auch nach einer Verschiebung in Junk
+        if _offene_mailfreigabe(z) or any(v.get("transfer") is not None or v.get("status") == "in_arbeit"
+                                         for v in lade(z / "Verlauf.json", {}).values()):
+            raise Stopp("Transfer ungeklärt (in_arbeit). Beide Ordner prüfen.")
         print(f"{kopf(mail, 'From')} | {maskiere_codes(kopf(mail, 'Subject'), kopf(mail, 'Subject'))}")
         if not a.ausfuehren:
             fid = _erstelle_freigabe(z, aktion, quell_real, val, a.uid, h, "INBOX")
@@ -3836,7 +3868,9 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
         _markiere_freigabe_in_arbeit(z, a.freigabe)
         info_move = {}
         try:
-            status, grund, z_info = verschiebe(c, o, quell_real, "INBOX", a.uid, val, h, status_info=info_move)
+            inbox_val = oeffne(c, o, "INBOX")
+            status, grund, z_info = verschiebe(c, o, quell_real, "INBOX", a.uid, val, h,
+                                                status_info=info_move, ziel_val_soll=inbox_val)
         except (Stopp, imaplib.IMAP4.error, OSError) as ex:
             if not info_move.get("move_gesendet"):
                 _setze_freigabe_status(z, a.freigabe, "abgebrochen", grund=str(ex) if isinstance(ex, Stopp) else type(ex).__name__)

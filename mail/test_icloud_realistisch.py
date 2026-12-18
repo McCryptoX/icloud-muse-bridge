@@ -2037,6 +2037,125 @@ class TestZielordner(_EinrichtungMixIn):
 
 
 class TestSortierModus(_EinrichtungMixIn):
+    def test_inbox_waehrend_rettung_ersetzt(self):
+        self.starten(caps_move=True)
+        uid = self.s.neu("Junk", b"From: a@example.invalid\r\n\r\nx")
+        self.assertEqual(self.lauf("retten", "--uid", uid), 0)
+        fid = self._freigabe_id()
+
+        def wechsel(server, cmd, name):
+            if name == "Junk" and cmd == "UID SEARCH ALL":
+                server.boxes["INBOX"] = Box(777)
+        self.s.nach.append(wechsel)
+        self.assertEqual(self.lauf("retten", "--uid", uid, "--ausfuehren", "--freigabe", fid), 1)
+        self.assertFalse(self.moves())
+
+    def test_alte_vormerkung_ohne_konto_erst_nach_korrektur(self):
+        self._mit_move_nachweis()
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0)
+        p = self.z / "Verlauf.json"
+        d = m.lade(p, {})
+        d[a["instanz_id"]].pop("konto_hash", None)
+        m.schreibe(p, d)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertFalse(self.moves())
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", a["uid"],
+                                   "--entscheidung", "aussortieren", "--art", "werbung", "--grund", "Test"), 0)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0)
+        self.assertEqual(len(self.moves()), 1)
+
+    def test_kontowechsel_nach_pruefen_stoppt_entscheidung(self):
+        self.starten(caps_move=True)
+        a, _, _ = self._drei_werbemails()
+        with mock.patch.dict(os.environ, ICLOUD_KONTO="zweites@example.invalid"):
+            self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 1)
+        self.assertFalse(m.lade(self.z / "Verlauf.json", {}))
+
+    def test_offene_freigabe_in_arbeit_sperrt_sammel_move(self):
+        self._mit_move_nachweis()
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0)
+        m.schreibe(self.z / "Freigaben.json", {"alt": {"aktion": "retten", "status": "in_arbeit"}})
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertFalse(self.moves())
+
+    def test_korrigieren_beachtet_sortierregeln(self):
+        self._mit_move_nachweis()
+        a, _, _ = self._drei_werbemails()
+        for regel in ({"sortieren": "aus"}, {"sortieren": "automatisch", "aussortieren": []}):
+            with self.subTest(regel=regel):
+                self.assertEqual(self.speichern(**regel), 0)
+                self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", a["uid"],
+                                           "--entscheidung", "aussortieren", "--art", "werbung",
+                                           "--grund", "Test"), 1)
+                self.assertFalse(m.lade(self.z / "Verlauf.json", {}))
+
+    def test_unbekannte_art_nie_automatisch_verschieben(self):
+        self._mit_move_nachweis()
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0)
+        p = self.z / "Verlauf.json"
+        d = m.lade(p, {})
+        d[a["instanz_id"]]["art"] = "unbekannt"
+        m.schreibe(p, d)
+        self.lauf("verschieben", "--ausfuehren")
+        self.assertFalse(self.moves())
+
+    def test_sammellauf_widerspruechliche_instanz_sperrt(self):
+        self._mit_move_nachweis()
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0)
+        p = self.z / "Verlauf.json"
+        d = m.lade(p, {})
+        mail = self.s.boxes["INBOX"].mails[a["uid"]]
+        d[a["instanz_id"]]["uid"] = self.s.neu("INBOX", mail["roh"])
+        m.schreibe(p, d)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertFalse(self.moves())
+
+    def test_anderes_konto_nutzt_keine_vormerkung(self):
+        self.starten(caps_move=True)
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0)
+        with mock.patch.dict(os.environ, ICLOUD_KONTO="zweites@example.invalid"):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertFalse(self.moves())
+
+    def test_keine_rettung_bei_offenem_transfer(self):
+        self._mit_move_nachweis()
+        uid = self.s.neu("Junk", b"From: a@example.invalid\r\n\r\nx")
+        self.assertEqual(self.lauf("retten", "--uid", uid), 0)
+        fid = self._freigabe_id()
+        m.schreibe(self.z / "Verlauf.json", {"alt": {"status": "in_arbeit", "transfer": {"phase": "vor_move"}}})
+        self.assertEqual(self.lauf("retten", "--uid", uid, "--ausfuehren", "--freigabe", fid), 1)
+        self.assertFalse(self.moves())
+
+    def test_retten_sperrt_testmail_in_junk(self):
+        self.starten()
+        self.altstand()
+        self.assertEqual(self.lauf("move-test", "--fortsetzen", "--ausfuehren"), 0)
+        alt = self.s.boxes["Gefiltert"].mails
+        uid = self.s.neu("Junk", alt.pop(next(iter(alt)))["roh"])
+        self.assertEqual(self.lauf("retten", "--uid", uid), 1)
+        self.assertFalse(m.lade(self.z / "Freigaben.json", {}))
+
+    def test_ruecklegen_nicht_in_ersetzte_quelle(self):
+        self._mit_move_nachweis()
+        a, _, _ = self._drei_werbemails()
+        self.assertEqual(self._entscheide((a, "aussortieren", "werbung")), 0)
+
+        def client(server, cmd, name):
+            if name == "INBOX" and cmd == "UID SEARCH ALL":
+                server.aendere("INBOX", a["uid"], add=[r"\Flagged"])
+            if cmd.startswith("UID MOVE"):
+                server.nach.remove(client)
+                server.boxes["INBOX"] = Box(777)
+        self.s.nach.append(client)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertEqual(len(self.moves()), 1)
+        self.assertFalse(self.s.boxes["INBOX"].mails)
+
     def test_S1_vorschlagen_nur_einzeln(self):
         self._mit_move_nachweis()
         self.assertEqual(self.speichern(sortieren="vorschlagen"), 0, self.aus)
