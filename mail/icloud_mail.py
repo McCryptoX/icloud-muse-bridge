@@ -3328,12 +3328,16 @@ def _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid, schreiben=Fal
 _QUELL_ALARM_PRAEFIX = "Quellkontrolle nach MOVE:"
 
 
+_SUCHFEHLER = "Suche fehlgeschlagen:"
+
+
 def _pruefe_keine_deleted(c, ordner):
     try:
         geloescht = _uid_suche(c, f"Prüfung auf \\Deleted in {ordner}", "DELETED")
     except (Stopp, imaplib.IMAP4.error, OSError) as ex:
-        return False, (f"Prüfung auf als gelöscht markierte Mails (\\Deleted) im Ordner {ordner} "
-                       f"fehlgeschlagen ({ex}). Nichts verschoben.")
+        # Technischer Fehler, kein Befund über gelöschte Mails.
+        return False, (f"{_SUCHFEHLER} Prüfung auf gelöscht markierte Mails im Ordner {ordner} "
+                       f"nicht möglich ({ex}). Nichts verschoben.")
     if geloescht:
         n = len(geloescht)
         verb = "ist 1 Mail" if n == 1 else f"sind {n} Mails"
@@ -3454,11 +3458,11 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
             return "fehler", "Schutzregel oder Echtheitsprüfung sperrt das Verschieben.", None
     ok_del, grund_del = _pruefe_keine_deleted(c, quelle)
     if not ok_del:
-        return "uebersprungen", grund_del, None
+        return ("suchfehler" if grund_del.startswith(_SUCHFEHLER) else "uebersprungen"), grund_del, None
     try:
         uids_vorher = set(_uid_suche(c, f"Quellbestand vor MOVE in {quelle}", "ALL"))
     except (Stopp, imaplib.IMAP4.error, OSError) as ex:
-        return "uebersprungen", f"Quellbestand vor MOVE in {quelle} nicht lesbar ({ex}). Nichts verschoben.", None
+        return "suchfehler", f"{_SUCHFEHLER} Quellbestand vor MOVE in {quelle} nicht lesbar ({ex}). Nichts verschoben.", None
     if uid not in uids_vorher:
         return "uebersprungen", "Mail vor MOVE nicht mehr im Quellordner, nicht angefasst", None
     if ziel_val_soll is not None and status_uidvalidity(c, o, ziel) != ziel_val_soll:
@@ -3918,7 +3922,10 @@ def cmd_verschieben(a, z):
                     status = "in_arbeit"
                 ist_deleted_skip = status == "uebersprungen" and "(\\Deleted)" in grund
                 alarm = info_move.get("quellalarm")
-                if ist_deleted_skip:
+                if status == "suchfehler":
+                    # Vor dem MOVE gescheitert: nichts bewegt, Vormerkung bleibt für den nächsten Lauf.
+                    v.update(status="offen", status_grund=grund, status_utc=jetzt())
+                elif ist_deleted_skip:
                     deleted_uebersprungen[v["ordner"]] = deleted_uebersprungen.get(v["ordner"], 0) + 1
                     v.update(status="offen", status_grund=grund, status_utc=jetzt())
                 else:
@@ -3935,7 +3942,7 @@ def cmd_verschieben(a, z):
                 if alarm:
                     v["quellalarm"] = alarm
                 schreibe(z / "Verlauf.json", verlauf)
-                fehler += (status in ("fehler", "in_arbeit")) or bool(alarm)
+                fehler += (status in ("fehler", "in_arbeit", "suchfehler")) or bool(alarm)
                 print(f"  {status}: {v['von'][:60]} | {v['betreff'][:80]}" + (f" ({grund})" if grund else ""))
                 if status == "in_arbeit":
                     print("Transfer unklar. Keine weiteren Mails verschoben. Beide Ordner prüfen.")

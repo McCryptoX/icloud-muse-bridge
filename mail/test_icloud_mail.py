@@ -499,6 +499,31 @@ class Test(MailTestBasis):
         self.lauf("pruefen")
         self.entscheide((self.liste()[0], "aussortieren", "werbung"))
 
+    def test_suchfehler_vor_move_ist_fehler_und_bleibt_vorgemerkt(self):
+        # Prüfbericht 16: eine abgebrochene Suche vor dem MOVE ist ein Fehler, kein Befund.
+        for stelle in ("Prüfung auf \\Deleted in INBOX", "Quellbestand vor MOVE in INBOX"):
+            with self.subTest(stelle):
+                self.vorbereitet()
+                original = m._uid_suche
+                gescheitert = []
+
+                def suche(c, was, *kriterien):
+                    if was == stelle and not gescheitert:
+                        gescheitert.append(1)
+                        raise m.imaplib.IMAP4.abort("simuliert")
+                    return original(c, was, *kriterien)
+                with mock.patch.object(m, "_uid_suche", suche):
+                    self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+                self.assertTrue(gescheitert)
+                self.assertIn("Suche fehlgeschlagen", self.aus)
+                self.assertNotIn("Wegen markierter", self.aus)
+                self.assertFalse(self.s.ordner["Gefiltert"]["mails"])
+                v = next(iter(json.loads((self.z / "Verlauf.json").read_text()).values()))
+                self.assertEqual(v["status"], "offen")
+                self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+                self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+                self.doCleanups()
+
     def test_07_abweichender_zielhash_keine_weitere_bewegung(self):
         self.vorbereitet(move=True, kopie_kaputt=True)
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
