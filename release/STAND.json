@@ -1,18 +1,18 @@
 {
  "format": 1,
- "release": 2,
+ "release": 3,
  "datum": "2026-12-18",
- "commit": "7254c641303c2aeed9f93df11bc435ae18f8bb17",
+ "commit": "287ff2e70ac058ebd1273abc36ed208b871b0257",
  "pakete": {
   "mail": {
-   "version": "2026-12-18.19",
+   "version": "2026-12-18.20",
    "dateien": {
-    "icloud_mail.py": "460db1e8a2e1ebac8d070e14f4a7f655784f332ed2b71a6840087d54c3aabe3f",
+    "icloud_mail.py": "50453da72b6f560b087e805f3797e8fe62d939884b8fb2c8eb537ffba53e4e57",
     "bestand.py": "c616a95a876d933bd4e6a70e96f13b1eef8e7c0a9606268d0c5cdf17821e254a",
     "header_fixtures.json": "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2",
-    "test_icloud_mail.py": "47f675c3fba7c2c07dc1c7b998197f652edf4078f761ddd4a00577079b9c7b54",
+    "test_icloud_mail.py": "756107248a4cd7a0c38065da9e9869acbdf363173d148f7adef49798b45218af",
     "test_icloud_realistisch.py": "a7600ec5e61df185b2d881bd908c4f8223cee51b56cb7c4b5147beb1995bf883",
-    "BETRIEB.md": "ae43d6d8f51b82f36b63739c02f898d0560facc23df6bfc637f616d7fb9bc6fd",
+    "BETRIEB.md": "0d5c12cb56668589f689b325a0c5bc584c623520ae3057f69c7a9af05a8f72fd",
     "MUSE-PROMPT.txt": "580fb57cec0836ffab0198540f92a4a64a5c4338b1fc34be57df7511977e1d08",
     "einstellungen.example.json": "802a83641bb12e61aa6e7d00ef8d44cd39570fec1a3e4ce6d3785871a097056f"
    }
@@ -38,7 +38,6 @@
   }
  },
  "aenderungen": [
-  "Mail .19: Relay-Adressen mit Endungen wie .app werden richtig erkannt.",
-  "Mail .19: Mails über „Mit Apple anmelden“ gelten als ok mit eingeschränktem Beleg (apple-relay). Sortieren erlaubt, Anhänge gesperrt, keine Lernregel, keine Abmeldung über das Programm."
+  "Mail .20: Mails über „Mit Apple anmelden“ unter der neuen Relay-Domain private.icloud.com werden wie unter privaterelay.appleid.com erkannt (Beleg apple-relay). Hide My Email unter icloud.com erhält diesen Beleg weiterhin nie."
  ]
 }
