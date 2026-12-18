@@ -95,7 +95,7 @@ SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
 VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
 EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
@@ -1068,6 +1068,7 @@ def _termin_bauen(props: dict, kalendername: str) -> dict | None:
         return None
     beginn, ganz = _zeitpunkt(*props["DTSTART"])
     ende: datetime | date | None = None
+    dauer_info = None
     if "DTEND" in props:
         ende, _ = _zeitpunkt(*props["DTEND"])
     elif "DURATION" in props:
@@ -1080,6 +1081,7 @@ def _termin_bauen(props: dict, kalendername: str) -> dict | None:
                 zone, _ = _zone(*props["DTSTART"])
                 tage = _dauer(wert.partition("T")[0]) or timedelta()
                 ende = _nach_dauer(beginn.astimezone(zone) + tage, dauer - tage)
+                dauer_info = (zone, tage, dauer - tage)
             else:
                 ende = beginn + dauer
     termin = {
@@ -1116,10 +1118,23 @@ def _termin_bauen(props: dict, kalendername: str) -> dict | None:
         termin["erinnerungen_min"] = sorted(set(minuten))
     if "RECURRENCE-ID" in props:
         termin["serie"] = True  # Einzeltermin einer Serie
-    uid = props.get("UID", ("", {}))[0].strip()
-    if uid:
+    uid_roh = props.get("UID", ("", {}))[0]
+    uid = uid_roh.strip()
+    if uid and uid == uid_roh:
         termin["id"] = uid
-    termin["_schluessel"] = (uid, termin["start"]) if uid else None
+    elif uid:
+        # Leerraum am Rand: Zwei verschiedene UIDs sähen sonst gleich aus. Nicht änderbar.
+        termin["hinweis_id"] = "Kennung mit Leerzeichen am Rand. Ändern oder Löschen nur in der Kalender-App."
+    termin["_schluessel"] = (uid_roh, termin["start"]) if uid else None
+    if dauer_info is not None:
+        termin["_dauer"] = dauer_info
+    termin["_notiz"] = _text_dekodieren(props.get("DESCRIPTION", ("", {}))[0])
+    return termin
+
+
+def _ohne_intern(termin: dict) -> dict:
+    for k in ("_schluessel", "_dauer", "_notiz"):
+        termin.pop(k, None)
     return termin
 
 
@@ -1208,6 +1223,7 @@ def _abrufen(sitzung: Sitzung, auswahl: list[dict],
             gefunden.extend(teil)
         for t in gefunden:
             schluessel = t.pop("_schluessel")
+            _ohne_intern(t)
             if schluessel is not None and schluessel in gesehen:
                 erster = gesehen[schluessel]
                 if t["kalender"] != erster["kalender"]:
@@ -1388,8 +1404,11 @@ def _nach_dauer(beginn, dauer):
     return (beginn.astimezone(timezone.utc) + dauer).astimezone(BERLIN)
 
 
-def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date | None, bool] | None:
-    """Berechnet neuen Beginn/Ende aus den Argumenten; None = Zeit unveraendert."""
+def _neue_zeit(alt: dict, args, dauer_info=None) -> tuple[datetime | date, datetime | date | None, bool] | None:
+    """Berechnet neuen Beginn/Ende aus den Argumenten; None = Zeit unveraendert.
+
+    dauer_info: (Zone, ganze Tage, Rest) aus einer DURATION. Ganze Tage zaehlen am neuen
+    Beginn als Kalendertage in dieser Zone, wie beim Lesen."""
     if not any([args.datum, args.von, args.bis, args.dauer is not None,
                 args.tage is not None, args.ganztaegig]):
         return None
@@ -1420,6 +1439,8 @@ def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date | None
         tage = args.tage if args.tage is not None else alt_tage
         if not 1 <= tage <= 14:
             raise Fehler("--tage muss zwischen 1 und 14 liegen.", "aufruf")
+        if alt_ganz and not alt["ende"] and args.tage is None:
+            return tag, None, True  # ganztaegig ohne Ende bleibt ohne Ende (RFC 5545: ein Tag)
         return tag, tag + timedelta(days=tage), True
 
     if args.tage is not None:
@@ -1437,6 +1458,9 @@ def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date | None
         ende = _nach_dauer(beginn, timedelta(minutes=args.dauer))
     elif not alt_ganz and not alt["ende"]:
         ende = None  # Termin ohne Ende bleibt ohne Ende (RFC 5545: Dauer null)
+    elif dauer_info is not None:
+        zone, tage, rest = dauer_info
+        ende = _nach_dauer(beginn.astimezone(zone) + tage, rest)  # Kalendertage, dann Stunden
     else:
         ende = _nach_dauer(beginn, alt_dauer)  # Dauer beibehalten
     return beginn, ende, False
@@ -1444,7 +1468,8 @@ def _neue_zeit(alt: dict, args) -> tuple[datetime | date, datetime | date | None
 
 def _zeit_zeilen(beginn: datetime | date, ende: datetime | date | None, ganz: bool) -> list[str]:
     if ganz:
-        return [f"DTSTART;VALUE=DATE:{beginn:%Y%m%d}", f"DTEND;VALUE=DATE:{ende:%Y%m%d}"]
+        return [f"DTSTART;VALUE=DATE:{beginn:%Y%m%d}"] + (
+            [f"DTEND;VALUE=DATE:{ende:%Y%m%d}"] if ende is not None else [])
     utc = "%Y%m%dT%H%M%SZ"
     zeilen = [f"DTSTART:{beginn.astimezone(timezone.utc).strftime(utc)}"]
     if ende is not None:
@@ -1456,8 +1481,7 @@ def _nur_ein_termin(ics: str, kal: str) -> dict:
     termine, _ = _ics_auswerten(ics, kal)
     if len(termine) != 1:
         raise Fehler("Termin ist nicht lesbar.", "server")
-    termine[0].pop("_schluessel", None)
-    return termine[0]
+    return _ohne_intern(termine[0])
 
 
 def _schreiben(sitzung, methode, url, koerper=None, *, kopf):
@@ -1508,6 +1532,7 @@ def _aendern(sitzung: Sitzung, benutzer: str, args) -> dict:
         url, etag, ics = _termin_finden(sitzung, benutzer, nach_name[kal], uid)
         _aenderbar_pruefen(ics)
         vorher = _nur_ein_termin(ics, kal)
+        intern = _ics_auswerten(ics, kal)[0][0]
 
         entfernen = {"DTSTAMP", "LAST-MODIFIED", "SEQUENCE"}
         neu: list[str] = []
@@ -1517,7 +1542,7 @@ def _aendern(sitzung: Sitzung, benutzer: str, args) -> dict:
                 entfernen.add(name)
                 if wert.strip():  # leerer Wert = Feld entfernen
                     neu.append(f"{name}:{_ics_escape(wert.strip())}")
-        zeit = _neue_zeit(vorher, args)
+        zeit = _neue_zeit(vorher, args, intern.get("_dauer"))
         if zeit is not None:
             entfernen |= {"DTSTART", "DTEND", "DURATION"}
             neu += _zeit_zeilen(*zeit)
@@ -1538,6 +1563,9 @@ def _aendern(sitzung: Sitzung, benutzer: str, args) -> dict:
         neues_ics = _ics_umschreiben(ics, entfernen, neu)
         nachher = _nur_ein_termin(neues_ics, ziel)
         ergebnis = {"vorher": vorher, "nachher": nachher}
+        if args.notiz is not None:
+            # Die Notiz steht nicht in vorher/nachher. Bei einer Aenderung zeigen, was ersetzt wird.
+            ergebnis["notiz"] = {"vorher": intern.get("_notiz") or None, "nachher": args.notiz.strip() or None}
         if args.probe:
             return {"probe": True, "geaendert": False, **ergebnis}
 
@@ -1745,12 +1773,22 @@ def _doppelt_suchen(sitzung: Sitzung, kalender: dict, neu: dict,
     _, _, daten = sitzung.anfrage("REPORT", kalender["url"],
                                   _abfrage_koerper(tag, tage), tiefe="1")
     _multistatus_pruefen(daten)
-    vorhandene, _ = _termine_auswerten(_xml(daten), kalender["name"])
+    vorhandene, defekt = _termine_auswerten(_xml(daten), kalender["name"])
+    if defekt:
+        raise Fehler("Im Zeitraum ist mindestens ein Termin nicht lesbar. Eine Dublette ist nicht "
+                     "auszuschliessen. In der Kalender-App pruefen oder bewusst mit --trotzdem anlegen.",
+                     "konflikt")
+    titel = neu["titel"].strip().casefold()
     for t in vorhandene:
-        t.pop("_schluessel", None)
-        if (t["start"] == neu["start"]
-                and t["titel"].strip().casefold() == neu["titel"].strip().casefold()):
+        _ohne_intern(t)
+        if t["titel"].strip().casefold() != titel:
+            continue
+        if t["start"] == neu["start"]:
             return t
+        if t.get("serie_nicht_expandiert"):
+            raise Fehler("Eine gleichnamige Serie hat der Server nicht aufgeloest. Eine Dublette ist "
+                         "nicht auszuschliessen. In der Kalender-App pruefen oder bewusst mit --trotzdem "
+                         "anlegen.", "konflikt")
     return None
 
 
@@ -1800,8 +1838,7 @@ def _anlegen(sitzung: Sitzung, benutzer: str, args) -> dict:
     uid = str(uuid.uuid4()).upper()
     ics = ics_bauen(uid, titel, beginn, ende, ganz, args.ort.strip(),
                     args.notiz.strip(), args.erinnerung)
-    termin = _ics_auswerten(ics, kal)[0][0]
-    termin.pop("_schluessel", None)
+    termin = _ohne_intern(_ics_auswerten(ics, kal)[0][0])
 
     if args.probe:
         return {"ok": True, "probe": True, "angelegt": False, "termin": termin}

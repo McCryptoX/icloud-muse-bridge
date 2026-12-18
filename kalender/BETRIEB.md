@@ -1,4 +1,4 @@
-# Kalenderbetrieb · 1.8.1
+# Kalenderbetrieb · 1.8.2
 
 Lesen, Anlegen, Ändern/Verschieben und Löschen von iCloud-Terminen per CalDAV. Nur Python-Standardbibliothek, Python ≥ 3.9 mit Zeitzonendaten (`tzdata`).
 
@@ -50,7 +50,8 @@ S loeschen --kalender K --id ID [--probe]
 - Beim Anlegen ohne `--von` entsteht ein ganztägiger Termin. `--tage` gilt dabei für die Dauer in Tagen. Ein Termin mit Uhrzeit dauert standardmäßig 60 Minuten. `--ganztaegig` und `--von` schließen sich aus. Nicht existierende oder doppelte Berliner Ortszeiten werden bei der Zeiteingabe abgelehnt. Minuten zählen als verstrichene Zeit.
 - Bei `termine` ohne `--tage` gilt `vorschau_tage` nur für genau einen angefragten Kalender. Sonst gilt ein Tag.
 - Beim Verschieben bleiben Uhrzeit und Dauer erhalten, wenn sie nicht angegeben werden. Erinnerungen, Notizen und unbekannte Felder bleiben unverändert.
-- Die `id` stammt aus der Ausgabe von `termine` (oder `anlegen`).
+- Die `id` stammt aus der Ausgabe von `termine` (oder `anlegen`). Eine Kennung mit Leerzeichen am Rand gibt das Programm nicht als `id` aus, sondern setzt `hinweis_id`. Sonst sähen zwei verschiedene Termine gleich aus. Solche Termine nur in der Kalender-App ändern.
+- Bei `aendern --notiz` zeigt die Ausgabe (auch mit `--probe`) unter `notiz` die alte und die neue Notiz. `null` heißt keine Notiz.
 - `--in-kalender` erstellt die Kopie unter einer aus Konto, Kalendernamen und Quell-ID abgeleiteten neuen ID. Eine bestehende Kopie wird nicht überschrieben. Vor dem Löschen des Originals muss die Kopie unter der erwarteten Adresse mit ETag und demselben entfalteten Kalendertext lesbar sein. Auch eine Umformatierung durch den Server kann zum Stopp führen. Kopieren und Löschen sind getrennte Schritte. Bei Abbruch beide Kalender prüfen.
 - Vor Schreibzugriffen werden die Kalendernamen frisch und eindeutig aufgelöst. Die Terminadresse muss zum Kalender gehören. `--probe` ist eine Vorschau. Die ETag-Prüfung gilt für den jeweiligen Ausführungsaufruf und bindet ihn nicht an eine frühere Vorschau.
 
@@ -58,9 +59,9 @@ S loeschen --kalender K --id ID [--probe]
 
 Fachbefehle liefern eine JSON-Zeile auf stdout. Hilfe und Version sind Text. Exit 0 = ok, 1 = Fehler, 2 = Aufruf falsch.
 
-Felder je Termin: `kalender`, `titel`, `ort`, `ganztaegig`, `start`, `ende` (bei ganztägigen Terminen exklusiv), `ende_inklusiv`, `uhrzeit`, `wochentag`, `id`, optional `erinnerungen_min`, `abgesagt`, `auch_in`, `serie`, `serie_nicht_expandiert`, `zeitzone_unbekannt` mit `hinweis_zeitzone`.
+Felder je Termin: `kalender`, `titel`, `ort`, `ganztaegig`, `start`, `ende` (bei ganztägigen Terminen exklusiv), `ende_inklusiv`, `uhrzeit`, `wochentag`, `id`, optional `erinnerungen_min`, `abgesagt`, `auch_in`, `serie`, `serie_nicht_expandiert`, `zeitzone_unbekannt` mit `hinweis_zeitzone`, `hinweis_id` (statt `id`).
 
-Ein Termin ohne Ende hat `ende: null` und bleibt beim Verschieben ohne Ende, solange weder `--bis` noch `--dauer` angegeben ist. `DURATION` mit ganzen Tagen zählt in der Zeitzone von DTSTART, bei UTC also genau 24 Stunden je Tag. Ist eine Zeitzone unbekannt (etwa ein Windows-Name), zeigt das Programm die Uhrzeit als Berliner Zeit und setzt `zeitzone_unbekannt`. Dann dem Nutzer sagen, dass die Uhrzeit abweichen kann. Ändern geht für solche Termine nur in der Kalender-App.
+Ein Termin ohne Ende hat `ende: null` und bleibt beim Verschieben ohne Ende, solange weder `--bis` noch `--dauer` angegeben ist. Ein ganztägiger Termin ohne Ende bleibt ohne Ende, solange `--tage` fehlt. `DURATION` mit ganzen Tagen zählt in der Zeitzone von DTSTART, bei UTC also genau 24 Stunden je Tag. Das gilt auch beim Verschieben: Ein Tag bleibt ein Kalendertag, auch über die Zeitumstellung. Ist eine Zeitzone unbekannt (etwa ein Windows-Name), zeigt das Programm die Uhrzeit als Berliner Zeit und setzt `zeitzone_unbekannt`. Dann dem Nutzer sagen, dass die Uhrzeit abweichen kann. Ändern geht für solche Termine nur in der Kalender-App.
 
 | `fehlerart` | Bedeutung | Reaktion |
 | --- | --- | --- |
@@ -78,7 +79,7 @@ Ein Termin ohne Ende hat `ende: null` und bleibt beim Verschieben ohne Ende, sol
 - Nur HTTPS zu `caldav.icloud.com` und `pNN-caldav.icloud.com`, auch bei Leseweiterleitungen. PUT und DELETE folgen keiner Weiterleitung.
 - Erlaubte Methoden: PROPFIND, REPORT, PUT, DELETE. PUT nur mit `If-None-Match: *` (neu) oder `If-Match: <ETag>` (genau die gelesene Fassung), DELETE nur mit `If-Match`. Für bestehende Termine ist ein einzelner starker ETag nötig. Diese Sperre sitzt in der untersten HTTP-Funktion.
 - Regeln in VTIMEZONE gehören zur Zeitzone. Serientermine und Einladungen (ORGANIZER/ATTENDEE) werden nie geändert oder gelöscht, damit iCloud keine Nachrichten an Teilnehmer verschickt.
-- `anlegen` prüft vor dem Schreiben auf gleichen Titel und Beginn (`bereits_vorhanden`), außer mit `--trotzdem`. Gleichzeitige Aufrufe können beide eine leere Suche sehen. Anlegen in der Vergangenheit ist gesperrt.
+- `anlegen` prüft vor dem Schreiben auf gleichen Titel und Beginn (`bereits_vorhanden`), außer mit `--trotzdem`. Ist im Zeitraum ein Termin nicht lesbar oder gibt es eine gleichnamige Serie, die der Server nicht aufgelöst hat, stoppt es mit `konflikt`. Dann in der Kalender-App prüfen. Gleichzeitige Aufrufe können beide eine leere Suche sehen. Anlegen in der Vergangenheit ist gesperrt.
 - Das Passwort wird nie ausgegeben. Fehlermeldungen enthalten keine Tracebacks.
 
 ## iCloud-Besonderheiten

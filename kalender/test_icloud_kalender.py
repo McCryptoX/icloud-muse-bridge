@@ -431,6 +431,95 @@ class Schreiben(Basis):
         d = self.ok("verschieben", "--kalender", "Privat", "--id", "A", "--dauer", 30)
         self.assertEqual(datetime.fromisoformat(d["nachher"]["ende"]), self.um(1, 10))
 
+    def test_k1_kennung_mit_leerzeichen_am_rand_wird_nicht_verwechselt(self):
+        # Prüfbericht Release 6, K1: "K" und "K " sind zwei Termine.
+        self.server.ablegen("home", "eins.ics", ics("K", self.um(1, 8), self.um(1, 9), "Eins"))
+        self.server.ablegen("home", "zwei.ics", ics("K ", self.um(2, 8), self.um(2, 9), "Zwei"))
+        eins = self.ok("termine", "--datum", self.tag(1).isoformat(), "--kalender", "Privat")["termine"][0]
+        self.assertEqual(eins["id"], "K")
+        d = self.ok("loeschen", "--kalender", "Privat", "--id", "K", "--probe")
+        self.assertEqual(d["termin"]["titel"], "Eins")
+        zwei = self.ok("termine", "--datum", self.tag(2).isoformat(), "--kalender", "Privat")["termine"][0]
+        self.assertNotIn("id", zwei)
+        self.assertIn("Kalender-App", zwei["hinweis_id"])
+        for befehl in (("aendern", "--titel", "Ersetzt"), ("loeschen",)):
+            with self.subTest(befehl=befehl[0]):
+                self.ok(befehl[0], "--kalender", "Privat", "--id", "K", "--probe", *befehl[1:])
+        self.assertEqual(self.ok("loeschen", "--kalender", "Privat", "--id", "K")["termin"]["titel"], "Eins")
+        self.assertEqual([u.rsplit("/", 1)[1] for u in self.server.res], ["zwei.ics"])
+        self.fehler("nicht_gefunden", "loeschen", "--kalender", "Privat", "--id", "K")
+        self.assertIn("UID:K \r\n", self.server.res[f"{HOST}{HOME}home/zwei.ics"]["ics"])
+
+    def test_k2_dublettenpruefung_mit_unlesbarem_termin_oder_serie(self):
+        # Prüfbericht Release 6, K2: ohne vollständiges Bild kein stilles Anlegen.
+        utc = "%Y%m%dT%H%M%SZ"
+        self.server._im_zeitraum = lambda text, von, bis: True
+        defekt = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:D\r\n"
+                  f"DTSTART:{self.um(1, 10).astimezone(k.timezone.utc).strftime(utc)}\r\n"
+                  "DTEND:kaputt\r\nSUMMARY:Pruefung\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        serie = ics("S", self.um(0, 23, 30), self.um(0, 23, 45), "Training", extra="RRULE:FREQ=DAILY;COUNT=3\r\n")
+        for text, titel in ((defekt, "Pruefung"), (serie, "Training")):
+            with self.subTest(titel=titel):
+                self.server.res.clear()
+                self.server.log.clear()
+                self.server.ablegen("home", "x.ics", text)
+                d = self.fehler("konflikt", "anlegen", "--kalender", "Privat", "--titel", titel,
+                                "--datum", self.tag(1).isoformat(), "--von", "10:00")
+                self.assertIn("Dublette", d["fehler"])
+                self.assertNotIn("PUT", self.server.log)
+                self.ok("anlegen", "--kalender", "Privat", "--titel", titel, "--datum", self.tag(1).isoformat(),
+                        "--von", "10:00", "--trotzdem")
+                self.assertEqual(self.server.log.count("PUT"), 1)
+        # Ein fehlerfreier, leerer Zeitraum legt weiter an.
+        self.server.res.clear()
+        self.assertTrue(self.ok("anlegen", "--kalender", "Privat", "--titel", "Neu", "--datum",
+                                self.tag(1).isoformat(), "--von", "11:00")["angelegt"])
+
+    def test_k3_ganzer_tag_als_dauer_bleibt_beim_verschieben_ein_kalendertag(self):
+        # Prüfbericht Release 6, K3: P1D über die Zeitumstellung, Herbst und Frühjahr.
+        for alt, neu, ende in (("20991023", "2099-10-24", datetime(2099, 10, 25, 14, tzinfo=k.BERLIN)),
+                               ("20990327", "2099-03-28", datetime(2099, 3, 29, 14, tzinfo=k.BERLIN))):
+            with self.subTest(neu=neu):
+                self.server.res.clear()
+                self.server.ablegen("home", "P.ics", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:P\r\n"
+                                    f"DTSTART;TZID=Europe/Berlin:{alt}T140000\r\nDURATION:P1D\r\n"
+                                    "SUMMARY:Tag\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+                d = self.ok("verschieben", "--kalender", "Privat", "--id", "P", "--datum", neu)
+                self.assertEqual(datetime.fromisoformat(d["nachher"]["ende"]), ende)
+                neu_ics = next(iter(self.server.res.values()))["ics"]
+                self.assertEqual(datetime.fromisoformat(k._nur_ein_termin(neu_ics, "Privat")["ende"]), ende)
+        # PT24H sind 24 Stunden, auch über die Umstellung.
+        self.server.res.clear()
+        self.server.ablegen("home", "P.ics", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:P\r\n"
+                            "DTSTART;TZID=Europe/Berlin:20991023T140000\r\nDURATION:PT24H\r\n"
+                            "SUMMARY:Tag\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        d = self.ok("verschieben", "--kalender", "Privat", "--id", "P", "--datum", "2099-10-24")
+        self.assertEqual(datetime.fromisoformat(d["nachher"]["ende"]), datetime(2099, 10, 25, 13, tzinfo=k.BERLIN))
+
+    def test_k4_vorschau_zeigt_die_notiz(self):
+        # Prüfbericht Release 6, K4.
+        self.server.ablegen("home", "A.ics", ics("A", self.um(1, 8), self.um(1, 9), extra="DESCRIPTION:Test A\r\n"))
+        d = self.ok("aendern", "--kalender", "Privat", "--id", "A", "--notiz", "Test B", "--probe")
+        self.assertEqual(d["notiz"], {"vorher": "Test A", "nachher": "Test B"})
+        d = self.ok("aendern", "--kalender", "Privat", "--id", "A", "--notiz", "", "--probe")
+        self.assertEqual(d["notiz"], {"vorher": "Test A", "nachher": None})
+        self.assertNotIn("PUT", self.server.log)
+        self.assertNotIn("notiz", self.ok("aendern", "--kalender", "Privat", "--id", "A", "--titel", "X", "--probe"))
+        self.assertNotIn("_notiz", json.dumps(self.ok("termine", "--datum", "morgen")))
+
+    def test_k5_ganztaegig_ohne_ende_bleibt_ohne_ende(self):
+        # Prüfbericht Release 6, K5.
+        self.server.ablegen("home", "G.ics", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:G\r\n"
+                            f"DTSTART;VALUE=DATE:{self.tag(2):%Y%m%d}\r\nSUMMARY:Frei\r\n"
+                            "END:VEVENT\r\nEND:VCALENDAR\r\n")
+        d = self.ok("verschieben", "--kalender", "Privat", "--id", "G", "--datum", self.tag(5).isoformat())
+        self.assertIsNone(d["nachher"]["ende"])
+        neu = next(r["ics"] for r in self.server.res.values() if "UID:G" in r["ics"])
+        self.assertNotIn("DTEND", neu)
+        self.assertIn(f"DTSTART;VALUE=DATE:{self.tag(5):%Y%m%d}", neu)
+        d = self.ok("verschieben", "--kalender", "Privat", "--id", "G", "--tage", 2)
+        self.assertEqual(d["nachher"]["ende"], (self.tag(5) + timedelta(days=2)).isoformat())
+
     def test_einzeltermin_mit_zeitzonenregel(self):
         zone = ("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\n"
                 "DTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n"
