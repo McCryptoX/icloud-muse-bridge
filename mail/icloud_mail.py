@@ -42,8 +42,12 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.19"
-AENDERUNGEN = """2026-12-18.19
+VERSION = "2026-12-18.20"
+AENDERUNGEN = """2026-12-18.20
+  „Mit Apple anmelden“ auch unter der neuen Relay-Domain private.icloud.com (Nachfolger von
+  privaterelay.appleid.com). Gleiche Bedingungen für den Beleg "apple-relay". Hide My Email bleibt
+  unter icloud.com und erhält diesen Beleg weiterhin nie.
+2026-12-18.19
   Relay-Absender: Ursprungsdomain auch mit Endungen außerhalb der festen Liste (z. B. .app).
   „Mit Apple anmelden“ (privaterelay.appleid.com) über Apples Relay ohne Signatur des Absenders:
   urteil ok mit beleg "apple-relay", wenn Apples Signatur From und To deckt, SPF und DMARC für
@@ -1910,7 +1914,7 @@ def _direkter_apple_block(mail, block, von, ref):
     if (len(methoden) < 5 or methoden[:3] != ["bimi", "arc", "dmarc"]
             or methoden[-1] != "spf" or any(k != "dkim" for k in methoden[3:-1])):
         return False
-    if (domain(von) != ref or ref == "privaterelay.appleid.com"
+    if (domain(von) != ref or ref in _APPLE_RELAYS
             or (ref == "icloud.com" and "_at_" in von)):
         return False
     felder = mail.get_all("From", [])
@@ -1999,7 +2003,7 @@ def _apple_einzelblock(mail, block):
     ref = domain(dom) if "@" in dom else dom
     von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
     claim = _relay_claim(von)
-    if claim and (_ist_apple_host(ref) or ref == "privaterelay.appleid.com"):
+    if claim and (_ist_apple_host(ref) or ref in _APPLE_RELAYS):
         ref = claim
     if not ref or "." not in ref or _ist_suffix_stamm(ref):
         return []
@@ -2147,12 +2151,19 @@ _RELAY_TLD = {"test", "de", "com", "net", "org", "eu", "at", "ch", "nl", "fr", "
               "uk", "us", "io", "info", "biz", "online", "shop", "email", "mail"}
 
 
+# Relay-Domains von „Mit Apple anmelden“. Dorthin stellt Apple nur Mails registrierter Absender zu.
+# private.icloud.com ist seit 2026 die Domain für neue Adressen, die alte gilt weiter.
+# Hide My Email (icloud.com) gehört nicht dazu: Dorthin darf jeder schreiben.
+_APPLE_RELAYS = ("privaterelay.appleid.com", "private.icloud.com")
+
+
 def _relay_claim(von):
     """Erkenne eine oder zwei Apple-Kennungen hinter der Ursprungsdomain."""
-    m = re.search(r"_at_(.+)@(?:privaterelay\.appleid|icloud)\.com$", von or "")
+    m = re.search(r"_at_(.+)@(?:privaterelay\.appleid\.com|private\.icloud\.com|icloud\.com)$", von or "")
     if not m:
         return ""
-    alt = re.search(r"_at_(.+?)(?:_[a-z0-9]{6,})?@(?:privaterelay\.appleid|icloud)\.com$", von or "")
+    alt = re.search(r"_at_(.+?)(?:_[a-z0-9]{6,})?@(?:privaterelay\.appleid\.com|private\.icloud\.com|icloud\.com)$",
+                    von or "")
     legacy = alt[1].replace("_", ".") if alt else ""
     teile = m[1].split("_")
     treffer = None
@@ -2170,19 +2181,18 @@ def _relay_claim(von):
     return legacy
 
 
-_APPLE_RELAY = "privaterelay.appleid.com"
-
-
 def _apple_relay_beleg(mail, auth):
     """„Mit Apple anmelden“: Apples Relay leitet nur Mails registrierter Absender des Anbieters weiter.
 
     Belegt ist damit der Anbieter, zu dem die Relay-Adresse gehört, nicht die Absenderdomain. Verlangt:
-    eine Relay-Adresse als einziger Empfänger, deren Kennung im umgeschriebenen Absender steht, DMARC
-    und SPF für privaterelay.appleid.com und genau eine passende Apple-Signatur über From und To.
+    eine Relay-Adresse derselben Relay-Domain als einziger Empfänger, deren Kennung im umgeschriebenen
+    Absender steht, DMARC und SPF für diese Relay-Domain und genau eine passende Apple-Signatur über
+    From und To.
     Für Hide-My-Email-Adressen unter icloud.com gilt das nicht, dorthin darf jeder schreiben.
     """
     von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
-    if domain(von) != _APPLE_RELAY or not _relay_claim(von):
+    relay = domain(von)
+    if relay not in _APPLE_RELAYS or not _relay_claim(von):
         return False
     an = mail.get_all("To") or []
     adressen = email.utils.getaddresses([str(x) for x in an])
@@ -2190,7 +2200,7 @@ def _apple_relay_beleg(mail, auth):
         return False
     empfaenger = adressen[0][1].lower()
     kennung = empfaenger.partition("@")[0]
-    if domain(empfaenger) != _APPLE_RELAY or not re.fullmatch(r"[a-z0-9]{6,}", kennung):
+    if domain(empfaenger) != relay or not re.fullmatch(r"[a-z0-9]{6,}", kennung):
         return False
     if kennung not in von.partition("@")[0].split("_")[-2:]:
         return False
@@ -2198,21 +2208,21 @@ def _apple_relay_beleg(mail, auth):
     dmarc = [z for z in text if z.startswith("dmarc.icloud.com;")]
     spf = [z for z in text if z.startswith("spf.icloud.com;")]
     if (len(dmarc) != 1 or not re.fullmatch(r"dmarc\.icloud\.com;\s*dmarc\s*=\s*pass\s+header\.from\s*=\s*"
-                                            r"privaterelay\.appleid\.com", dmarc[0].strip())):
+                                            + re.escape(relay), dmarc[0].strip())):
         return False
     if len(spf) != 1:
         return False
     treffer_spf = re.fullmatch(r"spf\.icloud\.com;\s*spf\s*=\s*pass\b.*?\bsmtp\.mailfrom\s*=\s*([^\s;]+)",
                                _ohne_kommentar(spf[0]).strip())
-    if not treffer_spf or domain(treffer_spf[1].strip("<>")) != _APPLE_RELAY:
+    if not treffer_spf or domain(treffer_spf[1].strip("<>")) != relay:
         return False
     signaturen = _signaturen(mail)
     for e in _parse_dkim_auth_results(auth):
-        if e["status"] != "pass" or e["d"] != _APPLE_RELAY or len(e["b"]) < 4:
+        if e["status"] != "pass" or e["d"] != relay or len(e["b"]) < 4:
             continue
         # Apple nennt hier keinen Selektor. Domain und Signaturanfang müssen eindeutig passen.
         treffer = _dkim_treffer(e, signaturen, ohne_selektor_erlaubt=True)
-        if (len(treffer) == 1 and treffer[0]["d"].lower() == _APPLE_RELAY
+        if (len(treffer) == 1 and treffer[0]["d"].lower() == relay
                 and {"from", "to"} <= set(treffer[0]["h"].lower().replace(" ", "").split(":"))):
             return True
     return False
@@ -2229,7 +2239,7 @@ def header_pruefung(mail):
     vd = domain(von)
     auth_list = _vertrauenswuerdige_auth_header(mail)
     auth = " ; ".join(auth_list).lower()
-    ist_relay_adr = (vd == "privaterelay.appleid.com") or (vd == "icloud.com" and "_at_" in von)
+    ist_relay_adr = (vd in _APPLE_RELAYS) or (vd == "icloud.com" and "_at_" in von)
     relay_claim = _relay_claim(von) if ist_relay_adr else ""
 
     dmarc_hits = re.findall(r"(?:^|;)\s*dmarc\s*=\s*(pass|fail|softfail|neutral|none|bestguesspass|temperror|permerror)\b(?:[^;]*?\bheader\.from\s*=\s*([^\s;]+))?", auth)
@@ -2271,14 +2281,14 @@ def header_pruefung(mail):
 
     if ist_relay_adr:
         ref = relay_claim or dmarc_from or vd
-        if relay_claim and dmarc_from and not (passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from == "privaterelay.appleid.com"):
+        if relay_claim and dmarc_from and not (passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from in _APPLE_RELAYS):
             warn.append(f"Apple-Relay-Absender ({relay_claim}) weicht von DMARC header.from ({dmarc_from}) ab")
         herkunft_belegt = not relay_claim or any(passt(d, relay_claim) for d in gut + spf_pass_doms
                                                      + ([dmarc_from] if dmarc == "pass" else []))
         apple_beleg = not herkunft_belegt and bool(auth_list) and _apple_relay_beleg(mail, auth_list)
         if not herkunft_belegt and not apple_beleg:
             warn.append("Ursprungsdomain der Relay-Adresse nicht bestätigt")
-        relay_dom_ok = (not relay_claim) or (not dmarc_from) or passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from == "privaterelay.appleid.com"
+        relay_dom_ok = (not relay_claim) or (not dmarc_from) or passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from in _APPLE_RELAYS
         relay_belegt = bool(auth_list) and relay_dom_ok and (
             (dmarc == "pass" and not dmarc_mehrdeutig)
             or any(passt(d, ref) for d in gut)
@@ -2294,10 +2304,10 @@ def header_pruefung(mail):
     if not auth_list:
         warn.append("Keine vertrauenswürdigen Apple-Authentication-Results")
 
-    ausger = any(passt(d, ref) for d in gut) or (relay and dmarc == "pass" and any(_ist_apple_host(d) or d == "privaterelay.appleid.com" for d in gut))
-    spf_ausger = any(passt(d, ref) for d in spf_pass_doms) or (relay and dmarc == "pass" and any(_ist_apple_host(d) or d == "privaterelay.appleid.com" for d in spf_pass_doms))
+    ausger = any(passt(d, ref) for d in gut) or (relay and dmarc == "pass" and any(_ist_apple_host(d) or d in _APPLE_RELAYS for d in gut))
+    spf_ausger = any(passt(d, ref) for d in spf_pass_doms) or (relay and dmarc == "pass" and any(_ist_apple_host(d) or d in _APPLE_RELAYS for d in spf_pass_doms))
     dmarc_gueltig = (dmarc == "pass") and (not dmarc_mehrdeutig) and (
-        (relay and (not relay_claim or not dmarc_from or passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from == "privaterelay.appleid.com"))
+        (relay and (not relay_claim or not dmarc_from or passt(dmarc_from, relay_claim) or _ist_apple_host(dmarc_from) or dmarc_from in _APPLE_RELAYS))
         or ((not relay) and ((not dmarc_from) or passt(dmarc_from, ref)))
     ) and not any("weicht von DMARC" in w for w in warn)
 
@@ -2367,7 +2377,7 @@ def absender_domains(mail):
     """Alle Domains, unter denen ein Abmelde-Eintrag diese Mail wiedererkennt (inkl. Apple Relay)."""
     von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
     h = header_pruefung(mail)
-    d = {h["absenderdomain"], h["originaldomain"]} - {"", "privaterelay.appleid.com", "icloud.com"}
+    d = {h["absenderdomain"], h["originaldomain"]} - {"", "icloud.com", *_APPLE_RELAYS}
     claim = _relay_claim(von)
     return d, ("." + claim if claim else "")
 

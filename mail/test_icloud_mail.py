@@ -3360,6 +3360,56 @@ class TestAppleRelayBeleg(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(m._apple_relay_beleg(mail, auth))
 
+    @staticmethod
+    def neue_domain(mail, *, ziel="private.icloud.com", ausser=()):
+        """Dieselbe Mail unter einer anderen Domain, wahlweise mit einzelnen Kopfzeilen unverändert."""
+        zeilen = []
+        for k, v in mail.raw_items():
+            z = f"{k}: {v}"
+            if not z.lower().startswith(tuple(ausser)):
+                z = z.replace("privaterelay.appleid.com", ziel)
+            zeilen.append(z)
+        return email.message_from_bytes("\r\n".join(zeilen).encode(), policy=email.policy.default)
+
+    def test_neue_relay_domain_gilt_wie_die_alte(self):
+        mail = self.neue_domain(self.kopf())
+        e = m.header_pruefung(mail)
+        self.assertEqual((e["urteil"], e["beleg"], e["ueber_apple_relay"], e["originaldomain"]),
+                         ("ok", "apple-relay", True, "mail.shop.test"), e["warnungen"])
+        self.assertFalse(m.echtheit_voll(e))
+        self.assertFalse(m.oneclick_dkim_ok(mail, e))
+        self.assertEqual(m._relay_claim("noreply_at_mail_shop_test_abc123xyz9_1a2b3c4d@private.icloud.com"),
+                         "mail.shop.test")
+        d, endung = m.absender_domains(mail)
+        self.assertNotIn("private.icloud.com", d)
+        self.assertEqual(endung, ".mail.shop.test")
+
+    def test_neue_relay_domain_mit_abweichungen_bleibt_auffaellig(self):
+        for name, abw in {"andere Relay-Kennung in To": dict(an=("zzz999yyy8@privaterelay.appleid.com",)),
+                          "To nicht signiert": dict(h="Content-Type:Date:From:Subject"),
+                          "DMARC für fremde Domain": dict(dmarc_from="other.test"),
+                          "SPF für fremde Domain": dict(mailfrom="bounce@other.test")}.items():
+            with self.subTest(name):
+                e = m.header_pruefung(self.neue_domain(self.kopf(**abw)))
+                self.assertFalse(e["urteil"] == "ok" and e["beleg"] == "apple-relay", (name, e))
+
+    def test_relay_domains_nicht_gemischt(self):
+        # Alles unter der neuen Domain bis auf eine Stelle: Jede Prüfung muss dieselbe Relay-Domain nennen.
+        for teil in ("to:", "authentication-results: dmarc", "authentication-results: spf",
+                     "authentication-results: dkim", "dkim-signature"):
+            with self.subTest(teil):
+                e = m.header_pruefung(self.neue_domain(self.kopf(), ausser=(teil,)))
+                self.assertFalse(e["urteil"] == "ok" and e["beleg"] == "apple-relay", (teil, e))
+        # Ergebnis und Signatur beide noch unter der alten Domain: passen zueinander, aber nicht zum Absender.
+        e = m.header_pruefung(self.neue_domain(self.kopf(), ausser=("authentication-results: dkim", "dkim-signature")))
+        self.assertFalse(e["urteil"] == "ok" and e["beleg"] == "apple-relay", e)
+
+    def test_hide_my_email_auch_mit_stimmigen_ergebnissen_ohne_beleg(self):
+        # Hide My Email liegt unter icloud.com. Dorthin darf jeder schreiben, auch wenn alles zusammenpasst.
+        e = m.header_pruefung(self.neue_domain(self.kopf(), ziel="icloud.com"))
+        self.assertNotEqual(e["beleg"], "apple-relay", e)
+        self.assertFalse(m.echtheit_voll(e) and e["urteil"] == "ok" and e["ueber_apple_relay"], e)
+
     def test_echtheit_voll(self):
         self.assertTrue(m.echtheit_voll({"urteil": "ok", "beleg": "absender"}))
         self.assertFalse(m.echtheit_voll({"urteil": "ok", "beleg": "apple-relay"}))
