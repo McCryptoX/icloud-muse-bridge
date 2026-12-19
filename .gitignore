@@ -39,6 +39,17 @@
 !/update/test_muse_update.py
 !/update/BETRIEB.md
 
+!/variante/
+/variante/*
+!/variante/anbieter.py
+!/variante/imap_mail.py
+!/variante/caldav_kalender.py
+!/variante/test_imap_mail.py
+!/variante/test_caldav_kalender.py
+!/variante/paket_bauen.py
+!/variante/BETRIEB.md
+!/variante/zugang.example.json
+
 !/release/
 /release/*
 !/release/STAND.json
