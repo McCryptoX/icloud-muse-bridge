@@ -43,8 +43,12 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.25"
-AENDERUNGEN = """2026-12-18.25
+VERSION = "2026-12-19.26"
+AENDERUNGEN = """2026-12-19.26
+  Absender ohne DMARC-Regel (dmarc=none): Nennt Apple keinen Selektor, gilt die Mail als echt, wenn SPF
+  und jedes DKIM-Ergebnis exakt für die Absender- oder Ursprungsdomain bestehen. Unterdomains, übergeordnete
+  Domains und Signaturen Dritter reichen dafür nicht. Kein neuer One-Click-Weg.
+2026-12-18.25
   Nach dem Antigravity-Bericht zu Release 9: Ein Anhangsjournal aus .23 ohne Kontokennung gilt als fremd,
   wenn nur Mails eines anderen Kontos den Anhang nennen. Eine alte Abmelde-Freigabe ohne Domain lässt
   sich als angenommen klären, ohne Abmeldungen.json zu ändern.
@@ -2009,6 +2013,28 @@ def _dkim_treffer(e, signaturen, *, ohne_selektor_erlaubt=False):
             and (not e["b"] or sig["b"].startswith(e["b"]))]
 
 
+def _ohne_dmarc_regel(dmarc, spf, dkim, ref):
+    """dmarc=none: Die Domain veröffentlicht keine DMARC-Regel. Belegt ist die Mail dann nur, wenn SPF
+    und jedes DKIM-Ergebnis exakt für die Absenderdomain bestehen. Das ist mindestens so streng wie ein
+    DMARC-pass, der ein ausgerichtetes DKIM- oder SPF-Ergebnis verlangt. Eine Unterdomain, eine
+    übergeordnete Domain oder eine Signatur eines Dritten reichen hier nicht.
+
+    dmarc und spf: der Text nach dem Prüfdienst. dkim: alle DKIM-Klauseln des Apple-Blocks.
+    """
+    ref = (ref or "").lower()
+    if not ref or "." not in ref or _ist_suffix_stamm(ref):
+        return False
+    if not re.fullmatch(r"dmarc\s*=\s*none\s+header\.from\s*=\s*" + re.escape(ref), dmarc.strip(), re.I):
+        return False
+    if not re.fullmatch(r"spf\s*=\s*pass\s+smtp\.mailfrom\s*=\s*(?:[^@\s;<>]+@)?" + re.escape(ref),
+                        _ohne_kommentar(spf).strip(), re.I):
+        return False
+    return bool(dkim) and all(
+        re.fullmatch(r"dkim\s*=\s*pass(?:\s+header\.[dbi]\s*=\s*[^;\s]+)+", k.strip(), re.I)
+        and re.search(r"(?:^|\s)header\.d\s*=\s*" + re.escape(ref) + r"(?=\s|$)", k, re.I)
+        for k in dkim)
+
+
 def _direkter_apple_block(mail, block, von, ref):
     """Enger Nachweis für direkte Mails, wenn Apple header.s nicht ausgibt.
 
@@ -2028,7 +2054,9 @@ def _direkter_apple_block(mail, block, von, ref):
             or len(getattr(felder[0], "addresses", ())) != 1
             or felder[0].addresses[0].addr_spec.lower() != von):
         return False
-    if not re.fullmatch(r"dmarc\s*=\s*pass\s+header\.from\s*=\s*" + re.escape(ref), block[2][1], re.I):
+    ohne_regel = _ohne_dmarc_regel(block[2][1], block[-1][1], [w for _, w in block[3:-1]], ref)
+    if not ohne_regel and not re.fullmatch(r"dmarc\s*=\s*pass\s+header\.from\s*=\s*" + re.escape(ref),
+                                           block[2][1], re.I):
         return False
     spf = re.fullmatch(r"spf\s*=\s*pass\s+smtp\.mailfrom\s*=\s*(?:[^@\s;<>]+@)?"
                        + re.escape(ref), block[-1][1], re.I)
@@ -2113,9 +2141,14 @@ def _apple_einzelblock(mail, block):
         ref = claim
     if not ref or "." not in ref or _ist_suffix_stamm(ref):
         return []
+    def _rest(zeile):
+        return zeile.partition(";")[2]
     relay_ohne_selektor = bool(
         claim and passt(ref, claim)
-        and re.match(r"dmarc\.icloud\.com;\s*dmarc\s*=\s*pass(?=\s|;|$)", ergebnisse["dmarc"][0], re.I)
+        and (re.match(r"dmarc\.icloud\.com;\s*dmarc\s*=\s*pass(?=\s|;|$)", ergebnisse["dmarc"][0], re.I)
+             or (ref == claim and len(ergebnisse["spf"]) == 1 and _ohne_dmarc_regel(
+                 _rest(ergebnisse["dmarc"][0]), _rest(ergebnisse["spf"][0]),
+                 [k for z in ergebnisse["dkim"] for k in _rest(z).split(";") if k.strip()], ref)))
     )
     signaturen = _signaturen(mail)
     zugeordnet = False

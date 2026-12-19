@@ -2438,6 +2438,137 @@ class TestDirektAblauf(MailTestBasis):
         self.assertFalse(any(c.startswith(("CREATE", "UID MOVE")) for c in self.s.befehle))
 
 
+class TestOhneDmarcRegel(unittest.TestCase):
+    """dmarc=none: Die Domain hat keine DMARC-Regel, Apple nennt keinen Selektor.
+
+    Aufbau wie bei einer echten Hide-My-Email-Mail vom 19.12.2026 (Debug-Fall), alle Werte synthetisch.
+    Belegt nur, wenn SPF und jedes DKIM-Ergebnis exakt für die Ursprungsdomain bestehen.
+    """
+    VON = "Shop Pay <pay_at_shop_test_abc12345_def67890@icloud.com>"
+
+    @classmethod
+    def beispiel(cls, von=None):
+        return "\r\n".join([
+            "Return-path: <no-reply_at_shop_test_xyz98765_def67890@icloud.com>",
+            "Original-recipient: rfc822;test@example.test",
+            "Received: from p00-icloudmta-smtpin-sample by p179-mailgateway-smtp-sample (mailgateway 1) with SMTP id x",
+            "X-Apple-MoveToFolder: INBOX", "X-Apple-Action: MOVE_TO_FOLDER/INBOX", "X-Apple-UUID: x",
+            "Received: from mta1.versand.example.test (mta1.versand.example.test [192.0.2.10]) by "
+            "p00-icloudmta-smtpin-sample (Postfix) with ESMTPS id A1",
+            "X-ICL-RepId: x", "X-ICL-Info: x", "X-ICL-Score: 0",
+            'Authentication-Results: bimi.icloud.com; bimi=skipped reason="insufficient dmarc"',
+            "X-ARC-Info: policy=fail",
+            "Authentication-Results: arc.icloud.com; arc=none",
+            "Authentication-Results: dmarc.icloud.com; dmarc=none header.from=shop.test",
+            "X-DMARC-Policy: v=none", "X-DMARC-Info: none",
+            "Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=shop.test header.i=@shop.test header.b=Shop5678",
+            "Received-SPF: pass (spf.icloud.com: domain of no-reply@shop.test designates 192.0.2.10 as permitted sender)",
+            "Authentication-Results: spf.icloud.com; spf=pass (spf.icloud.com: domain of no-reply@shop.test "
+            "designates 192.0.2.10 as permitted sender) smtp.mailfrom=no-reply@shop.test",
+            "Received: from relay2.versand.example.test by relay1.versand.example.test with ESMTPS id B2",
+            "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=shop.test; s=versand; t=1;",
+            "\tbh=AAAA; h=Date:From:Reply-To:To:Subject; b=Shop5678abcdEFGH",
+            "Received: from app.shop.test by relay2.versand.example.test with ESMTPSA id C3",
+            "Date: Sat, 19 Dec 2026 14:33:16 +0100",
+            "From: " + (von or cls.VON),
+            "Reply-To: hilfe_at_dienst_test_qwe45678_def67890@icloud.com",
+            "To: test@example.test",
+            "Message-ID: <beispiel@shop.test>",
+            "Subject: Zahlung bestätigt",
+            "MIME-Version: 1.0", "", "Text",
+        ])
+
+    @staticmethod
+    def auswertung(text):
+        return m.header_pruefung(m.email.message_from_bytes(text.encode(), policy=m.email.policy.default))
+
+    def test_hide_my_email_ohne_dmarc_regel_ist_belegt(self):
+        e = self.auswertung(self.beispiel())
+        self.assertEqual((e["urteil"], e["beleg"]), ("ok", "absender"), e["warnungen"])
+        self.assertEqual((e["dmarc"], e["spf"], e["dkim"], e["originaldomain"]), ("none", "pass", "pass", "shop.test"))
+        self.assertTrue(e["ueber_apple_relay"])
+        self.assertTrue(m.anhaenge_erlaubt(e))
+        self.assertTrue(m.echtheit_voll(e))
+
+    def test_jede_abweichung_bleibt_auffaellig(self):
+        s = self.beispiel()
+        spf = "smtp.mailfrom=no-reply@shop.test"
+        dkim = "dkim=pass header.d=shop.test header.i=@shop.test header.b=Shop5678"
+        fremde = ("Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=dienst.test header.b=Dien1234\r\n"
+                  "Received-SPF:")
+        faelle = {
+            "SPF für Bounce-Domain": (spf, "smtp.mailfrom=bounce@bounces.versand.example.test"),
+            "SPF für Unterdomain": (spf, "smtp.mailfrom=no-reply@mail.shop.test"),
+            "SPF softfail": ("spf=pass (spf", "spf=softfail (spf"),
+            "SPF fail": ("spf=pass (spf", "spf=fail (spf"),
+            "SPF none": ("spf=pass (spf", "spf=none (spf"),
+            "DKIM für Unterdomain": (dkim, dkim.replace("header.d=shop.test", "header.d=mail.shop.test")),
+            "DKIM fail": (dkim, dkim.replace("dkim=pass", "dkim=fail")),
+            "DKIM neutral": (dkim, dkim.replace("dkim=pass", "dkim=neutral")),
+            "DKIM mit Selektor eines anderen Schlüssels": (dkim, dkim + " header.s=anders"),
+            "zusätzliche Signatur eines Dritten": ("Received-SPF:", fremde),
+            "DMARC fail": ("dmarc=none", "dmarc=fail"),
+            "DMARC temperror": ("dmarc=none", "dmarc=temperror"),
+            "DMARC permerror": ("dmarc=none", "dmarc=permerror"),
+            "DMARC für fremde Domain": ("dmarc=none header.from=shop.test", "dmarc=none header.from=fremd.test"),
+            "zweite DMARC-Zeile": ("X-DMARC-Policy: v=none",
+                                   "Authentication-Results: dmarc.icloud.com; dmarc=none header.from=shop.test"),
+            "Relay-Adresse für fremde Domain": ("pay_at_shop_test_", "pay_at_fremd_test_"),
+            "Signaturanfang zu kurz": ("header.b=Shop5678", "header.b=Shop567"),
+            "Signatur ohne From": ("h=Date:From:Reply-To", "h=Date:Reply-To"),
+            "Signatur einer Unterdomain": ("d=shop.test; s=versand", "d=mail.shop.test; s=versand"),
+            "zweite Signatur mit gleichem Anfang": ("\tbh=AAAA; h=Date:From:Reply-To:To:Subject; b=Shop5678abcdEFGH",
+                                                    "\tbh=AAAA; h=Date:From:Reply-To:To:Subject; b=Shop5678abcdEFGH\r\n"
+                                                    "DKIM-Signature: v=1; d=shop.test; s=zwei; h=from; b=Shop5678zzzz"),
+            "Apple-Block unter fremder Zustellung": ("X-ICL-RepId: x", "Received: from fremd.test by mx.fremd.test\r\nX-ICL-RepId: x"),
+            "SPF-Zeile fehlt": ("Authentication-Results: spf.icloud.com; spf=pass", "X-SPF: spf=pass"),
+        }
+        for name, (alt, ersatz) in faelle.items():
+            with self.subTest(name):
+                self.assertEqual(s.count(alt), 1, alt)
+                self.assertEqual(self.auswertung(s.replace(alt, ersatz))["urteil"], "auffaellig")
+
+    def test_kein_neuer_abmeldeweg(self):
+        kopf = "List-Unsubscribe: <https://shop.test/abo>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nSubject:"
+        s = self.beispiel().replace("Subject:", kopf)
+        msg = m.email.message_from_bytes(s.encode(), policy=m.email.policy.default)
+        self.assertEqual(m.header_pruefung(msg)["urteil"], "ok")
+        self.assertFalse(m.oneclick_dkim_ok(msg))
+        # Auch eine Signatur über beide Abmeldefelder öffnet über diese Ausnahme keinen One-Click-Weg.
+        s = s.replace("h=Date:From:Reply-To:To:Subject", "h=Date:From:To:Subject:List-Unsubscribe:List-Unsubscribe-Post")
+        msg = m.email.message_from_bytes(s.encode(), policy=m.email.policy.default)
+        self.assertEqual(m.header_pruefung(msg)["urteil"], "ok")
+        self.assertFalse(m.oneclick_dkim_ok(msg))
+
+    def test_direkte_mail_ohne_dmarc_regel(self):
+        direkt = self.beispiel("Shop <pay@shop.test>")
+        e = self.auswertung(direkt)
+        self.assertEqual((e["urteil"], e["beleg"], e["dmarc"]), ("ok", "absender", "none"), e["warnungen"])
+        self.assertFalse(e["ueber_apple_relay"])
+        faelle = {
+            "Signatur der übergeordneten Domain": [("header.d=shop.test", "header.d=example.test"),
+                                                   ("header.i=@shop.test", "header.i=@example.test"),
+                                                   ("d=shop.test; s=versand", "d=example.test; s=versand"),
+                                                   ("pay@shop.test", "pay@brief.example.test"),
+                                                   ("header.from=shop.test", "header.from=brief.example.test"),
+                                                   ("no-reply@shop.test", "no-reply@brief.example.test")],
+            "SPF nur für Bounce-Domain": [("smtp.mailfrom=no-reply@shop.test", "smtp.mailfrom=b@bounces.shop.test")],
+            "DMARC für andere Domain": [("header.from=shop.test", "header.from=fremd.test")],
+        }
+        for name, ersetzungen in faelle.items():
+            with self.subTest(name):
+                text = direkt
+                for alt, ersatz in ersetzungen:
+                    self.assertIn(alt, text)
+                    text = text.replace(alt, ersatz)
+                self.assertEqual(self.auswertung(text)["urteil"], "auffaellig")
+        # Mit DMARC-pass bleibt die bisherige, weitere Regel für die übergeordnete Domain bestehen.
+        text = direkt.replace("dmarc=none", "dmarc=pass")
+        for alt, ersatz in faelle["Signatur der übergeordneten Domain"]:
+            text = text.replace(alt, ersatz)
+        self.assertEqual(self.auswertung(text)["urteil"], "ok")
+
+
 class TestBestandsvertrag(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
