@@ -43,8 +43,12 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-18.24"
-AENDERUNGEN = """2026-12-18.24
+VERSION = "2026-12-18.25"
+AENDERUNGEN = """2026-12-18.25
+  Nach dem Antigravity-Bericht zu Release 9: Ein Anhangsjournal aus .23 ohne Kontokennung gilt als fremd,
+  wenn nur Mails eines anderen Kontos den Anhang nennen. Eine alte Abmelde-Freigabe ohne Domain lässt
+  sich als angenommen klären, ohne Abmeldungen.json zu ändern.
+2026-12-18.24
   korrigieren verlangt --sha256. Kontobindung auch für offene Transfers, Anhänge, Abmeldeklärung und
   Übersichten. Gerettete und zurückgeholte Mails werden aus alten Prüflisten nicht neu entschieden,
   zurueckholen findet die Entscheidung über den Zielort. Lernregeln zählen nach einem Schreibfehler
@@ -3085,8 +3089,17 @@ def ist_anhang(teil):
     return not (typ in ("text/plain", "text/html") and not teil.get_filename() and teil.get_content_disposition() != "attachment")
 
 
-def _fremder_anhang(j):
-    return bool(j and j.get("konto_hash") and j["konto_hash"] != _konto_hash())
+def _fremder_anhang(j, h=None, verlauf=None):
+    """Gehört ein Journaleintrag zu einem anderen Konto? Alte Einträge ohne konto_hash (vor .24) gelten als
+    fremd, wenn nur Verlaufseinträge eines anderen Kontos den Anhang nennen."""
+    if not j:
+        return False
+    if j.get("konto_hash"):
+        return j["konto_hash"] != _konto_hash()
+    if h is None or verlauf is None:
+        return False
+    nennen = [v for v in verlauf.values() if isinstance(v, dict) and h in (v.get("anhaenge") or [])]
+    return bool(nennen) and not any(_eigener_eintrag(v) for v in nennen)
 
 
 def anhaenge_nachziehen(verlauf, journal):
@@ -3216,7 +3229,7 @@ def cmd_anhaenge(a, z):
             if h0 in vorab:
                 continue
             vorab.append(h0)
-            if _fremder_anhang(journal.get(h0)):
+            if _fremder_anhang(journal.get(h0), h0, verlauf):
                 raise Stopp("Derselbe Anhang gehört in diesem Zustand zu einem anderen Konto. Für jedes Konto "
                             "einen eigenen Zustandsordner verwenden. Nichts geändert.")
         bestand = _lade_bestand(a.bestand) if a.bestand else None
@@ -3371,7 +3384,7 @@ def cmd_anhang_fertig(a, z):
             pfad_db = n.get("dropbox_pfad")
             if not j:
                 fehlt = "unbekannter Anhang, erst mit anhaenge bereitlegen"
-            elif _fremder_anhang(j) or (
+            elif _fremder_anhang(j, n["sha256"], verlauf) or (
                     not any(n["sha256"] in (v.get("anhaenge") or []) for v in verlauf.values() if _eigener_eintrag(v))
                     and any(n["sha256"] in (v.get("anhaenge") or []) for v in verlauf.values())):
                 fehlt = "Anhang gehört zu einer Mail eines anderen Kontos"
@@ -4479,9 +4492,8 @@ def _abmelden_klaeren(a, z):
         abm = lade(z / "Abmeldungen.json", {"eintraege": []})
         # Nur die geprüfte Absenderdomain aus der Freigabe zählt, nie der Host des Abmeldedienstes.
         d = f.get("domain").lower() if isinstance(f.get("domain"), str) and f["domain"].strip() else ""
-        if not d and a.als == "angenommen":
-            raise Stopp("Die Freigabe nennt keine Absenderdomain. Ergebnis mit abmeldung-eintragen für den "
-                        "richtigen Absender festhalten. Nichts geändert.")
+        # Alte Freigaben (vor .24) nennen keine Domain. Dann wird nur die Freigabe geklärt, und der Absender
+        # wird getrennt mit abmeldung-eintragen festgehalten. Geraten wird nichts.
         vorhanden = next((e for e in abm["eintraege"] if d and d in [x.lower() for x in e.get("domains", [])]), None)
         if vorhanden is not None and vorhanden.get("status") == "ausgenommen":
             raise Stopp(f"{vorhanden.get('name')} ist von {NUTZER} ausgenommen. Nichts geändert.")
@@ -4516,6 +4528,9 @@ def _abmelden_klaeren(a, z):
         f["geklaert_als"] = a.als
         schreibe(z / "Freigaben.json", reg)
         print(f"Freigabe {a.freigabe} geklärt durch {wer} als {a.als} ({jetzt_utc}). Nichts gesendet.")
+        if not d and a.als == "angenommen":
+            print("Die Freigabe nennt keine Absenderdomain. Abmeldungen.json ist unverändert. Den richtigen "
+                  "Absender mit abmeldung-eintragen festhalten.")
         return 0
 
 

@@ -3785,6 +3785,28 @@ class TestPruefbericht6(MailTestBasis):
         self.assertEqual((self.z / "AnhangJournal.json").read_bytes(), vorher)
         self.assertEqual([x for x in self._verlauf().values() if x.get("uid") == 2][0]["anhaenge_status"], "offen")
 
+    def test_m3_altes_journal_ohne_konto_hash_bleibt_beim_ersten_konto(self):
+        # Antigravity zu Release 9, Befund 4: Journaleinträge aus .23 tragen noch kein konto_hash.
+        datei, p = self._arbeitskopie()
+        journal = json.loads((self.z / "AnhangJournal.json").read_text())
+        for j in journal.values():
+            j.pop("konto_hash", None)
+        m.schreibe(self.z / "AnhangJournal.json", journal)
+        vorher = (self.z / "AnhangJournal.json").read_bytes()
+        self.s.neu("INBOX", mail("b@example.invalid", "Anderes", anhang="Test.pdf", tage=1))
+        with mock.patch.object(m, "KONTO", "anderes@example.invalid"):
+            self.lauf("pruefen")
+            neu = [x for x in self.liste() if x["uid"] == 2][0]
+            self.assertEqual(self.entscheide((neu, "behalten", "rechnung")), 0, self.aus)
+            self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 2), 1, self.aus)
+            self.assertIn("anderen Konto", self.aus)
+            self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 1, self.aus)
+            self.assertIn("anderen Kontos", self.aus)
+        self.assertEqual((self.z / "AnhangJournal.json").read_bytes(), vorher)
+        self.assertTrue(datei.exists())
+        # Das erste Konto arbeitet mit seinem alten Eintrag normal weiter.
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 0, self.aus)
+
     def test_m4_alte_entscheidungsdatei_nach_rettung(self):
         self.start()
         self.s.neu("Junk", mail("Amt <bescheid@amt.test>", "Rechnung"))
@@ -3922,10 +3944,14 @@ class TestPruefbericht6(MailTestBasis):
             "fremd": {**basis_f, "konto": "anderes@example.invalid", "domain": "example.test"},
             "neu": {**basis_f, "domain": "example.test", "name": "Info"},
         })
-        for fid in ("alt", "fremd"):
-            with self.subTest(fid=fid):
-                self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", fid, "--als", "angenommen"), 1, self.aus)
-                self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text()), abm)
+        self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", "fremd", "--als", "angenommen"), 1, self.aus)
+        self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text()), abm)
+        # Antigravity zu Release 9, Befund 3: Eine alte Freigabe ohne Domain lässt sich als angenommen klären.
+        # Abmeldungen.json bleibt unverändert, der Absender kommt getrennt über abmeldung-eintragen.
+        self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", "alt", "--als", "angenommen"), 0, self.aus)
+        self.assertIn("abmeldung-eintragen", self.aus)
+        self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text()), abm)
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text())["alt"]["status"], "geklaert_angenommen")
         self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", "neu", "--als", "angenommen"), 0, self.aus)
         eintraege = {e["id"]: e for e in json.loads((self.z / "Abmeldungen.json").read_text())["eintraege"]}
         self.assertEqual(eintraege["example.invalid"]["status"], "ausgenommen")
