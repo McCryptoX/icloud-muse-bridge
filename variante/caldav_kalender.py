@@ -33,7 +33,7 @@ sys.path.insert(0, str(HIER))
 import anbieter as A  # noqa: E402
 import icloud_kalender as k  # noqa: E402
 
-VARIANTE = "0.1.0"
+VARIANTE = "0.1.1"
 VERSION = f"{VARIANTE} (Basis {k.VERSION})"
 ART = "caldav"
 ANBIETER = None

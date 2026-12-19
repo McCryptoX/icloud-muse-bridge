@@ -1,4 +1,4 @@
-# IMAP/CalDAV-Fassung · 0.1.0
+# IMAP/CalDAV-Fassung · 0.1.1
 
 Diese Anleitung ist für dich, Muse. Die Fassung bringt Mail und Kalender zu Anbietern außer iCloud, etwa IONOS. Sie besteht aus zwei Paketen:
 - `imap-mail`: `imap_mail.py` mit der unveränderten `icloud_mail.py` daneben.
@@ -15,6 +15,24 @@ Du rufst immer `imap_mail.py` und `caldav_kalender.py` auf, nie die iCloud-Progr
 - **Ordner (Mail):** Spam und Papierkorb werden am Merkmal `\Junk` und `\Trash` erkannt, wie sie heißen, ist egal.
 - **Versionskennungen (Kalender):** Kennungen ohne Anführungszeichen, wie IONOS sie liefert, werden in die Form `"…"` gebracht. Schwache Kennungen (`W/…`) bleiben gesperrt.
 - **Schreiben (Kalender):** Anlegen, Ändern und Löschen sind gesperrt, bis `schreibprobe` bestanden ist. Die Probe legt einen eigenen Termin „Muse Schreibprobe“ am 1.1.2000 an. Dann versucht sie, ihn mit einer falschen Versionskennung zu löschen. Das muss der Server ablehnen. Danach löscht sie ihn mit der richtigen Kennung. Fremde Termine berührt sie nie. Ein Server, der die Kennung nicht prüft, bekommt keine Schreibfreigabe. Nach einem Serverwechsel ist die Probe neu nötig.
+
+## IONOS: geprüfte Werte
+
+Live geprüft am 19.12.2026 mit einem Testkonto. Auch diese Werte legst du nur fest, wenn der Nutzer IONOS als seinen Anbieter nennt und sie dir bestätigt.
+
+| Was | Wert |
+| --- | --- |
+| Mail-Server | `imap.ionos.de` |
+| Kalender-Server | `dav.mailbusiness.ionos.de`, Start `/` |
+| Echtheitskennung (`--authserv-id`) | `kundenserver.de` |
+
+- **Mail:** Der Server kann MOVE, UIDPLUS und SPECIAL-USE, aber kein CONDSTORE. Die Systemordner heißen „Spam“ und „Papierkorb“. Der Ordner „Gefiltert“ fehlt anfangs, `zielordner --anlegen` legt ihn an.
+- **Kopfzeilen:**
+  - IONOS schreibt genau eine `Authentication-Results`-Zeile mit `kundenserver.de` über die oberste `Received`-Zeile von `mx.kundenserver.de`. Darüber steht nur `Return-Path`.
+  - Prüfzeilen anderer Server, auch `ARC-Authentication-Results`, liegen tiefer und zählen nicht.
+  - Die Kennung lautet `kundenserver.de`, nicht `mx.kundenserver.de`.
+  - Beobachtet wurde das an einer Mail. Prüfe deshalb in Schritt 6 trotzdem zwei, drei bekannte Mails verschiedener Absender mit `kopfkette`. Weicht eine ab, stoppst du und berichtest.
+- **Kalender:** Die Versionskennungen kommen ohne Anführungszeichen. Der Server prüft If-Match, die Schreibprobe gibt das Schreiben frei.
 
 ## Einrichten
 
@@ -44,7 +62,7 @@ Schritt für Schritt, jeweils mit dem Ja des Nutzers.
    ```
    python3.12 -B imap_mail.py anbieter --festlegen --name IONOS --host imap.ionos.de --authserv-id DIENST --bestaetigt "NAME"
    ```
-   Prüfe danach mit `kopfkette`, dass `urteil` bei dieser Mail `ok` ist. Gibt es keine solche Zeile, bleibt es beim Lesen und Melden. Berichte das, und probiere nichts anderes.
+   Bei IONOS ist der erwartete `dienst` `kundenserver.de` (siehe oben). Steht dort etwas anderes, stoppst du und berichtest. Prüfe danach mit `kopfkette`, dass `urteil` bei dieser Mail `ok` ist. Gibt es keine solche Zeile, bleibt es beim Lesen und Melden. Berichte das, und probiere nichts anderes.
 7. **Schreibprobe Kalender,** nur mit Ja, für einen Kalender aus `schreiben`:
    ```
    python3 -B caldav_kalender.py schreibprobe --kalender NAME

@@ -182,6 +182,52 @@ class Echtheit(Basis):
         self.assertIs(m._vertrauenswuerdige_auth_header, v.vertrauenswuerdige_auth_header)
 
 
+class IonosKette(Basis):
+    """Aufbau der Kopfzeilen, wie ihn der Live-Test bei IONOS am 19.12.2026 gezeigt hat. Werte synthetisch."""
+    ID = "kundenserver.de"
+    OBEN = ["Return-Path: <post@brief.example.org>",
+            f"Authentication-Results: {ID}; dkim=pass header.d=brief.example.org header.s=s1 header.b=abcd1234; "
+            "spf=pass smtp.mailfrom=brief.example.org; dmarc=pass header.from=brief.example.org",
+            "Received: from out.example.org by mx.kundenserver.de with ESMTPS; Mon, 1 Jan 2029 10:00:00 +0000",
+            "Received: by out.example.org with SMTP; Mon, 1 Jan 2029 09:59:59 +0000"]
+    UNTEN = ["ARC-Seal: i=1; a=rsa-sha256; t=1; cv=none; d=example.org; s=a1; b=abcd",
+             "ARC-Message-Signature: i=1; a=rsa-sha256; d=example.org; s=a1; h=from; bh=x; b=abcd",
+             "ARC-Authentication-Results: i=1; mx.example.org; arc=none",
+             "DKIM-Signature: v=1; a=rsa-sha256; d=brief.example.org; s=s1; h=from; bh=x; b=abcd1234",
+             "X-Received: by 2002:a05::1 with SMTP id x; Mon, 1 Jan 2029 09:59:59 +0000",
+             "MIME-Version: 1.0"]
+
+    def urteil(self, *zeilen):
+        return m.header_pruefung(mail(*zeilen))
+
+    def test_beobachteter_aufbau_gilt_mit_bestaetigter_kennung(self):
+        self.festlegen(host="imap.ionos.de", kennung=self.ID)
+        e = self.urteil(*self.OBEN, *self.UNTEN, *BRIEF)
+        self.assertEqual((e["urteil"], e["beleg"], e["dmarc"]), ("ok", "absender", "pass"))
+        self.assertTrue(m.anhaenge_erlaubt(e))
+
+    def test_ohne_kennung_bleibt_er_auffaellig(self):
+        self.festlegen(host="imap.ionos.de", kennung=None)
+        self.assertEqual(self.urteil(*self.OBEN, *self.UNTEN, *BRIEF)["urteil"], "auffaellig")
+
+    def test_faelschungen_und_abweichungen_bleiben_auffaellig(self):
+        self.festlegen(host="imap.ionos.de", kennung=self.ID)
+        ar, *empfang = self.OBEN[1:]
+        faelle = {
+            "nur gefälschte Zeile im Absenderteil": (self.OBEN[0], *empfang, ar, *self.UNTEN, *BRIEF),
+            "echte Zeile plus Fälschung darunter": (*self.OBEN, ar, *self.UNTEN, *BRIEF),
+            "Kennung des Mailservers statt kundenserver.de":
+                (self.OBEN[0], ar.replace(f" {self.ID};", " mx.kundenserver.de;"), *empfang, *self.UNTEN, *BRIEF),
+            "ARC-Ergebnis mit der Kennung statt eigener Zeile":
+                (self.OBEN[0], "ARC-" + ar.replace(": ", ": i=1; ", 1), *empfang, *self.UNTEN, *BRIEF),
+            "DKIM-Signatur über der Prüfzeile": (self.UNTEN[3], *self.OBEN, *self.UNTEN[:3], *BRIEF),
+            "dmarc fail": (self.OBEN[0], ar.replace("dmarc=pass", "dmarc=fail"), *empfang, *self.UNTEN, *BRIEF),
+        }
+        for name, zeilen in faelle.items():
+            with self.subTest(name):
+                self.assertEqual(self.urteil(*zeilen)["urteil"], "auffaellig")
+
+
 class Sonstiges(Basis):
     def test_papierkorb_am_merkmal(self):
         o = {"INBOX": ("INBOX", set()), "Papierkorb": ("Papierkorb", {b"\\trash"}),

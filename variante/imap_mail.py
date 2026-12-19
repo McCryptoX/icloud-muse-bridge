@@ -32,7 +32,7 @@ sys.path.insert(0, str(HIER))
 import anbieter as A  # noqa: E402
 import icloud_mail as m  # noqa: E402
 
-VARIANTE = "0.1.0"
+VARIANTE = "0.1.1"
 VERSION = f"{VARIANTE} (Basis {m.VERSION})"
 ART = "imap"
 ANBIETER = None
