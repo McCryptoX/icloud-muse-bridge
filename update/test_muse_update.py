@@ -759,6 +759,113 @@ class Pruefbericht6(Pruefbericht):
         self.ok("zurueck")
         self.assertEqual(self.schnappschuss(ordner), alt)
 
+    def gemischter_stand(self, paket):
+        """Erster Versuch für Release 2 ersetzt das Hauptprogramm, scheitert an test_paket.py, und auch die
+        sofortige Wiederherstellung scheitert. Rückgabe: Stand vor dem Versuch."""
+        original = u._schreibe_atomar
+        ordner = self.inst[paket]
+        alt = self.schnappschuss(ordner)
+        gesperrt = self.schreibschutz()
+
+        def schreiben(pfad, daten, rechte=0o600):
+            if Path(pfad).parent.resolve() == ordner.resolve() and Path(pfad).name == "test_paket.py":
+                gesperrt.add(ordner.resolve())
+                raise PermissionError("simuliert")
+            return original(pfad, daten, rechte)
+        with mock.patch.object(u, "_schreibe_atomar", schreiben):
+            self.assertIn("Gemischter Stand", self.stopp("installieren", "--release", "2"))
+        gesperrt.clear()
+        self.assertEqual(self.schnappschuss(ordner)[HAUPT[paket]], dateien(paket, "2")[HAUPT[paket]])
+        self.assertEqual(self.schnappschuss(ordner)["test_paket.py"], alt["test_paket.py"])
+        return alt
+
+    def test_a1_zurueck_nach_gemischtem_mailstand(self):
+        # Antigravity zu Release 9, Befund 1: Das neue Mailprogramm braucht ein neues Begleitmodul. Im gemischten
+        # Stand stürzt es bei update-bereit ab. zurueck fragt dann das gesicherte alte Programm.
+        modul = sys.modules[__name__]
+        original = modul.dateien
+
+        def neue_dateien(paket, version, test=TESTDATEI):
+            d = original(paket, version, test)
+            if paket == "mail" and version == "2":
+                d[HAUPT["mail"]] = d[HAUPT["mail"]].replace(
+                    b"import os, sys\n", b"import os, sys\nimport test_paket\ntest_paket.NEU\n", 1)
+                d["test_paket.py"] += b"NEU = 1\n"
+            return d
+        with mock.patch.object(modul, "dateien", neue_dateien):
+            self.veroeffentlichen(2, {"mail": "2"})
+            alt = self.gemischter_stand("mail")
+        self.assertIn("summen", self.zustand()["letzte_installation"])
+        # Ein geordneter Stopp des alten Programms gilt weiterhin.
+        offen = self.inst["mail"] / "zustand" / "OFFEN"
+        offen.write_text("")
+        self.assertIn("Transfer in Arbeit", self.stopp("zurueck"))
+        offen.unlink()
+        self.assertIn("ZURUECKGESETZT: mail 1", self.ok("zurueck"))
+        self.assertEqual({n: b for n, b in self.schnappschuss(self.inst["mail"]).items()}, alt)
+
+    def test_a1_zurueck_fragt_ein_passendes_mailprogramm_wie_bisher(self):
+        self.veroeffentlichen(2, {"mail": "2"})
+        self.ok("installieren", "--release", "2")
+        offen = self.inst["mail"] / "zustand" / "OFFEN"
+        offen.write_text("")
+        self.assertIn("Transfer in Arbeit", self.stopp("zurueck"))
+        offen.unlink()
+        self.assertEqual(self.version("mail"), "2")
+
+    def test_a2_zweiter_versuch_stellt_die_erste_sicherung_her(self):
+        # Antigravity zu Release 9, Befund 2: Scheitert der zweite Versuch, kommt der Stand vor dem ersten zurück.
+        self.veroeffentlichen(2, {"kalender": "2"})
+        alt = self.gemischter_stand("kalender")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        text = self.stopp("installieren", "--release", "2")
+        self.assertIn("Nichts installiert", text)
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").unlink()
+        self.assertEqual(self.schnappschuss(self.inst["kalender"]), alt)
+        # Der Rückweg zeigt weiter auf die erste Sicherung, zurueck bleibt harmlos.
+        self.ok("zurueck")
+        self.assertEqual(self.schnappschuss(self.inst["kalender"]), alt)
+
+    def test_a2_abbruch_vor_dem_zieltest_wird_wiederholt(self):
+        # Nebenbefund: Alle Dateien sind geschrieben, der Test am Zielort lief nicht (Prozessende).
+        original = u.Updater.tests
+
+        def tests(upd, paket, ordner, python, version):
+            if Path(ordner).resolve() == self.inst["kalender"].resolve():
+                raise KeyboardInterrupt
+            return original(upd, paket, ordner, python, version)
+        self.veroeffentlichen(2, {"kalender": "2"})
+        with mock.patch.object(u.Updater, "tests", tests), mock.patch.object(u.Updater, "_wiederherstellen"):
+            with self.assertRaises(KeyboardInterrupt):
+                self.lauf("installieren", "--release", "2")
+        self.assertEqual(self.version("kalender"), "2")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        self.assertNotIn("AKTUELL", self.stopp("installieren", "--release", "2"))
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").unlink()
+        self.assertEqual(self.version("kalender"), "1")
+        self.ok("installieren", "--release", "2")
+        self.assertEqual(self.zustand()["paket_release"]["kalender"], 2)
+        self.assertIn("AKTUELL", self.ok("installieren", "--release", "2"))
+
+    def test_a5_release_nummer_unter_eins_wird_abgelehnt(self):
+        # Antigravity zu Release 9, Befund 5.
+        vorher = (self.z / "update.json").read_bytes()
+        for befehl in ("ueberspringen", "installieren"):
+            for nummer in ("-1", "0"):
+                with self.subTest(befehl=befehl, nummer=nummer):
+                    self.assertIn("mindestens 1", self.stopp(befehl, "--release", nummer))
+                    self.assertEqual((self.z / "update.json").read_bytes(), vorher)
+        self.ok("status")
+
+    def test_a5_speichern_schreibt_keine_ungueltige_update_json(self):
+        vorher = (self.z / "update.json").read_bytes()
+        upd = u.Updater(self.z)
+        d = upd.laden()
+        d["uebersprungen"] = [-1]
+        with self.assertRaises(u.UpdateFehler):
+            upd.speichern(d)
+        self.assertEqual((self.z / "update.json").read_bytes(), vorher)
+
     def test_u5_fehlender_name_in_vorhanden_stoppt_vor_jeder_aenderung(self):
         self.u5("vorhanden")
 

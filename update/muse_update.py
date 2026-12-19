@@ -35,8 +35,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.2.0"
-AENDERUNGEN = """1.2.0
+VERSION = "1.3.0"
+AENDERUNGEN = """1.3.0
+  Nach dem Antigravity-Bericht zu Release 9: zurueck fragt update-bereit nur bei einem Mailprogramm, das
+  zum installierten Manifest passt, sonst beim gesicherten alten Programm. Ein zweiter Versuch desselben
+  Releases stellt bei einem Fehler die Sicherung vor dem ersten Versuch her. Release-Nummern unter 1
+  werden abgelehnt, und update.json wird vor jedem Speichern geprüft.
+1.2.0
   Nach dem Prüfbericht zu Release 6: Vor dem ersten Austausch eines Pakets steht der Rückweg in
   update.json, auch bei späteren Schreibfehlern. Ein zweiter Versuch desselben Releases behält die
   Sicherungen des ersten. zurueck bereitet alle Dateien in allen Zielordnern vor, bevor es eine ersetzt,
@@ -96,6 +101,10 @@ class UpdateFehler(Exception):
 
 class SignaturFehler(UpdateFehler):
     pass
+
+
+class MailAbsturz(UpdateFehler):
+    """update-bereit ist abgestürzt, statt geordnet zu stoppen."""
 
 
 class Spaeter(UpdateFehler):
@@ -467,6 +476,13 @@ def _zustand_pruefen(d):
                 w = li.get(feld, {})
                 if not isinstance(w, dict) or not all(k in pakete and text(v) for k, v in w.items()):
                     fehler.append(f"letzte_installation.{feld}")
+            sm = li.get("summen", {})
+            if not isinstance(sm, dict) or not all(
+                    k in pakete and isinstance(v, dict) and v and all(
+                        isinstance(n, str) and NAME_MUSTER.fullmatch(n) and isinstance(h, str)
+                        and re.fullmatch(r"[0-9a-f]{64}", h) for n, h in v.items())
+                    for k, v in sm.items()):
+                fehler.append("letzte_installation.summen")
             if not all(SICHERUNG_NAME.fullmatch(v) for v in (li.get("sicherungen") or {}).values()):
                 fehler.append("letzte_installation.sicherungen")
     if fehler:
@@ -510,6 +526,7 @@ class Updater:
     def speichern(self, d):
         self._zustand_ordner()
         d["verlauf"] = d.get("verlauf", [])[-30:]
+        _zustand_pruefen(d)  # Nie eine update.json schreiben, die der nächste Aufruf ablehnen würde.
         _schreibe_atomar(self.z / "update.json", (json.dumps(d, ensure_ascii=False, indent=1) + "\n").encode())
 
     def ueberschneidung_pruefen(self, d):
@@ -569,6 +586,13 @@ class Updater:
                 if vorhanden is None or sha256(vorhanden) != summe:
                     erg.append(paket)
                     break
+            else:
+                # Ein abgebrochener Versuch kann alle Dateien geschrieben haben, ohne dass der Test am Zielort
+                # lief. Ein solches Paket gilt erst nach einem vollständigen Lauf als installiert.
+                li = d.get("letzte_installation") or {}
+                if (li.get("release") == m["release"] and paket in li.get("pakete", [])
+                        and (d.get("paket_release") or {}).get(paket) != m["release"]):
+                    erg.append(paket)
         return erg
 
     @staticmethod
@@ -607,25 +631,30 @@ class Updater:
                 if erwartet is not None and r.stdout.strip() != erwartet:
                     raise UpdateFehler(f"{paket}: Version {r.stdout.strip()[:40]!r} statt {erwartet!r}.")
 
-    def mail_bereit(self, quelle, mail_pfad, python, summen=None):
+    def mail_bereit(self, quelle, mail_pfad, python, summen=None, inhalt=None):
         """Fragt das Mailprogramm, ob im bestehenden Zustand ein Vorgang offen ist.
 
         Mit summen läuft es aus einer frischen Kopie genau der Bytes, die eben gegen das signierte
-        Manifest geprüft wurden. Weicht die Arbeitskopie ab, startet nichts."""
+        Manifest geprüft wurden. Weicht die Arbeitskopie ab, startet nichts. Mit inhalt (Name -> Bytes)
+        läuft es aus einer frischen Kopie dieser Bytes, etwa aus einer geprüften Sicherung."""
         zustand = Path(os.path.abspath(str(mail_pfad))) / "zustand"
         if not zustand.exists():
             return
         quelle = Path(os.path.abspath(str(quelle)))
         with tempfile.TemporaryDirectory(prefix="icloud-update-bereit-") as tmp:
             ordner = quelle
-            if summen is not None:
+            if summen is not None or inhalt is not None:
                 ordner = Path(tmp) / "mail"
                 ordner.mkdir(mode=0o700)
+            if summen is not None:
                 for name, summe in summen.items():
                     daten = _lies_regulaer(quelle / name)
                     if daten is None or sha256(daten) != summe:
                         raise UpdateFehler(f"{name}: Arbeitskopie weicht vom signierten Manifest ab. "
                                            "update-bereit nicht gestartet, nichts eingesetzt.")
+                    _schreibe_atomar(ordner / name, daten)
+            elif inhalt is not None:
+                for name, daten in inhalt.items():
                     _schreibe_atomar(ordner / name, daten)
             heim = Path(tmp) / "heim"
             heim.mkdir(mode=0o700)
@@ -638,8 +667,43 @@ class Updater:
         if r.returncode != 0:
             grund = ((r.stderr or r.stdout).strip().splitlines()[-1:] or ["ohne Angabe"])[0]
             if grund.startswith("GESTOPPT: "):
-                grund = grund[len("GESTOPPT: "):]
-            raise Spaeter(f"mail: {grund[:300]}")
+                raise Spaeter(f"mail: {grund[len('GESTOPPT: '):][:300]}")
+            # Kein geordneter Stopp, sondern ein Absturz des Programms selbst.
+            raise MailAbsturz(f"mail: update-bereit abgebrochen: {grund[:300]}")
+
+    def mail_bereit_zurueck(self, li, ziel, python, gelesen):
+        """update-bereit vor dem Zurücksetzen.
+
+        Gefragt wird zuerst das installierte Mailprogramm, aber nur, wenn es genau zum installierten
+        Manifest passt (gemischter Stand sonst ausgeschlossen). Bei Rückwegen ohne Prüfsummen (vor 1.3.0)
+        wird es so gefragt, wie es ist. Stürzt es ab oder passt es nicht, fragt das Programm das gesicherte
+        alte Mailprogramm aus einer frischen Kopie. Ein geordneter Stopp (GESTOPPT) gilt immer."""
+        _, alt = gelesen
+        summen = (li.get("summen") or {}).get("mail")
+        versuche = []
+        if summen is None:
+            versuche.append(lambda: self.mail_bereit(ziel, ziel, python))
+        elif all(self._passt(ziel / name, summe) for name, summe in summen.items()):
+            versuche.append(lambda: self.mail_bereit(ziel, ziel, python, summen))
+        if PAKETE["mail"][1] in alt:
+            versuche.append(lambda: self.mail_bereit(ziel, ziel, python, inhalt=alt))
+        if not versuche:
+            raise UpdateFehler("mail: Weder das installierte noch das gesicherte Mailprogramm ist prüfbar. "
+                               "Nichts zurückgesetzt.")
+        for i, versuch in enumerate(versuche):
+            try:
+                return versuch()
+            except MailAbsturz:
+                if i == len(versuche) - 1:
+                    raise
+
+    @staticmethod
+    def _passt(pfad, summe):
+        try:
+            daten = _lies_regulaer(pfad)
+        except UpdateFehler:
+            return False
+        return daten is not None and sha256(daten) == summe
 
     @contextlib.contextmanager
     def mail_sperre(self, mail_pfad):
@@ -877,13 +941,18 @@ class Updater:
                         self.mail_bereit(arbeit / paket, ziel, python, summen)
                     if not any(e.get("ordner") == marke for e in d.get("installationen_verlauf", [])):
                         d.setdefault("installationen_verlauf", []).append({"ordner": marke, "release": m["release"]})
-                    self._sichern(ziel, sicherungen / paket, dateien)
-                    # Rückweg speichern, bevor die erste Datei ersetzt wird.
+                    # Rückweg speichern, bevor die erste Datei ersetzt wird. Steht das Paket schon im
+                    # Rückweg (zweiter Versuch), bleibt dessen Sicherung maßgeblich, auch für das sofortige
+                    # Zurücksetzen. Der Zielordner kann dann schon ein gemischter Stand sein.
                     neu_im_rueckweg = paket not in li["sicherungen"]
                     if neu_im_rueckweg:
+                        self._sichern(ziel, sicherungen / paket, dateien)
                         li["pakete"].append(paket)
                         li["sicherungen"][paket] = marke
                         li["pfade"][paket] = str(ziel.resolve())
+                    rueckweg = self.z / "sicherungen" / li["sicherungen"][paket] / paket
+                    gelesen = self._sicherung_lesen(rueckweg, ziel)
+                    li.setdefault("summen", {})[paket] = dict(summen)
                     li["zeit"] = jetzt()
                     d["letzte_installation"] = li
                     self.speichern(d)
@@ -893,7 +962,7 @@ class Updater:
                         self._ziel_pruefen(ziel, summen)
                     except BaseException as ex:
                         try:
-                            self._wiederherstellen(sicherungen / paket, ziel)
+                            self._wiederherstellen(rueckweg, ziel, gelesen)
                         except BaseException:
                             # Der gespeicherte Rückweg bleibt, zurueck bringt den alten Stand.
                             raise UpdateFehler(
@@ -904,6 +973,7 @@ class Updater:
                             li["pakete"].remove(paket)
                             li["sicherungen"].pop(paket)
                             li["pfade"].pop(paket)
+                            li.get("summen", {}).pop(paket, None)
                             d["letzte_installation"] = li if li["pakete"] else li_vorher
                         raise
                 erledigt.append(paket)
@@ -1056,7 +1126,13 @@ def cmd_pruefen(a, upd):
         return 0
 
 
+def _release_nummer(a):
+    if a.release < 1:
+        raise UpdateFehler("Release-Nummer muss mindestens 1 sein. Nichts geändert.")
+
+
 def cmd_installieren(a, upd):
+    _release_nummer(a)
     with _sperre_updater(upd):
         d = upd.laden()
         m = upd.manifest_holen()
@@ -1074,6 +1150,7 @@ def cmd_installieren(a, upd):
 
 
 def cmd_ueberspringen(a, upd):
+    _release_nummer(a)
     with _sperre_updater(upd):
         d = upd.laden()
         if a.release not in d.setdefault("uebersprungen", []):
@@ -1118,7 +1195,7 @@ def cmd_zurueck(a, upd):
             for paket, ziel, python, _ in plan:
                 if paket == "mail":
                     stapel.enter_context(upd.mail_sperre(ziel))
-                    upd.mail_bereit(ziel, ziel, python)
+                    upd.mail_bereit_zurueck(li, ziel, python, gelesen_mail(plan))
             # Alle Rückgabedateien in allen Zielordnern vorbereiten, bevor die erste ersetzt wird.
             vorbereitet = []
             try:
@@ -1146,6 +1223,10 @@ def cmd_zurueck(a, upd):
         upd.speichern(d)
         print(f"FERTIG: Release {li['release']} zurückgesetzt und übersprungen. Danach verbindung von Mail und "
               "Kalender prüfen: Eine ältere Version liest neuere Zustandsformate unter Umständen nicht.")
+
+
+def gelesen_mail(plan):
+    return next(g for p, _, _, g in plan if p == "mail")
 
 
 @contextlib.contextmanager
