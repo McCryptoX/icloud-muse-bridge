@@ -1,18 +1,18 @@
 {
  "format": 1,
- "release": 9,
+ "release": 10,
  "datum": "2026-12-19",
- "commit": "863857de69627ae678529515e775a2b5d99fa28a",
+ "commit": "1f29a4236973a825a3e79ce544af7a57f8e93db5",
  "pakete": {
   "mail": {
-   "version": "2026-12-18.24",
+   "version": "2026-12-18.25",
    "dateien": {
-    "icloud_mail.py": "c78e20865ba20a48e935b21b8d402a01c717add78986b256c42b104294c9fb5a",
+    "icloud_mail.py": "b789c6b4f2e329d05d1f8d2b4c331df79385fe0fec1c2e13abdf67ae8540c96d",
     "bestand.py": "c616a95a876d933bd4e6a70e96f13b1eef8e7c0a9606268d0c5cdf17821e254a",
     "header_fixtures.json": "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2",
-    "test_icloud_mail.py": "795e3596c12f1ed106ebff038de3576c13cb739b8836dec4cc740caf25430060",
+    "test_icloud_mail.py": "0740f9e89f792ef5fd6c5fcfee642c0bdbac2c59d43e8258312aea79a2f97b0d",
     "test_icloud_realistisch.py": "9ae379af2af822e0da1a908cfe12abe8bb8ccd2900022668f742a28cb1796913",
-    "BETRIEB.md": "b1b9f12770882f52183a1a107f0182740714f12a86c4810f791bae24d4d4ddeb",
+    "BETRIEB.md": "142e05e31e8e93a08d5596345701eb9e2e28fc6c48012bdb7b83e6241dc4b45e",
     "MUSE-PROMPT.txt": "580fb57cec0836ffab0198540f92a4a64a5c4338b1fc34be57df7511977e1d08",
     "einstellungen.example.json": "802a83641bb12e61aa6e7d00ef8d44cd39570fec1a3e4ce6d3785871a097056f"
    }
@@ -29,15 +29,16 @@
    }
   },
   "update": {
-   "version": "1.2.0",
+   "version": "1.3.0",
    "dateien": {
-    "muse_update.py": "d2c0aeb34784544850c448b461a717b4c6d9b424e746c6d1b722668c72e68cc7",
-    "test_muse_update.py": "c2d06bd1d1b9aaadd2401d655b78172d6b69d97b3d38e154331c044a1a2c34c0",
-    "BETRIEB.md": "081b866abc6177dd095789943f99d38182356ec1910e2c0cb7af5fc694182210"
+    "muse_update.py": "8af3920048a4d28935a55dff8eb7e90ff0977a59118b52e70838de0474f86f45",
+    "test_muse_update.py": "68f791f03c67b40bda7c99c9b70df6ac9b3c326cdf7d07643a85a9f692e1b39e",
+    "BETRIEB.md": "e65453ce2cbdf9676efbf2adcbb089ff35b71e9cb8811b80d6c741ade716be3b"
    }
   }
  },
  "aenderungen": [
-  "Update-Tests: Schreibschutz wird simuliert statt mit chmod gesetzt. Als root (etwa in einem Container) scheiterten sonst zwei Tests und damit die Installation. Das Update-Programm selbst ist unverändert."
+  "Update 1.3.0: zurueck fragt nach einem gemischten Mailstand das gesicherte alte Mailprogramm. Ein gescheiterter zweiter Versuch stellt den Stand vor dem ersten her. Abgebrochene Pakete werden neu getestet. Release-Nummern unter 1 werden abgelehnt.",
+  "Mail .25: Ein Anhangsjournal aus .23 ohne Kontokennung bleibt beim ersten Konto. Eine alte Abmelde-Freigabe ohne Domain lässt sich als angenommen klären."
  ]
 }
