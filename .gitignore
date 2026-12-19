@@ -49,6 +49,9 @@
 !/variante/paket_bauen.py
 !/variante/BETRIEB.md
 !/variante/zugang.example.json
+!/variante/live_test_variante.py
+!/variante/selbsttest_live.py
+!/variante/LIVETEST.md
 
 !/release/
 /release/*
