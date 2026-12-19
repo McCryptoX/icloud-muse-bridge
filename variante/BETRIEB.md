@@ -1,4 +1,4 @@
-# IMAP/CalDAV-Fassung · 0.1.1
+# IMAP/CalDAV-Fassung · 0.1.2
 
 Diese Anleitung ist für dich, Muse. Die Fassung bringt Mail und Kalender zu Anbietern außer iCloud, etwa IONOS. Sie besteht aus zwei Paketen:
 - `imap-mail`: `imap_mail.py` mit der unveränderten `icloud_mail.py` daneben.
