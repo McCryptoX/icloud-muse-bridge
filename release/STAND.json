@@ -1,20 +1,20 @@
 {
  "format": 1,
- "release": 11,
- "datum": "2026-12-19",
- "commit": "0d07e54095e354fd54b722f74751dee9f4ded9a6",
+ "release": 12,
+ "datum": "2026-12-23",
+ "commit": "8687703298e9a9f4674ae54da287e30b96e076a2",
  "pakete": {
   "mail": {
-   "version": "2026-12-19.26",
+   "version": "2026-12-23.27",
    "dateien": {
-    "icloud_mail.py": "8509305555868a018e5b168bb1e0e883d44ae3c74edd781aa7ec55dfbed7f774",
+    "icloud_mail.py": "736d5cf9325aef7a720afbfe1d4ea7e997dcabe09710078d09a5f7aff699ea51",
     "bestand.py": "c616a95a876d933bd4e6a70e96f13b1eef8e7c0a9606268d0c5cdf17821e254a",
     "header_fixtures.json": "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2",
-    "test_icloud_mail.py": "d701e6daef0a8593f1543df1fa7fdb100d331683c1a7e6d42219e13ac4d1bbc2",
+    "test_icloud_mail.py": "338e448d4e5ff940ff0bbfd4347ab692930735dc0932778eb0c24f96664896dc",
     "test_icloud_realistisch.py": "9ae379af2af822e0da1a908cfe12abe8bb8ccd2900022668f742a28cb1796913",
-    "BETRIEB.md": "d78cbb1c0117fb0264a7f2cf51925fc544934c13a5b45599c9068597fe548555",
+    "BETRIEB.md": "4e8fa2202ea4a2fd33e6c80caa2f22313757c01b2e8f68c0544af6a9b3ef2e79",
     "MUSE-PROMPT.txt": "580fb57cec0836ffab0198540f92a4a64a5c4338b1fc34be57df7511977e1d08",
-    "einstellungen.example.json": "802a83641bb12e61aa6e7d00ef8d44cd39570fec1a3e4ce6d3785871a097056f"
+    "einstellungen.example.json": "58a2c590daf327453d57611119b7fe55a0d9bfb33944fe6742b777e55e897c03"
    }
   },
   "kalender": {
@@ -38,6 +38,8 @@
   }
  },
  "aenderungen": [
-  "Mail .26: Absender ohne DMARC-Regel (dmarc=none) gelten als echt, wenn Apple keinen Selektor nennt, SPF und jedes DKIM-Ergebnis aber exakt für die Absender- oder Ursprungsdomain bestehen. Unterdomains, übergeordnete Domains und Signaturen Dritter reichen nicht."
+  "Mail .27: Behaltene Mails lassen sich in Themenordner einsortieren (sortieren, vormerken, themenordner). Den Ordner wählt der Assistent je Mail nach dem Inhalt, erlaubt sind nur Ordner aus der neuen Einstellung themenordner (Standard: keine).",
+  "Mail .27: Mails mit offenen Anhängen, markierte und als gelöscht markierte bleiben beim Einsortieren liegen.",
+  "Mail .27: Die Höchstgrenze von 20 Bewegungen gilt für verschieben und sortieren zusammen, ab dem letzten pruefen statt je Aufruf."
  ]
 }
