@@ -131,4 +131,6 @@ Danach anhalten. Für den täglichen Betrieb gelten `mail/MUSE-PROMPT.txt` und `
 
 Später ändern: `einrichten --fragen` und `einrichten --speichern` funktionieren jederzeit erneut. Den Mail-Zielordner kann man ändern, sobald nichts mehr vorgemerkt ist. Danach `zielordner --anlegen --umziehen` nach dem Ja des Nutzers: legt den neuen Ordner an, falls er fehlt, und nimmt die Testmail mit. Bereits aussortierte Mails bleiben im alten Ordner. `zurueckholen --ordner` holt sie bei Bedarf zurück, nur nach Freigabe des Nutzers.
 
+**Themenordner:** Auf Wunsch sortierst du behaltene Mails in Ordner wie „Rechnungen“ oder „Reisen“ ein. Die erlaubten Ordner legt der Nutzer mit der Einstellung `themenordner` fest. Den Ordner je Mail wählst du nach dem Inhalt, nicht nach Stichwörtern, im Zweifel keinen. Ablauf und Grenzen stehen in `mail/BETRIEB.md` unter „Themenordner für behaltene Mails“.
+
 Fehlt der Zielordner später, etwa weil er umbenannt wurde, stoppt das Sortieren. Dann fragst du den Nutzer, statt einen Ordner anzulegen.

@@ -19,6 +19,9 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   dropbox-hash --datei DATEI     Größe und Dropbox-Hash eines frischen Downloads berechnen
   anhang-fertig --datei D [--rueckdownload DATEI]   Ergebnis je Anhang festhalten; "abgelegt" nur bei passender Dropbox-Prüfsumme
   verschieben [--nur-instanz ID] [--ausfuehren]  aussortierte Mails in den Zielordner verschieben
+  sortieren [--nur-instanz ID] [--ausfuehren]  behaltene Mails in den je Mail genannten Themenordner bewegen
+  vormerken --datei D            Themenordner für schon behaltene Mails nachtragen oder aufheben
+  themenordner [--bestaetigen O] erlaubte Themenordner mit ihrem Stand auf dem Server zeigen, ersetzten Ordner bestätigen
   zurueckholen [--ordner O] --uid N [--ausfuehren --freigabe ID]  aus dem aktuellen oder früheren Ziel in die INBOX
   retten --uid N [--ausfuehren --freigabe ID]        eine Mail aus "Junk" in die INBOX retten
   abmelden --ordner O --uid N [--ausfuehren --freigabe ID]  One-Click-Abmeldung (RFC 8058); nur auf ausdrücklichen Zuruf
@@ -30,12 +33,14 @@ Sicherheit:
 - Gelesen wird ausschließlich mit BODY.PEEK; der Gelesen-Status bleibt unverändert.
 - Aussortieren per UID MOVE aus INBOX/Junk in den Zielordner, Rückholung in die INBOX.
   Kein COPY, STORE, CLOSE oder EXPUNGE zum Verschieben.
+- Themenordner wählt der Assistent je Mail nach dem Inhalt (zielordner in entscheiden). Dieses Programm kennt dafür
+  keine Stichwort-, Absender- oder Betreffregeln und lernt nichts. Es prüft nur die Liste "themenordner".
 - Der Papierkorb wird nie geleert. Beim Aussortieren bleiben markierte (\\Flagged), gelöschte (\\Deleted) und auffällige Mails liegen.
 - Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
   Es wird nie ausgegeben oder protokolliert.
 Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
 import argparse, base64, binascii, contextlib, datetime as dt, email, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
-import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, urllib.parse, zipfile, zlib
+import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, unicodedata, urllib.parse, zipfile, zlib
 from html.parser import HTMLParser
 from time import sleep as _schlafen
 from pathlib import Path
@@ -43,8 +48,14 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-19.26"
-AENDERUNGEN = """2026-12-19.26
+VERSION = "2026-12-23.27"
+AENDERUNGEN = """2026-12-23.27
+  Behaltene Mails in Themenordner einsortieren. Neue Einstellung themenordner (erlaubte Ordner, Standard
+  leer), zielordner in entscheiden, neue Befehle sortieren, vormerken und themenordner. Den Ordner wählt
+  der Assistent je Mail, das Programm prüft nur die Liste. Mails mit offenen Anhängen, \\Flagged oder
+  \\Deleted bleiben liegen. Höchstens 20 Bewegungen seit dem letzten pruefen, verschieben und sortieren
+  zusammen. Ohne die neue Einstellung bleibt alles wie bisher.
+2026-12-19.26
   Absender ohne DMARC-Regel (dmarc=none): Nennt Apple keinen Selektor, gilt die Mail als echt, wenn SPF
   und jedes DKIM-Ergebnis exakt für die Absender- oder Ursprungsdomain bestehen. Unterdomains, übergeordnete
   Domains und Signaturen Dritter reichen dafür nicht. Kein neuer One-Click-Weg.
@@ -223,6 +234,7 @@ SORTIEREN = "automatisch"
 AUSSORTIERBAR = frozenset(ARTEN - BEHALTEN_ARTEN)
 AUSSORTIEREN = AUSSORTIERBAR
 TESTORDNER = None        # Ordner mit der Testmail; ohne Eintrag der Zielordner
+THEMENORDNER = ()        # erlaubte Ordner für behaltene Mails, einstellbar über "themenordner"
 FRUEHERE_ZIEL = ()       # frühere Zielordner: Zurückholen und Abmelde-Überwachung
 _RESERVIERTE_ORDNER = {"inbox", "junk", "spam", "deleted messages", "trash", "papierkorb",
                        "sent messages", "sent", "gesendet", "drafts", "entwürfe", "archive",
@@ -244,6 +256,24 @@ def zielname_pruefen(name):
     if name.casefold() in _RESERVIERTE_ORDNER:
         raise Stopp(f"„{name}“ ist ein Systemordner und kann nicht Zielordner sein.")
     return name
+
+
+def themennamen_pruefen(liste):
+    """Wie zielname_pruefen, zusätzlich mit „&“. Jeder Name nur einmal, höchstens 50."""
+    if not isinstance(liste, list) or len(liste) > 50 or not all(isinstance(n, str) for n in liste):
+        raise Stopp("themenordner muss eine Liste mit höchstens 50 Ordnernamen sein.")
+    namen = tuple(unicodedata.normalize("NFC", n) for n in liste)
+    for n in namen:
+        try:
+            zielname_pruefen(n.replace("&", "-"))
+        except Stopp:
+            raise Stopp(f"themenordner: „{n}“ ist kein zulässiger Name (1 bis 64 Zeichen, nur Buchstaben, Ziffern, "
+                        "Leerzeichen, -, _ und &, kein Unterordner, kein Systemordner).") from None
+    if len({n.casefold() for n in namen}) != len(namen):
+        raise Stopp("themenordner nennt einen Ordner doppelt.")
+    return namen
+
+
 APPLE_AUTH_HOSTS = ("icloud.com", "me.com", "apple.com")
 _TEST_TRANSPORT = None  # Nur die lokale Testsuite setzt eine Testverbindung ein.
 imaplib._MAXLINE = max(imaplib._MAXLINE, 10_000_000)
@@ -299,7 +329,7 @@ def sperre(zustand):
 def einstellungen_anwenden(daten):
     """Übernimmt persönliche Einstellungen (Konto, Name, Schutzlisten, Aussortieren)."""
     global KONTO, NUTZER, IMMER_BEHALTEN, _DROPBOX, ZIEL, UEBERWACHT, SORTIEREN, AUSSORTIEREN
-    global TESTORDNER, FRUEHERE_ZIEL
+    global TESTORDNER, FRUEHERE_ZIEL, THEMENORDNER
     if not isinstance(daten, dict):
         raise Stopp("einstellungen.json muss ein JSON-Objekt sein.")
     if daten.get("konto"):
@@ -326,6 +356,10 @@ def einstellungen_anwenden(daten):
         FRUEHERE_ZIEL = tuple(zielname_pruefen(x) for x in liste)
     if {"zielordner", "testordner", "fruehere_zielordner"} & set(daten):
         UEBERWACHT = tuple(dict.fromkeys(("INBOX", "Junk", ZIEL, "Deleted Messages", testordner(), *FRUEHERE_ZIEL)))
+    if "themenordner" in daten:
+        THEMENORDNER = themennamen_pruefen(daten["themenordner"])
+    if {n.casefold() for n in THEMENORDNER} & {n.casefold() for n in (ZIEL, testordner(), *FRUEHERE_ZIEL)}:
+        raise Stopp("Ein Themenordner darf nicht zugleich aktueller oder früherer Zielordner für Aussortiertes sein.")
     if "sortieren" in daten:
         if daten["sortieren"] not in SORTIER_MODI:
             raise Stopp("sortieren muss " + ", ".join(SORTIER_MODI) + " sein.")
@@ -2699,6 +2733,7 @@ def cmd_pruefen(a, z):
             "junk_offen": len(junk_hinweise),
             "eintraege": liste,
         })
+        schreibe(z / "Lauf.json", {"bewegt": 0})  # neuer Lauf, die Höchstgrenze beginnt neu
     print(f"{gesamt} Mails in INBOX und Junk, {len(liste)} neu/offen"
           + (f", {offen} weitere im nächsten Lauf" if offen else "")
           + (f", {len(junk_hinweise)} ungeklärte/behaltene in Junk (30-Tage-Löschung beachten)" if junk_hinweise else "") + ".")
@@ -2915,14 +2950,30 @@ def cmd_entscheiden(a, z):
                 # Gerettet oder zurückgeholt: Die Mail liegt jetzt unter einer neuen UID in der INBOX.
                 probleme.append(f"{kurz}: bereits abgeschlossen (in die INBOX geholt), nicht neu entschieden")
                 continue
-            if alt_v and alt_v.get("status") in ("verschoben", "zurueckgelegt", "gerettet", "zurueckgeholt"):
+            if alt_v and alt_v.get("status") in ("verschoben", "zurueckgelegt", "gerettet", "zurueckgeholt", "einsortiert"):
                 probleme.append(f"{kurz}: bereits abgeschlossen ({alt_v['status']}), nicht neu entschieden")
                 continue
             if alt_v and alt_v.get("entscheidung") == "behalten" and n.get("entscheidung") == "aussortieren":
                 probleme.append(f"{kurz}: bereits mit 'behalten' entschieden – zum Ändern sperrt entsch.")
                 continue
-            if (alt_v and alt_v.get("status") in ("offen", "bleibt") and alt_v.get("entscheidung") == n.get("entscheidung")
-                    and alt_v.get("art") == n.get("art")):
+            ziel = n.get("zielordner")
+            if ziel is not None:
+                if n.get("entscheidung") != "behalten":
+                    probleme.append(f"{kurz}: zielordner gibt es nur bei „behalten“")
+                    continue
+                if SORTIEREN == "aus":
+                    probleme.append(f"{kurz}: Einsortieren ist abgeschaltet (Einstellung sortieren: aus)")
+                    continue
+                ziel = _erlaubtes_thema(ziel)
+                if ziel is None:
+                    probleme.append(f"{kurz}: zielordner steht nicht in der Einstellung themenordner")
+                    continue
+            ziel_alt = alt_v.get("zielordner") if alt_v and alt_v.get("entscheidung") == "behalten" else None
+            if "zielordner" not in n and n.get("entscheidung") == "behalten":
+                ziel = ziel_alt  # Feld fehlt: Vormerkung bleibt. null hebt sie auf.
+            gleich = bool(alt_v and alt_v.get("status") in ("offen", "bleibt")
+                          and alt_v.get("entscheidung") == n.get("entscheidung") and alt_v.get("art") == n.get("art"))
+            if gleich and ziel == ziel_alt:
                 # Wiederholt eingelesen: nichts ändern, nichts doppelt zählen, Anhangsstand behalten.
                 bereits.append(kurz)
                 continue
@@ -2949,9 +3000,9 @@ def cmd_entscheiden(a, z):
                 if n["art"] not in AUSSORTIEREN:
                     probleme.append(f"{kurz}: Art „{n['art']}“ ist in den Einstellungen nicht zum Aussortieren freigegeben")
                     continue
-            fertig.append((n, e, e_iid, alt_v))
-        fertig = [(n, e, e_iid, alt_v) for n, e, e_iid, alt_v in fertig if gesehene_iids_stapel.get(e_iid) is True]
-        for n, e, e_iid, alt_v in fertig:
+            fertig.append((n, e, e_iid, alt_v, ziel, gleich))
+        fertig = [f for f in fertig if gesehene_iids_stapel.get(f[2]) is True]
+        for n, e, e_iid, alt_v, ziel, gleich in fertig:
             betr_safe = "(Anmeldecode, Betreff ausgeblendet)" if n["art"] == "code" else maskiere_codes(e["betreff"], e["betreff"])
             verlauf[e_iid] = {
                 "konto_hash": _konto_hash(),
@@ -2969,6 +3020,8 @@ def cmd_entscheiden(a, z):
                 "entschieden_utc": jetzt(),
                 "status": "offen" if n["entscheidung"] == "aussortieren" else "bleibt",
             }
+            if ziel is not None:
+                verlauf[e_iid].update(zielordner=ziel, sortierung="offen")
             if n["entscheidung"] == "behalten" and e["anhaenge"]:
                 # Auffällige Mails: Anhänge nicht anfassen, nur melden
                 verlauf[e_iid]["anhaenge_status"] = "offen" if anhaenge_erlaubt(e["echtheit"]) else "gesperrt"
@@ -2978,7 +3031,8 @@ def cmd_entscheiden(a, z):
                     verlauf[e_iid]["anhaenge_status"] = alt_v["anhaenge_status"]
                     if "anhaenge" in alt_v:
                         verlauf[e_iid]["anhaenge"] = alt_v["anhaenge"]
-            if echtheit_voll(e["echtheit"]) and e["echtheit"]["originaldomain"]:
+            # Nur der Themenordner geändert: Lernregeln erfahren davon nichts.
+            if not gleich and echtheit_voll(e["echtheit"]) and e["echtheit"]["originaldomain"]:
                 if alt_v and alt_v.get("entscheidung"):
                     # Frühere Entscheidung derselben Mail ersetzen, nicht zusätzlich zählen.
                     _lernregel_anpassen(lern, e["echtheit"]["originaldomain"], n["entscheidung"], n["art"],
@@ -2987,7 +3041,7 @@ def cmd_entscheiden(a, z):
                     r = lern.setdefault(e["echtheit"]["originaldomain"], {"behalten": 0, "aussortieren": 0, "arten": {}})
                     r[n["entscheidung"]] += 1
                     r["arten"][n["art"]] = r["arten"].get(n["art"], 0) + 1
-        _verlauf_und_lern_speichern(z, verlauf, lern, lern_vorher, [e_iid for _, _, e_iid, _ in fertig])
+        _verlauf_und_lern_speichern(z, verlauf, lern, lern_vorher, [f[2] for f in fertig])
     print(f"{len(fertig)} Entscheidungen übernommen: {sum(n['entscheidung'] == 'behalten' for n, *_ in fertig)} behalten, "
           f"{sum(n['entscheidung'] == 'aussortieren' for n, *_ in fertig)} aussortieren.")
     if bereits:
@@ -3099,7 +3153,8 @@ def cmd_korrigieren(a, z):
                 # Nur die Art ändert sich: Stand der Anhänge bleibt, wie bei entscheiden.
                 neu_v["anhaenge_status"] = alt_v["anhaenge_status"]
         elif a.entscheidung == "aussortieren":
-            neu_v.pop("anhaenge_status", None)
+            for k in ("anhaenge_status", "zielordner", "sortierung"):
+                neu_v.pop(k, None)
         if alt_k and alt_k != iid and alt_k in verlauf:
             del verlauf[alt_k]
         verlauf[iid] = neu_v
@@ -3556,7 +3611,7 @@ def _bestaetige_move(c, o, quelle, ziel, soll_sha, ziel_val, ziel_uid, zustand=N
     hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid)
     if not hd:
         return "fehler", "MOVE im Ziel nicht eindeutig bestätigt. Beide Ordner prüfen.", None
-    if ziel == ZIEL and b"\\flagged" in hd["flags"]:
+    if ziel != "INBOX" and b"\\flagged" in hd["flags"]:
         # Ein anderer Client kann zwischen der letzten Prüfung und MOVE markieren.
         # Vor dem Zurücklegen dieselbe Zielinstanz nochmals schreibend prüfen.
         aktuell = _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid, schreiben=True)
@@ -3599,14 +3654,14 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
             if oeffne(c, o, quelle) != val or hole_detail(c, uid) is not None:
                 return "fehler", "Quelle nach MOVE nicht eindeutig. Beide Ordner prüfen.", None
             hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, zv, zu)
-            if not hd or (ziel == ZIEL and b"\\flagged" in hd["flags"]):
+            if not hd or (ziel != "INBOX" and b"\\flagged" in hd["flags"]):
                 return "fehler", "Ziel nach Abbruch unklar oder markiert. Beide Ordner prüfen.", None
             return "verschoben", "nach Abbruch im Ziel bestätigt", (zv, zu)
         if phase == "vor_ruecklegen":
             if oeffne(c, o, quelle) != val or hole_detail(c, uid) is not None:
                 return "fehler", "Quelle nach Zurücklegen unklar. Keine Wiederholung. Beide Ordner prüfen.", None
             hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, zv, zu)
-            if not hd or (ziel == ZIEL and b"\\flagged" in hd["flags"]):
+            if not hd or (ziel != "INBOX" and b"\\flagged" in hd["flags"]):
                 return "fehler", "Rückbewegung nach Abbruch unklar oder Mail im Ziel markiert. Beide Ordner prüfen.", None
             return "verschoben", "nach Abbruch im Ziel bestätigt", (zv, zu)
         if phase == "ruecklegen_bestaetigt":
@@ -3629,7 +3684,7 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
             return "fehler", "Server lieferte keine FLAGS oder uneindeutige FLAGS. Verschieben gesperrt.", None
         if b"\\deleted" in hd["flags"]:
             return "uebersprungen", "Als gelöscht markiert, bleibt liegen", None
-        if ziel == ZIEL and b"\\flagged" in hd["flags"]:
+        if ziel != "INBOX" and b"\\flagged" in hd["flags"]:
             return "uebersprungen", "Als markiert (\\Flagged) geschützt, bleibt liegen", None
         if "CONDSTORE" in c.capabilities and hd["modseq"] is None:
             return "fehler", "CONDSTORE ohne MODSEQ. Verschieben gesperrt.", None
@@ -3712,7 +3767,7 @@ def ziel_anlegen(c, o):
 
 
 # ---------- Einrichtung ----------
-_EINRICHTUNG_SCHLUESSEL = ("konto", "name", "sortieren", "aussortieren", "zielordner",
+_EINRICHTUNG_SCHLUESSEL = ("konto", "name", "sortieren", "aussortieren", "zielordner", "themenordner",
                            "immer_behalten", "dropbox_ausschluss")
 
 
@@ -3740,6 +3795,7 @@ def _wirksame_einstellungen(datei):
         "zielordner": ZIEL,
         "testordner": testordner(),
         "fruehere_zielordner": list(FRUEHERE_ZIEL),
+        "themenordner": list(THEMENORDNER),
         "immer_behalten": list(datei.get("immer_behalten", IMMER_BEHALTEN_STANDARD)),
         "dropbox_ausschluss": [list(x) for x in _DROPBOX.exclude],
     }
@@ -3764,12 +3820,17 @@ def _einrichtung_fragen(move_nachweis):
         {"schluessel": "aussortieren", "typ": "mehrfach", "optionen": sorted(AUSSORTIERBAR),
          "standard": sorted(WERBUNG), "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]},
          "frage": "Welche Arten darf ich aussortieren? Rechnungen, Verträge, Behördenpost, Fristen und "
-                  "persönliche Mails bleiben immer im Posteingang."},
+                  "persönliche Mails sortiere ich nie aus."},
         {"schluessel": "zielordner", "typ": "text", "standard": ZIEL_STANDARD,
          "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": True,
          "frage": "In welchen Ordner soll aussortierte Post? Gibt es ihn schon, übernehme ich ihn. Sonst lege "
                   "ich ihn nach deinem Ja an. Später änderbar. Bereits aussortierte Mails bleiben im "
                   "bisherigen Ordner" + ("; die Testmail ziehe ich nach deinem Ja mit um." if move_nachweis else ".")},
+        {"schluessel": "themenordner", "typ": "liste", "standard": [],
+         "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": True,
+         "frage": "In welche Themenordner darf ich behaltene Mails einsortieren? Den Ordner wähle ich je Mail nach "
+                  "dem Inhalt, im Zweifel bleibt sie im Posteingang. Fehlende Ordner lege ich beim ersten Gebrauch "
+                  "an. Leer lassen, wenn behaltene Mails immer liegen bleiben sollen."},
         {"schluessel": "immer_behalten", "typ": "liste", "standard": list(IMMER_BEHALTEN_STANDARD),
          "frage": "Welche Absender sollen nie aussortiert werden? Teile der Absenderdomain, z. B. finanzamt "
                   "oder der Name deiner Bank."},
@@ -4076,6 +4137,8 @@ def cmd_verschieben(a, z):
                                if SORTIEREN == "vorschlagen" else "Nichts verschoben."))
         if _offene_mailfreigabe(z):
             raise Stopp("Frühere Rückholung oder Rettung ungeklärt. Beide Ordner prüfen.")
+        if _begonnen(verlauf, "behalten"):
+            raise Stopp("Begonnene Einsortierung ungeklärt. Erst sortieren --ausfuehren. Nichts verschoben.")
         for k, v in offen:
             if v.get("transfer") is not None and v.get("konto_hash") and v["konto_hash"] != _konto_hash():
                 raise Stopp("Transfer eines anderen Kontos ungeklärt. Mit dem Konto abschließen, das ihn begonnen "
@@ -4093,6 +4156,11 @@ def cmd_verschieben(a, z):
             offen = [x for x in offen if x not in nicht_frei]
             if not offen:
                 return 0
+        # Begonnene Transfers stehen vorn und werden auch bei erreichter Höchstgrenze geklärt.
+        frei = _freie_bewegungen(z) + sum(v.get("transfer") is not None for _, v in offen)
+        if not frei:
+            print(f"{_GRENZE_ERREICHT} {len(offen)} offen.")
+            return 0
         fehler = 0
         deleted_uebersprungen = {}
         with sitzung(z) as c:
@@ -4106,7 +4174,7 @@ def cmd_verschieben(a, z):
                 raise Stopp("Zielordner nach Transfer nicht gefunden. Beide Ordner prüfen.")
             o = ziel_bestaetigen(c, o, z)
             ziel_soll = lade(z / "Zielordner.json", {})["uidvalidity"]
-            for h_key, v in offen[:MAX_VERSCHIEBEN]:
+            for h_key, v in offen[:frei]:
                 soll_sha = verlauf_hash(h_key, v)
                 info_move = {}
                 # Vor jedem MOVE: derselbe Zielordner wie gemerkt (nicht zwischendurch ersetzt).
@@ -4124,6 +4192,8 @@ def cmd_verschieben(a, z):
                     status = "in_arbeit" if v.get("transfer") else "fehler"
                     grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
                     z_info = None
+                if info_move.get("move_gesendet"):
+                    _zaehle_bewegung(z)
                 if status == "fehler" and v.get("transfer") is not None:
                     status = "in_arbeit"
                 ist_deleted_skip = status == "uebersprungen" and "(\\Deleted)" in grund
@@ -4161,10 +4231,313 @@ def cmd_verschieben(a, z):
             gesamt_del = sum(deleted_uebersprungen.values())
             wort = "1 Mail" if gesamt_del == 1 else f"{gesamt_del} Mails"
             print(f"Wegen markierter \\Deleted-Mails übersprungen: {wort} ({teile}).")
-        rest = len(offen) - MAX_VERSCHIEBEN
+        rest = len(offen) - frei
         if rest > 0:
             print(f"{rest} weitere folgen im nächsten Lauf (höchstens {MAX_VERSCHIEBEN} je Lauf).")
     return 1 if fehler else 0
+
+
+# ---------- Themenordner für behaltene Mails ----------
+_GRENZE_ERREICHT = f"Höchstgrenze von {MAX_VERSCHIEBEN} Bewegungen seit dem letzten pruefen erreicht."
+
+
+def _zaehle_bewegung(z):
+    schreibe(z / "Lauf.json", {"bewegt": lade(z / "Lauf.json", {}).get("bewegt", 0) + 1})
+
+
+def _freie_bewegungen(z):
+    """Rest der Höchstgrenze, die verschieben und sortieren sich je Lauf (ab pruefen) teilen."""
+    return max(0, MAX_VERSCHIEBEN - lade(z / "Lauf.json", {}).get("bewegt", 0))
+
+
+def _begonnen(verlauf, entscheidung):
+    return [(k, v) for k, v in verlauf.items()
+            if isinstance(v, dict) and v.get("entscheidung") == entscheidung and v.get("transfer") is not None]
+
+
+def _erlaubtes_thema(name):
+    """Name aus der Einstellung themenordner oder None. Mehr prüft das Programm an der Ordnerwahl nicht."""
+    name = unicodedata.normalize("NFC", name) if isinstance(name, str) else None
+    return name if name in THEMENORDNER else None
+
+
+def _finde_thema(o, name):
+    """Name auf dem Server (Umlaute können dort zerlegt sein) oder None."""
+    treffer = [n for n in o if unicodedata.normalize("NFC", n).casefold() == name.casefold()]
+    if not treffer:
+        return None
+    if len(treffer) > 1 or unicodedata.normalize("NFC", treffer[0]) != name:
+        raise Stopp(f"Ordner „{name}“ hat eine uneindeutige Schreibweise. Nichts verschoben.")
+    pruefe_ordner(o, treffer[0])
+    return treffer[0]
+
+
+def _themen_kennungen(z):
+    d = lade(z / "ThemenKennungen.json", {})
+    return dict(d["ordner"]) if d.get("konto_hash") == _konto_hash() else {}
+
+
+def _themen_kennungen_speichern(z, kennungen):
+    schreibe(z / "ThemenKennungen.json", {"konto_hash": _konto_hash(), "ordner": kennungen})
+
+
+def _thema_bereit(c, o, z, name):
+    """(Ordnerliste, Servername, UIDVALIDITY). Legt einen noch nie benutzten Ordner an. Stoppt, wenn ein
+    benutzter fehlt oder ersetzt wurde. Der Ordner ist danach lesend geöffnet."""
+    kennungen = _themen_kennungen(z)
+    real = _finde_thema(o, name)
+    if real is None:
+        if name in kennungen:
+            raise Stopp(f"Themenordner „{name}“ fehlt. Wurde er umbenannt oder gelöscht? Nichts dorthin verschoben. "
+                        "Prüfen und mit themenordner --bestaetigen bestätigen.")
+        ok(c.create(zitat(utf7_schreiben(name))), f"Ordner {name} anlegen")
+        o = ordnerliste(c)
+        real = _finde_thema(o, name)
+        if real is None:
+            raise Stopp(f"Ordner „{name}“ angelegt, aber nicht in der Ordnerliste. Nichts verschoben.")
+        print(f"Themenordner „{name}“ angelegt.")
+    val = oeffne(c, o, real)
+    if name not in kennungen:
+        _themen_kennungen_speichern(z, {**kennungen, name: val})
+    elif kennungen[name] != val:
+        raise Stopp(f"Themenordner „{name}“ wurde ersetzt (andere Kennung). Nichts dorthin verschoben. "
+                    "Prüfen und mit themenordner --bestaetigen bestätigen.")
+    return o, real, val
+
+
+def _klaere_einsortierung(c, o, z, verlauf, k, v):
+    """Begonnenen MOVE nur lesend klären, nie wiederholen. Liefert (Status, Grund, Zielstelle).
+
+    Ohne bestätigtes COPYUID zählt der Inhalt: Angekommen ist die Mail, wenn sie in der Quelle fehlt und oberhalb
+    des Zielstands vor dem MOVE genau einmal liegt. Liegt sie nur in der Quelle, fand der MOVE nicht statt.
+    """
+    t, soll = v["transfer"], verlauf_hash(k, v)
+    if t.get("ziel") not in o:
+        return "fehler", "Themenordner nach Transfer nicht gefunden. Beide Ordner prüfen.", None
+    if t.get("phase") != "vor_move" or not isinstance(v.get("ziel_stand_uid"), int):
+        return verschiebe(c, o, v["ordner"], t["ziel"], v["uid"], v["uidvalidity"], soll,
+                          zustand=z, verlauf=verlauf, h_key=k)
+    unklar = "fehler", "Transfer nach Abbruch unklar. Keine Wiederholung. Beide Ordner prüfen.", None
+    if t.get("sha256") != soll or oeffne(c, o, v["ordner"]) != v["uidvalidity"]:
+        return unklar
+    quelle = hole_detail(c, v["uid"])
+    if quelle is not None and sha(quelle["roh"]) != soll:
+        return unklar
+    ziel_val = oeffne(c, o, t["ziel"])
+    if ziel_val != v.get("ziel_stand_val"):
+        return unklar
+    neu = []
+    for uid in _uid_suche(c, f"Ordnerbestand {t['ziel']}", "ALL"):
+        hd = hole_detail(c, uid) if uid > v["ziel_stand_uid"] else None
+        if hd and sha(hd["roh"]) == soll:
+            neu.append((uid, hd))
+    if quelle is None and len(neu) == 1 and neu[0][1]["flags_ok"] and b"\\deleted" not in neu[0][1]["flags"]:
+        return "verschoben", "nach Abbruch im Ziel bestätigt", (ziel_val, neu[0][0])
+    if quelle is not None and quelle["flags_ok"] and b"\\deleted" not in quelle["flags"] and not neu:
+        return "nicht_bewegt", "MOVE hat nicht stattgefunden, bleibt vorgemerkt", None
+    return unklar
+
+
+def cmd_sortieren(a, z):
+    """Behaltene Mails in den Themenordner bewegen, den die Entscheidung nennt."""
+    with sperre(z):
+        verlauf = lade(z / "Verlauf.json", {})
+        begonnen = _begonnen(verlauf, "behalten")
+        offen, wartend = [], []
+        for k, v in verlauf.items():
+            if (not isinstance(v, dict) or not _eigener_eintrag(v) or v.get("entscheidung") != "behalten"
+                    or v.get("sortierung") != "offen" or v.get("transfer") is not None):
+                continue
+            if v.get("zielordner") not in THEMENORDNER:
+                wartend.append((v, "Ordner nicht mehr in der Einstellung themenordner"))
+            elif v.get("anhaenge_status") == "offen":
+                wartend.append((v, "Anhänge noch offen, erst anhang-fertig"))
+            else:
+                offen.append((k, v))
+        offen.sort(key=lambda x: x[1].get("datum_utc") or "")
+        auswahl = a.nur_instanz
+        if auswahl is not None:
+            if begonnen:
+                raise Stopp("Transfer ungeklärt. Einzelne Einsortierung gesperrt.")
+            offen = [(k, v) for k, v in offen if [k] == auswahl]
+            if len(offen) != 1:
+                raise Stopp("Die angeforderte Instanz ist nicht eindeutig zum Einsortieren offen.")
+            wartend = []
+
+        def zeile(v, zusatz=""):
+            print(f"  {v['ordner']} | {v['von'][:60]} | {v['betreff'][:80]} -> {v['zielordner']}" + zusatz)
+
+        for v, grund in wartend:
+            zeile(v, f" | bleibt liegen: {grund}")
+        if not a.ausfuehren or not (offen or begonnen):
+            for _, v in begonnen:
+                zeile(v, " | begonnen, wird beim Ausführen zuerst geklärt")
+            for _, v in offen:
+                zeile(v)
+            print(f"{len(offen)} Mail(s) würden einsortiert." if offen or begonnen else "Nichts einzusortieren.")
+            return 0
+        if SORTIEREN != "automatisch" and not (SORTIEREN == "vorschlagen" and auswahl is not None):
+            offen = []  # Nur ein bereits begonnener Transfer darf noch geklärt werden.
+            if not begonnen:
+                raise Stopp(f"Einsortieren laut Einstellungen gesperrt (sortieren: {SORTIEREN}). "
+                            + ("Einzeln nach Freigabe mit --nur-instanz möglich."
+                               if SORTIEREN == "vorschlagen" else "Nichts verschoben."))
+        if _offene_mailfreigabe(z) or _begonnen(verlauf, "aussortieren"):
+            raise Stopp("Anderer Transfer, Rückholung oder Rettung ungeklärt. Erst klären. Nichts verschoben.")
+        if any(not _eigener_eintrag(v) for _, v in begonnen):
+            raise Stopp("Transfer eines anderen Kontos ungeklärt. Mit dem Konto abschließen, das ihn begonnen hat.")
+        for k, v in offen:
+            if (v.get("konto_hash") != _konto_hash() or not _uid_zahl(v.get("uid")) or not _uid_zahl(v.get("uidvalidity"))
+                    or k != instanz_id(v["ordner"], v["uidvalidity"], v["uid"], v.get("sha256"))):
+                raise Stopp("Instanz und gespeicherte Entscheidung stimmen nicht überein.")
+        fehler = bewegt = 0
+        with sitzung(z) as c:
+            if not hat_move(c):
+                raise Stopp("Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Nichts verschoben.")
+            o = ordnerliste(c)
+            erlaubt = {"INBOX", finde_ordner(o, "Junk", b"\\junk")}
+            if any(v["ordner"] not in erlaubt for _, v in (*begonnen, *offen)):
+                raise Stopp("Quellordner ist weder INBOX noch der aktuelle Spamordner. Nichts verschoben.")
+
+            def verbuche(k, v, status, grund, z_info, alarm=None):
+                """Ergebnis speichern und melden. True, wenn der Lauf enden muss."""
+                nonlocal fehler, bewegt
+                liegt = status == "uebersprungen" and "markiert" in grund
+                if status in ("verschoben", "zurueckgelegt"):
+                    v.pop("transfer", None)
+                    status = "einsortiert" if status == "verschoben" else status
+                    v.update(status=status, sortierung=status)
+                    if status == "einsortiert":
+                        bewegt += 1
+                        v["ziel_ordner"], v["ziel_uidvalidity"], v["ziel_uid"] = v["zielordner"], *z_info
+                    else:
+                        v["uidvalidity"], v["uid"] = v["rueck_uidvalidity"], v["rueck_uid"] = z_info
+                elif status == "nicht_bewegt":
+                    v.pop("transfer", None)
+                    v.update(status="bleibt", sortierung="offen")
+                elif v.get("transfer") is not None:
+                    status = "in_arbeit"
+                    v.update(status=status, sortierung=status)
+                elif status == "uebersprungen" and not liegt:
+                    status = v["sortierung"] = "nicht_gefunden"
+                if v.get("transfer") is None:
+                    v.pop("ziel_stand_uid", None)
+                    v.pop("ziel_stand_val", None)
+                v.update(status_grund=grund, status_utc=jetzt())
+                if alarm:
+                    v["quellalarm"] = alarm
+                schreibe(z / "Verlauf.json", verlauf)
+                fehler += bool(alarm) or status not in ("einsortiert", "zurueckgelegt", "nicht_bewegt") and not liegt
+                print(f"  {status}: {v['von'][:60]} | {v['betreff'][:80]} -> {v['zielordner']}" + (f" ({grund})" if grund else ""))
+                if status == "in_arbeit":
+                    print("Transfer unklar. Keine weiteren Mails verschoben. Beide Ordner prüfen.")
+                if alarm:
+                    print("Quellordner nach MOVE unerwartet verändert. Keine weiteren Mails in diesem Lauf verschoben.")
+                return status == "in_arbeit" or bool(alarm)
+
+            for k, v in begonnen:
+                if verbuche(k, v, *_klaere_einsortierung(c, o, z, verlauf, k, v)):
+                    return 1
+            frei = _freie_bewegungen(z)
+            if offen and not frei:
+                print(f"{_GRENZE_ERREICHT} {len(offen)} offen.")
+                return 1 if fehler else 0
+            # Alle Zielordner prüfen, bevor die erste Mail bewegt wird.
+            for name in dict.fromkeys(v["zielordner"] for _, v in offen[:frei]):
+                o, _, _ = _thema_bereit(c, o, z, name)
+            rest = len(offen)
+            for k, v in offen:
+                if not _freie_bewegungen(z):
+                    break
+                rest -= 1
+                o, real, val = _thema_bereit(c, o, z, v["zielordner"])
+                info = {}
+                try:
+                    # Stand im Ziel vor dem MOVE. verschiebe speichert ihn mit dem Transfer.
+                    v["ziel_stand_val"], v["ziel_stand_uid"] = val, max(
+                        _uid_suche(c, f"Ordnerbestand {real}", "ALL"), default=0)
+                    _testmail_sperre(z, v["ordner"], v["uidvalidity"], v["uid"], verlauf_hash(k, v))
+                    status, grund, z_info = verschiebe(
+                        c, o, v["ordner"], real, v["uid"], v["uidvalidity"], verlauf_hash(k, v),
+                        zustand=z, verlauf=verlauf, h_key=k, status_info=info, ziel_val_soll=val)
+                except ZielErsetzt:
+                    raise
+                except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+                    status, z_info = "fehler", None
+                    grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
+                if info.get("move_gesendet"):
+                    _zaehle_bewegung(z)
+                if verbuche(k, v, status, grund, z_info, info.get("quellalarm")):
+                    return 1
+        print(f"{bewegt} Mail(s) einsortiert.")
+        if rest:
+            print(f"{rest} weitere folgen im nächsten Lauf (höchstens {MAX_VERSCHIEBEN} Bewegungen je Lauf).")
+    return 1 if fehler else 0
+
+
+def cmd_vormerken(a, z):
+    """Themenordner für schon behaltene Mails nachtragen (zielordner: Name) oder aufheben (null). Alles oder nichts."""
+    neu = inventar.read(Path(a.datei))
+    if not isinstance(neu, list) or not neu or not all(isinstance(n, dict) for n in neu):
+        raise Stopp("Vormerkungen müssen eine JSON-Liste mit instanz_id und zielordner sein.")
+    if SORTIEREN == "aus":
+        raise Stopp("Einsortieren ist abgeschaltet (Einstellung sortieren: aus). Nichts übernommen.")
+    with sperre(z):
+        verlauf = lade(z / "Verlauf.json", {})
+        for n in neu:
+            iid = n.get("instanz_id")
+            v = verlauf.get(iid) if isinstance(iid, str) else None
+            if (not isinstance(v, dict) or v.get("konto_hash") != _konto_hash() or v.get("entscheidung") != "behalten"
+                    or v.get("status") not in ("bleibt", "gerettet", "zurueckgeholt") or v.get("transfer") is not None
+                    or v.get("sortierung") not in (None, "offen")
+                    or iid != instanz_id(v.get("ordner"), v.get("uidvalidity"), v.get("uid"), v.get("sha256"))):
+                raise Stopp("Vormerken geht nur für behaltene, noch nicht einsortierte Mails dieses Kontos. "
+                            "Nichts übernommen.")
+            if "zielordner" not in n:
+                raise Stopp("zielordner fehlt (null hebt eine Vormerkung auf). Nichts übernommen.")
+            if n["zielordner"] is None:
+                v.pop("zielordner", None)
+                v.pop("sortierung", None)
+                continue
+            ziel = _erlaubtes_thema(n["zielordner"])
+            if ziel is None:
+                raise Stopp("zielordner steht nicht in der Einstellung themenordner. Nichts übernommen.")
+            v.update(zielordner=ziel, sortierung="offen")
+        schreibe(z / "Verlauf.json", verlauf)
+    print(f"{len(neu)} Vormerkung(en) übernommen. Nichts verschoben.")
+    return 0
+
+
+def cmd_themenordner(a, z):
+    """Erlaubte Themenordner und ihr Stand auf dem Server. Bewegt nichts und legt nichts an."""
+    if a.bestaetigen is not None and _erlaubtes_thema(a.bestaetigen) is None:
+        raise Stopp("Dieser Ordner steht nicht in der Einstellung themenordner.")
+    if not THEMENORDNER:
+        print("Keine Themenordner eingestellt. Behaltene Mails bleiben liegen.")
+        return 0
+    with sperre(z), sitzung(z) as c:
+        o, kennungen = ordnerliste(c), _themen_kennungen(z)
+        if a.bestaetigen is not None:
+            if _begonnen(lade(z / "Verlauf.json", {}), "behalten"):
+                raise Stopp("Begonnene Einsortierung ungeklärt. Erst sortieren --ausfuehren.")
+            name = _erlaubtes_thema(a.bestaetigen)
+            real = _finde_thema(o, name)
+            kennungen.pop(name, None)
+            if real is not None:
+                kennungen[name] = oeffne(c, o, real)
+            _themen_kennungen_speichern(z, kennungen)
+            print(f"„{name}“ bestätigt" + ("." if real is not None else ". Er fehlt und wird beim nächsten Einsortieren angelegt."))
+            return 0
+        for name in THEMENORDNER:
+            real = _finde_thema(o, name)
+            if real is None:
+                stand = "FEHLT, war schon in Gebrauch" if name in kennungen else "fehlt, wird bei Bedarf angelegt"
+            elif name not in kennungen:
+                stand = "vorhanden, noch nicht benutzt"
+            else:
+                stand = "in Ordnung" if oeffne(c, o, real) == kennungen[name] else "ERSETZT"
+            print(f"  {name}: {stand}")
+    return 0
 
 
 # ---------- Gebundene Freigaben (Fund 4) ----------
@@ -4341,7 +4714,7 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
             neu_e = {**alt, "konto_hash": _konto_hash(), "sha256": h, "ordner": "INBOX", "uidvalidity": neu_val, "uid": neu_uid,
                      "entscheidung": "behalten", "status": ziel_status, "grund": grund_text, "status_utc": jetzt(),
                      "freigabe": {"id": a.freigabe, "quelle": quelle_iid}}
-            for k in ("ziel_ordner", "ziel_uidvalidity", "ziel_uid", "rueck_uidvalidity", "rueck_uid",
+            for k in ("zielordner", "sortierung", "ziel_ordner", "ziel_uidvalidity", "ziel_uid", "rueck_uidvalidity", "rueck_uid",
                       "status_grund", "quellalarm", "transfer", "lern_token"):
                 neu_e.pop(k, None)
             # Alte Prüflisten nennen die frühere Stelle. Dort wird die Mail nicht neu entschieden.
@@ -4899,6 +5272,11 @@ def main(argv=None):
     x = s.add_parser("dropbox-hash"); x.add_argument("--datei", required=True)
     x = s.add_parser("verschieben"); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x.add_argument("--nur-instanz", metavar="ID", action="append", help="Nur die exakt angegebene offene instanz_id zulassen")
+    x = s.add_parser("sortieren", help="Behaltene Mails in ihren Themenordner bewegen. Ohne --ausfuehren nur Vorschau.")
+    x.add_argument("--ausfuehren", action="store_true")
+    x.add_argument("--nur-instanz", metavar="ID", action="append", help="Nur die exakt angegebene instanz_id einsortieren")
+    x = s.add_parser("vormerken"); x.add_argument("--datei", required=True)
+    x = s.add_parser("themenordner"); x.add_argument("--bestaetigen", metavar="ORDNER")
     x = s.add_parser("zurueckholen"); x.add_argument("--ordner"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x = s.add_parser("retten"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x = s.add_parser("freigabe-verwerfen"); x.add_argument("--freigabe", required=True)

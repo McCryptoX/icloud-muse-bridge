@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-19.26
+# Mailbetrieb · 2026-12-23.27
 
 ## Persönliche Einstellungen
 
@@ -13,6 +13,7 @@ Konto, Anzeigename, Schutzlisten und das Verhalten beim Aussortieren stehen nich
 | `sortieren` | `aus` (nur lesen und berichten), `vorschlagen` (Vorschläge vormerken, Verschieben nur einzeln mit `--nur-instanz` nach Freigabe) oder `automatisch` (vorgemerkte Mails im Lauf verschieben). Fehlt der Schlüssel, gilt `automatisch` wie in früheren Fassungen. |
 | `aussortieren` | Arten, die aussortiert werden dürfen: `werbung`, `newsletter`, `umfrage`, `gewinnspiel`, `social`, `spam`, `code`, `sonstiges`. Rechnungen, Verträge, Behördenpost und andere Behalten-Arten sind nie wählbar. Fehlt der Schlüssel, sind alle wählbaren Arten erlaubt. |
 | `zielordner` | Ordner für aussortierte Post, Standard `Gefiltert`. Nur ein Ordner auf oberster Ebene, 1–64 Zeichen aus Buchstaben (auch Umlaute), Ziffern, Leerzeichen, `-` und `_`. Systemordner sind gesperrt. Jederzeit änderbar, solange nichts vorgemerkt ist (siehe unten). |
+| `themenordner` | Liste der Ordner, in die behaltene Mails einsortiert werden dürfen (siehe „Themenordner“). Standard: leer, behaltene Mails bleiben liegen. Regeln wie bei `zielordner`, zusätzlich ist `&` erlaubt. Höchstens 50, jeder nur einmal, nicht zugleich aktueller oder früherer Zielordner. |
 | `testordner`, `fruehere_zielordner` | `testordner` trägt `einrichten` ein, wenn der Zielordner nach dem MOVE-Test wechselt; `zielordner --umziehen` entfernt ihn wieder. `fruehere_zielordner` ergänzt `einrichten` bei jedem Wechsel des Zielordners, mit oder ohne MOVE-Nachweis (höchstens 20). Beide nicht von Hand setzen. |
 
 Beim Umstieg von einer Fassung mit fest eingetragenen Werten die bisherigen Werte genau so übernehmen. Der Kontowert fließt in die Bindung offener MOVE-Nachweise ein und muss deshalb unverändert bleiben.
@@ -38,6 +39,36 @@ python3.12 -B icloud_mail.py zielordner [--anlegen] [--umziehen]  # übernehmen,
 - `zielordner` übernimmt einen vorhandenen Ordner und merkt sich seine UIDVALIDITY in `zustand/Zielordner.json`. Fehlt er, legt ihn erst `--anlegen` an, mit IMAP CREATE und Kontrolle über die Ordnerliste. Systemordner und eine abweichende Groß- und Kleinschreibung sperren. Außer der Testmail bei `--umziehen` wird nie eine Mail bewegt.
 - `verschieben` legt nie einen Ordner an. Fehlt der Zielordner (umbenannt, gelöscht) oder hat er eine andere UIDVALIDITY als gemerkt (gelöscht und neu angelegt), stoppt es, ohne etwas zu bewegen. Die Kennung wird vor jeder einzelnen Mail, per STATUS unmittelbar vor dem MOVE und im COPYUID erneut geprüft. Ein Restfenster von Sekundenbruchteilen bis zur Ausführung beim Server lässt sich mit IMAP nicht schließen; COPYUID deckt es auf. Ändert sie sich mitten im Lauf, bleibt der betroffene Transfer als unklar stehen und nichts Weiteres wird verschoben. Nach Prüfung bestätigt `zielordner` den Ordner neu.
 - Eine Mail wird nur mit einer Art vorgemerkt, die `aussortieren` erlaubt. Wird die Liste später verkleinert, bleiben bereits vorgemerkte Mails dieser Art liegen.
+
+## Themenordner für behaltene Mails
+
+Der Assistent wählt den Ordner für jede behaltene Mail nach ihrem Inhalt und nennt ihn als `zielordner`. Das Programm kennt dafür keine Stichwort-, Absender- oder Betreffregeln und lernt keine Zuordnungen. Es prüft nur, ob der Ordner in `themenordner` steht, und bewegt die Mail sicher. Im Zweifel keinen Ordner nennen, dann bleibt die Mail liegen.
+
+`immer_behalten` schützt weiter vor dem Aussortieren, sperrt das Einsortieren aber nicht. Soll Post bestimmter Absender im Posteingang bleiben, gehört das in den Auftrag des Assistenten: Er nennt dann keinen `zielordner`.
+
+```sh
+python3.12 -B icloud_mail.py themenordner                     # erlaubte Ordner und ihr Stand, nur lesend
+python3.12 -B icloud_mail.py sortieren                        # Vorschau, ohne Anmeldung
+python3.12 -B icloud_mail.py sortieren --ausfuehren           # vorgemerkte Mails einsortieren
+python3.12 -B icloud_mail.py vormerken --datei V.json         # für schon behaltene Mails nachtragen
+python3.12 -B icloud_mail.py themenordner --bestaetigen NAME  # ersetzten oder entfernten Ordner bestätigen
+```
+
+Entscheidung mit Themenordner:
+
+```json
+[{"instanz_id": "…", "sha256": "…", "entscheidung": "behalten", "art": "rechnung", "grund": "…", "zielordner": "Rechnungen"}]
+```
+
+- **Reihenfolge im Lauf:** `pruefen`, `lesen`, `entscheiden`, `verschieben`, Anhänge ablegen und mit `anhang-fertig` abschließen, erst dann `sortieren`. Mails mit offenen Anhängen lässt `sortieren` liegen.
+- `zielordner` ist nur bei `behalten` erlaubt. Ein Ordner außerhalb der Liste oder ein `zielordner` bei `aussortieren` lehnt diese Entscheidung ganz ab (Exit 1), die übrigen der Datei gelten. Fehlt das Feld bei einer erneuten Entscheidung, bleibt eine frühere Vormerkung. `null` hebt sie auf.
+- `vormerken` nimmt eine Liste aus `instanz_id` (aus `Verlauf.json`) und `zielordner`. `null` hebt die Vormerkung auf. Stimmt ein Eintrag nicht, wird nichts übernommen.
+- Die Einstellung `sortieren` gilt auch hier. `aus`: kein Einsortieren. `vorschlagen`: nur einzeln mit `sortieren --nur-instanz ID --ausfuehren` nach Freigabe. `automatisch`: im Lauf.
+- Fehlt ein Themenordner, legt ihn `sortieren --ausfuehren` beim ersten Gebrauch an und merkt sich seine UIDVALIDITY in `zustand/ThemenKennungen.json`. Fehlt ein schon benutzter Ordner später oder hat er eine andere Kennung, stoppt der Befehl vor der ersten Bewegung. Nach Prüfung durch den Nutzer bestätigt `themenordner --bestaetigen NAME` den Ordner. Fehlt er, legt ihn der nächste Lauf neu an.
+- Mails mit `\Flagged` oder `\Deleted` bleiben liegen und werden beim nächsten Lauf erneut geprüft. Auffällige Mails dürfen einsortiert werden, ihre Anhänge bleiben gesperrt.
+- **Höchstgrenze:** `verschieben` und `sortieren` bewegen zusammen höchstens 20 Mails je Lauf. Ein Lauf beginnt mit `pruefen` (`zustand/Lauf.json`). Weitere Aufrufe ohne neues `pruefen` zählen weiter.
+- **Nach einem Abbruch** klärt `sortieren --ausfuehren` den begonnenen Transfer zuerst und nur lesend. Liegt die Mail nur noch im Themenordner, gilt sie als einsortiert. Liegt sie nur in der Quelle, fand der MOVE nicht statt und sie bleibt vorgemerkt. Alles andere bleibt `in_arbeit`, sperrt auch `verschieben` und muss vom Nutzer geklärt werden. Kein MOVE wird blind wiederholt.
+- Im Verlauf stehen `zielordner`, `sortierung` (`offen`, `in_arbeit`, `einsortiert`, `zurueckgelegt`, `nicht_gefunden`) und nach dem Einsortieren `ziel_ordner`, `ziel_uidvalidity` und `ziel_uid`. `zurueckholen` gilt nur für aussortierte Post, nicht für Themenordner.
 
 ## Offline aktualisieren
 
@@ -99,6 +130,7 @@ Die Wiederaufnahme prüft die gespeicherte APPEND-UID, die UIDVALIDITY beider Or
 | `transfer.phase=vor_ruecklegen` | Ein Rück-MOVE kann schon gesendet worden sein. Das Skript prüft nur lesend und legt nichts ein zweites Mal zurück. Liegt die Mail noch unverändert und unmarkiert an der Ziel-UID, wird `verschoben` abgeschlossen; sonst bleibt `in_arbeit` bis zur Klärung durch den Nutzer. |
 | `transfer.phase=ruecklegen_bestaetigt` | Der Rück-MOVE in die Quelle wurde per COPYUID bestätigt. Beim Wiederanlauf prüft das Skript nur lesend `rueck_val`/`rueck_uid` in der Quelle und das Fehlen der Ziel-UID und schließt als `zurueckgelegt` ab. |
 | `offen` mit „Suche fehlgeschlagen“ | Eine Suche vor dem MOVE ist gescheitert (Exit 1). Es wurde nichts verschoben. Die Vormerkung bleibt und wird beim nächsten Lauf erneut versucht. |
+| `einsortiert` | Behaltene Mail liegt im Themenordner aus `ziel_ordner`. Keine neue Entscheidung erzeugen. |
 | `verschoben` | Zielordner und Ziel-UID im Verlauf nachsehen. Keine neue Entscheidung erzeugen. |
 | `zurueckgelegt` | Mail wurde wegen `\Flagged` während des Aussortierens in die Quelle zurückgelegt (`uid`/`uidvalidity` aktualisiert, kein offener `transfer`). Für `verschieben` abgeschlossen; wird nicht erneut angefasst. |
 | Freigabe mit `offen` | Probelauf ohne Ausführung. Entscheidet sich der Nutzer dagegen, `freigabe-verwerfen --freigabe ID`. Danach ist die ID ungültig und Zielordner oder Testmail-Umzug sind wieder frei. Nur ungenutzte Freigaben des eigenen Kontos lassen sich verwerfen. |
