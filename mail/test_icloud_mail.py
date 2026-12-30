@@ -4799,15 +4799,22 @@ class TestEingabegrenzen(MailTestBasis):
 
     def test_lokales_zeitlimit_beim_lesen(self):
         import time
+        self.assertEqual(m.MAX_LESEZEIT, 15.0)
         vorher = signal.getsignal(signal.SIGALRM)
+        self.start()
+        self.s.neu("INBOX", mail("a@shop.test", "HTML", html="Test"))
         start = time.monotonic()
-        with mock.patch.object(m._Text, "feed", side_effect=lambda *_: time.sleep(2.1)):
-            e = self.pruefe(mail("a@shop.test", "HTML", html="Test"))
-        self.assertLess(time.monotonic() - start, 2)
+        with mock.patch.object(m, "MAX_LESEZEIT", 0.2), \
+                mock.patch.object(m._Text, "feed", side_effect=lambda *_: time.sleep(0.6)):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertLess(time.monotonic() - start, 1.0)
         self.assertIs(signal.getsignal(signal.SIGALRM), vorher)
-        self.assertTrue(e["nicht_lesbar"])
-        self.assertIn("Zeitlimit", str(e["lesehinweise"]))
-        self.assertEqual(e["echtheit"]["urteil"], "auffaellig")
+        self.assertEqual(self.liste(), [])
+        ng, = json.loads((self.z / "Pruefliste.json").read_text())["nicht_geliefert"]
+        self.assertIn("Zeitlimit", ng["grund"])
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertFalse(e.get("nicht_lesbar"))
 
     def test_teile_und_tiefe(self):
         for roh, feld, zahl in (
@@ -4825,9 +4832,9 @@ class TestEingabegrenzen(MailTestBasis):
     def test_anhaenge_bleiben_gesperrt(self):
         roh = mail("a@shop.test", "Dokumente", anhang="a.pdf")
         teil = roh[roh.index(b"--B\r\nContent-Type: application"):roh.index(b"--B--")]
-        e = self.pruefe(roh.replace(teil, teil * 40))
-        self.hinweis(e, "Anhänge", 40)
-        self.assertLess(len(e["anhaenge"]), 40)
+        e = self.pruefe(roh.replace(teil, teil * 105))
+        self.hinweis(e, "Anhänge", 105)
+        self.assertLess(len(e["anhaenge"]), 105)
         self.assertEqual(self.entscheide((e, "behalten", "sonstiges")), 0)
         self.assertEqual(m.lade(self.z / "Verlauf.json", {})[e["instanz_id"]]["anhaenge_status"], "gesperrt")
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
@@ -4838,7 +4845,7 @@ class TestEingabegrenzen(MailTestBasis):
         roh = mail("a@shop.test", "Dokumente", anhang="a.pdf")
         teil = roh[roh.index(b"--B\r\nContent-Type: application"):roh.index(b"--B--")]
         self.start()
-        self.s.neu("INBOX", roh.replace(teil, teil * 40))
+        self.s.neu("INBOX", roh.replace(teil, teil * 105))
         self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1, "--anhaenge", self.z / "aus"), 1)
         self.assertFalse((self.z / "aus").exists())
 
@@ -4854,11 +4861,11 @@ class TestEingabegrenzen(MailTestBasis):
                     self.hinweis(e, feld, n)
                     self.assertLessEqual(len(e[feld.lower()]), 512)
                 self.assertNotIn("471", e["betreff"])
-                self.assertEqual(e["echtheit"]["urteil"], "auffaellig")
+                self.assertEqual(e["echtheit"]["urteil"], "auffaellig" if tiefe else "ok")
 
     def test_rohkopf_vor_dem_dekodieren_begrenzen(self):
         for feld, wert in ((b"To", b"a@b.test, " * 1200), (b"Subject", b"=?utf-8?q?abc?= " * 750),
-                           (b"X-Test", b"x" + b"\r\n x" * 3000)):
+                           (b"Cc", b"x" + b"\r\n x" * 3000)):
             with self.subTest(feld=feld):
                 wert = wert.rstrip()
                 roh = mail("a@shop.test", "Kopf").replace(b"MIME-Version:", feld + b": " + wert + b"\r\nMIME-Version:")
@@ -4878,8 +4885,8 @@ class TestEingabegrenzen(MailTestBasis):
         self.assertLess(len(e["anhaenge"][0]["name"]), len(name))
 
     def test_teilkopf_und_html_vor_dem_parser_begrenzen(self):
-        teil = TestFehlerfall.roh("--B\r\nX-Test: " + "x" * 20000 + "\r\n\r\nx\r\n--B--", typ="multipart/mixed; boundary=B")
-        for roh, feld, zahl in ((teil, "Kopffeld", 20000), (mail("a@shop.test", "HTML", html="x" * 200000), "HTML", 200002)):
+        teil = TestFehlerfall.roh("--B\r\nContent-Description: " + "x" * 3000 + "\r\n\r\nx\r\n--B--", typ="multipart/mixed; boundary=B")
+        for roh, feld, zahl in ((teil, "Kopffeld", 3000), (mail("a@shop.test", "HTML", html="x" * 1100000), "HTML", 1100002)):
             with self.subTest(feld=feld), mock.patch.object(m._Text, "feed") as feed:
                 e = self.pruefe(roh)
                 self.assertFalse(feed.called)
@@ -4904,6 +4911,280 @@ class TestEingabegrenzen(MailTestBasis):
         e = self.pruefe(mail("a@shop.test", "Text", text="x" * 5990 + " Code: 471108"))
         self.hinweis(e, "Text", 6003)
         self.assertNotIn("471", e["text"])
+
+
+class TestAlltagUndGrenzen(MailTestBasis):
+    def _anhaenge_mail(self, anzahl, groesse=100, typ="image/jpeg"):
+        import base64
+        roh = mail("Oma <oma@familie.test>", "Unterlagen", anhang="a.pdf")
+        a, b = roh.index(b"--B\r\nContent-Type: application"), roh.index(b"--B--")
+        teile = [
+            f'--B\r\nContent-Type: {typ}\r\nContent-Disposition: attachment; filename="Datei_{i}"\r\n'
+            f"Content-Transfer-Encoding: base64\r\n\r\n".encode()
+            + base64.encodebytes(b"x" * groesse) + b"\r\n"
+            for i in range(anzahl)
+        ]
+        return roh[:a] + b"".join(teile) + roh[b:]
+
+    def test_a1_newsletter_180kb_erlaubt_und_ueber_1mb_gesperrt(self):
+        self.start()
+        html = "<html><body>" + '<p><a href="https://shop.test/p/1">Angebot</a></p>' * 4000 + "</body></html>"
+        self.assertGreater(len(html), 180_000)
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Angebote", html=html))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertFalse(e.get("nicht_lesbar"))
+        self.assertEqual(e["echtheit"]["urteil"], "ok")
+        # Über 1.048.576 Zeichen weiterhin vor _Text.feed sperren
+        self.assertEqual(self.entscheide((e, "behalten", "rechnung")), 0, self.aus)
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Riesig", html="x" * 1_100_000, mid="riesig"))
+        with mock.patch.object(m._Text, "feed") as feed:
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            self.assertFalse(feed.called)
+        e2 = next(x for x in self.liste() if x["uid"] == 2)
+        self.assertTrue(e2.get("nicht_lesbar"))
+        self.assertIn("HTML gekürzt, insgesamt 110000", "\n".join(e2["lesehinweise"]))
+
+    def test_a2_lange_anzeigekopfzeilen_kein_verdacht(self):
+        self.start()
+        an = ", ".join(f"Vorname{i} Nachname{i} <person{i}@verein.test>" for i in range(20))
+        betreff = "Einladung " + "x" * 520 + " Code: 471108"
+        roh = mail("Verein <info@verein.test>", betreff, anhang="Einladung.pdf").replace(
+            b"user@example.test", an.encode())
+        self.s.neu("INBOX", roh)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertFalse(e.get("nicht_lesbar"))
+        self.assertEqual(e["echtheit"]["urteil"], "ok")
+        self.assertLessEqual(len(e["an"]), 512)
+        self.assertLessEqual(len(e["betreff"]), 512)
+        self.assertNotIn("471", e["betreff"])
+        self.assertIn("An gekürzt", "\n".join(e["lesehinweise"]))
+        self.assertIn("Betreff gekürzt", "\n".join(e["lesehinweise"]))
+        self.assertEqual(self.entscheide((e, "behalten", "rechnung")), 0, self.aus)
+        v = m.lade(self.z / "Verlauf.json", {})[e["instanz_id"]]
+        self.assertEqual(v["anhaenge_status"], "offen")
+
+    def test_a3_dreissig_fotos_frei_und_ueber_hundert_gesperrt(self):
+        self.start()
+        self.s.neu("INBOX", self._anhaenge_mail(30, 100))
+        self.s.neu("INBOX", self._anhaenge_mail(105, 10))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e30, e105 = sorted(self.liste(), key=lambda x: x["uid"])
+        self.assertFalse(e30.get("nicht_lesbar"))
+        self.assertEqual(e30["echtheit"]["urteil"], "ok")
+        self.assertEqual(len(e30["anhaenge"]), 30)
+        self.assertTrue(e105.get("anhaenge_gekuerzt"))
+        self.assertIn("Anhänge gekürzt, insgesamt 105", "\n".join(e105["lesehinweise"]))
+        self.assertEqual(self.entscheide((e30, "behalten", "rechnung"), (e105, "behalten", "rechnung")), 0, self.aus)
+        verlauf = m.lade(self.z / "Verlauf.json", {})
+        self.assertEqual(verlauf[e30["instanz_id"]]["anhaenge_status"], "offen")
+        self.assertEqual(verlauf[e105["instanz_id"]]["anhaenge_status"], "gesperrt")
+
+    def test_a4_langes_technisches_kopffeld_und_rfc822_rohpolicy(self):
+        self.start()
+        feld = b"X-Provider-Diagnose: " + b"\r\n ".join([b"A" * 70] * 145) + b"\r\n"
+        roh = mail("Firma <a@firma.test>", "Vertrag", anhang="v.pdf").replace(
+            b"MIME-Version:", feld + b"MIME-Version:", 1)
+        self.s.neu("INBOX", roh)
+        # message/rfc822 mit großem Reply-To darf beim Serialisieren keinen HeaderRegistry-Decode auslösen
+        rfc = (
+            b"Authentication-Results: bimi.icloud.com; dmarc=pass header.from=firma.test\r\n"
+            b"From: Firma <a@firma.test>\r\nTo: user@example.test\r\nSubject: Weitergeleitet\r\n"
+            b"Content-Type: message/rfc822\r\n\r\n"
+            b"From: i@x.test\r\nReply-To: " + b"a@b.test, " * 5000 + b"\r\n\r\nInhalt\r\n"
+        )
+        self.s.neu("INBOX", rfc)
+        orig_fetch = email.policy.EmailPolicy.header_fetch_parse
+        dekodiert = []
+
+        def spy(pol, name, value):
+            dekodiert.append(name.lower())
+            return orig_fetch(pol, name, value)
+
+        with mock.patch.object(email.policy.EmailPolicy, "header_fetch_parse", spy):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e1, e2 = sorted(self.liste(), key=lambda x: x["uid"])
+        self.assertFalse(e1.get("nicht_lesbar"))
+        self.assertEqual(e1["echtheit"]["urteil"], "ok")
+        self.assertFalse(e2.get("nicht_lesbar"))
+        self.assertNotIn("reply-to", dekodiert)
+        self.assertNotIn("x-provider-diagnose", dekodiert)
+        self.assertEqual(self.entscheide((e1, "behalten", "vertrag")), 0, self.aus)
+        self.assertEqual(m.lade(self.z / "Verlauf.json", {})[e1["instanz_id"]]["anhaenge_status"], "offen")
+
+    def test_a5_zeitlimit_15s_und_wiederholung_bei_ablauf(self):
+        import time
+        self.assertEqual(m.MAX_LESEZEIT, 15.0)
+        self.start()
+        self.s.neu("INBOX", mail("Firma <a@firma.test>", "Groß", anhang="a.pdf"))
+        echt = m._durchlaufe_mime
+
+        def langsam(parsed):
+            time.sleep(2.2)
+            return echt(parsed)
+
+        with mock.patch.object(m, "_durchlaufe_mime", langsam):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertFalse(e.get("nicht_lesbar"))
+        self.assertEqual(e["echtheit"]["urteil"], "ok")
+
+        # Läuft das Limit tatsächlich ab, landet die Mail in nicht_geliefert (nie dauerhaft gesperrt).
+        html_mit_anhang = (
+            b"Authentication-Results: bimi.icloud.com; dmarc=pass header.from=firma.test\r\n"
+            b"Received: from sender.test by mx.icloud.com\r\n"
+            b"From: Firma <a@firma.test>\r\nTo: user@example.test\r\nSubject: HTML\r\n"
+            b"Message-ID: <html3@mail.test>\r\nMIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="B"\r\n\r\n'
+            b"--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>x</p>\r\n"
+            b'--B\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename="c.pdf"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=\r\n--B--\r\n"
+        )
+        self.s.neu("INBOX", html_mit_anhang)
+        with mock.patch.object(m, "MAX_LESEZEIT", 0.15), \
+                mock.patch.object(m._Text, "feed", side_effect=lambda *_: time.sleep(0.5)):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        pl = json.loads((self.z / "Pruefliste.json").read_text())
+        self.assertFalse(any(x["uid"] == 2 for x in pl["eintraege"]))
+        ng = [x for x in pl["nicht_geliefert"] if x["uid"] == 2]
+        self.assertEqual(len(ng), 1)
+        self.assertIn("Zeitlimit", ng[0]["grund"])
+        # Nächster Lauf ohne Verzögerung liest sie sauber und gibt Anhänge nach „behalten“ frei.
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e2 = next(x for x in self.liste() if x["uid"] == 2)
+        self.assertFalse(e2.get("nicht_lesbar"))
+        self.assertEqual(e2["echtheit"]["urteil"], "ok")
+        self.assertEqual(self.entscheide((e2, "behalten", "rechnung")), 0, self.aus)
+        self.assertEqual(m.lade(self.z / "Verlauf.json", {})[e2["instanz_id"]]["anhaenge_status"], "offen")
+
+    def test_a6_suchen_und_abmeldungen_ueberspringen_grenzmail(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Eins", text="Stichwort", mid="s1"))
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Riesig", html="<p>x</p>" * 400_000, mid="s2"))
+        self.s.neu("INBOX", mail("Shop <news@shop.test>", "Drei", text="Stichwort", mid="s3"))
+        self.assertEqual(self.lauf("suchen", "--text", "Stichwort"), 0, self.aus)
+        self.assertIn("UID 1 ", self.aus)
+        self.assertIn("UID 3 ", self.aus)
+        self.assertIn("UID 2", self.aus)
+        self.assertIn("INBOX", self.aus)
+        self.assertIn("UNVOLLSTÄNDIG", self.aus)
+        self.assertNotIn("vollständig durchsucht", self.aus)
+
+        # suchen ohne --text überspringt zu großen Kopfblock
+        riesenkopf = b"X-Test: " + b"a" * 70_000 + b"\r\n\r\nText"
+        self.s.neu("INBOX", riesenkopf)
+        self.assertEqual(self.lauf("suchen", "--von", "shop.test"), 0, self.aus)
+        self.assertIn("UID 4", self.aus)
+        self.assertIn("UNVOLLSTÄNDIG", self.aus)
+
+        # abmeldungen überspringt die Mail mit zu großem Kopfblock und meldet Unvollständigkeit
+        ab = (HEUTE - dt.timedelta(days=20)).isoformat()
+        (self.z / "abm.json").write_text(json.dumps([
+            {"name": "Shop", "domains": ["shop.test"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"},
+        ]))
+        self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "abm.json"), 0, self.aus)
+        self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        self.assertIn("UNVOLLSTÄNDIG", self.aus)
+        self.assertIn("INBOX UID 4", self.aus)
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text())
+        self.assertFalse(rep["vollstaendig"])
+        self.assertEqual([u["uid"] for u in rep["uebersprungen"]], [4])
+        self.assertEqual(rep["eintraege"][0]["zu_pruefen"], 3)
+
+    def test_lesezeit_signal_im_finally_schlaegt_nicht_durch(self):
+        import time
+        vorher = signal.getsignal(signal.SIGALRM)
+
+        def eigener_handler(*_):
+            pass
+
+        signal.signal(signal.SIGALRM, eigener_handler)
+        try:
+            # Deterministisch: Handler genau während __exit__/finally auslösen
+            for sollte_werfen in (False, True):
+                with self.subTest(sollte_werfen=sollte_werfen):
+                    abgefangener_handler = []
+                    orig_setitimer = signal.setitimer
+
+                    def stoer_setitimer(which, seconds, interval=0.0):
+                        if seconds == 0:
+                            h = signal.getsignal(signal.SIGALRM)
+                            abgefangener_handler.append(h)
+                            if callable(h):
+                                h(signal.SIGALRM, None)
+                        return orig_setitimer(which, seconds, interval)
+
+                    def werfen():
+                        raise ValueError("innen")
+
+                    with mock.patch("signal.setitimer", side_effect=stoer_setitimer):
+                        if sollte_werfen:
+                            with self.assertRaises(ValueError):
+                                m._mit_lesezeit(werfen)
+                        else:
+                            self.assertEqual(m._mit_lesezeit(lambda: 42), 42)
+                    self.assertIs(signal.getsignal(signal.SIGALRM), eigener_handler)
+                    self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+            # Kurzer Echtzeit-Stresstest gegen das Rennen zwischen Ende des Aufrufs und finally
+            orig_setitimer = signal.setitimer
+
+            def kurz_timer(which, seconds, interval=0.0):
+                return orig_setitimer(which, 0.0001 if seconds == m.MAX_LESEZEIT else seconds, interval)
+
+            def arbeit(dauer):
+                ende = time.monotonic() + dauer
+                while time.monotonic() < ende:
+                    pass
+                return True
+
+            with mock.patch("signal.setitimer", side_effect=kurz_timer):
+                for i in range(1000):
+                    warte = 0.00005 + (i % 80) * 0.000001
+                    try:
+                        m._mit_lesezeit(arbeit, warte)
+                    except m.Lesezeitgrenze:
+                        pass
+            self.assertIs(signal.getsignal(signal.SIGALRM), eigener_handler)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, vorher)
+
+    def test_mailparser_interne_schnittstellen(self):
+        import email.feedparser, inspect
+        for name, anzahl in (("_new_message", 1), ("_parse_headers", 2), ("_set_headersonly", 1)):
+            fn = getattr(email.feedparser.BytesFeedParser, name, None)
+            self.assertTrue(callable(fn), f"BytesFeedParser.{name} fehlt")
+            self.assertEqual(len(inspect.signature(fn).parameters), anzahl, name)
+
+        # Alle relevanten Nachrichtentypen müssen beide Hooks tatsächlich aufrufen
+        faelle = [
+            (mail("a@b.test", "Einfach"), False),
+            (mail("a@b.test", "Einfach"), True),
+            (mail("a@b.test", "Multi", anhang="a.pdf"), False),
+            (TestFehlerfall.roh("--A\r\n\r\nFrom: a@b.test\r\n\r\nx\r\n--A--", typ="multipart/digest; boundary=A"), False),
+            (TestFehlerfall.roh("Reporting-MTA: dns; mail.example\r\n\r\n", typ="message/delivery-status"), False),
+            (b"Content-Type: message/rfc822\r\n\r\nSubject: Inner\r\n\r\nx", False),
+        ]
+        for roh, nur_kopf in faelle:
+            with self.subTest(nur_kopf=nur_kopf, prefix=roh[:40]):
+                with mock.patch.object(m._MailParser, "_new_message", autospec=True,
+                                       wraps=m._MailParser._new_message) as nm, \
+                        mock.patch.object(m._MailParser, "_parse_headers", autospec=True,
+                                          wraps=m._MailParser._parse_headers) as ph:
+                    m._parse_mail(roh, nur_kopf=nur_kopf)
+                    self.assertGreaterEqual(nm.call_count, 1)
+                    self.assertGreaterEqual(ph.call_count, 1)
+
+        # Fällt ein Hook still weg (z. B. nach Python-Update), muss _parse_mail abbrechen statt still zu ignorieren.
+        with mock.patch.object(m._MailParser, "_parse_headers", lambda self, lines: None):
+            with self.assertRaises(RuntimeError):
+                m._parse_mail(mail("a@b.test", "Test"))
+        with mock.patch.object(m._MailParser, "_new_message", email.feedparser.BytesFeedParser._new_message):
+            with self.assertRaises(RuntimeError):
+                m._parse_mail(mail("a@b.test", "Test"))
 
 
 if __name__ == "__main__":

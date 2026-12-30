@@ -206,8 +206,14 @@ TEXT_LIMIT = 6000
 KOPF_LIMIT = 512
 MAX_TEILE = 128
 MAX_TIEFE = 16
-MAX_ANHAENGE = 24
-MAX_HTML = 131072
+MAX_ANHAENGE = 100
+MAX_HTML = 1048576
+MAX_LESEZEIT = 15.0
+_DEKODIERTE_KOEPFE = frozenset({
+    "from", "to", "cc", "subject", "date", "message-id",
+    "list-id", "list-unsubscribe", "list-unsubscribe-post",
+})
+_ROH_POLICY = email.policy.compat32.clone(max_line_length=0)
 BERLIN = ZoneInfo("Europe/Berlin")
 WERBUNG = {"werbung", "newsletter", "umfrage", "gewinnspiel", "social"}
 BEHALTEN_ARTEN = {"persoenlich", "rechnung", "beleg", "bestellung", "vertrag", "frist",
@@ -1839,36 +1845,51 @@ class Eingabegrenze(Stopp):
     """Nur feste Feldnamen und Zahlen, keine fremden Kopfzeilen in Fehlermeldungen."""
 
 
+class Lesezeitgrenze(Eingabegrenze):
+    """Lokales Zeitlimit abgelaufen; hängt von der Maschine ab, nächster Lauf versucht es erneut."""
+
+
 class _LesezeitAbgelaufen(BaseException):
     """Auch durch die lokalen except-Exception-Fallbacks des Parsers hindurch abbrechen."""
 
 
-@contextlib.contextmanager
-def _lesezeit():
+def _mit_lesezeit(fn, *args, **kwargs):
     """Nur für die lokale Auswertung im CLI-Hauptthread. Kein IMAP, MOVE oder Schreiben."""
     if threading.current_thread() is not threading.main_thread():
-        yield
-        return
+        return fn(*args, **kwargs)
+    limit = MAX_LESEZEIT
     rest, intervall = signal.getitimer(signal.ITIMER_REAL)
-    if 0 < rest <= 1.5:  # Schon durch den Aufrufer begrenzt.
-        yield
-        return
+    if 0 < rest <= limit:  # Schon durch den Aufrufer begrenzt.
+        return fn(*args, **kwargs)
+
+    aktiv = False
 
     def abbruch(*_):
-        raise _LesezeitAbgelaufen
+        nonlocal aktiv
+        if aktiv:
+            aktiv = False
+            raise _LesezeitAbgelaufen
 
     start = monotonic()
     vorher = signal.signal(signal.SIGALRM, abbruch)
     try:
-        signal.setitimer(signal.ITIMER_REAL, 1.5)
-        yield
+        try:
+            aktiv = True
+            signal.setitimer(signal.ITIMER_REAL, limit)
+            ergebnis = fn(*args, **kwargs)
+            aktiv = False
+        except BaseException:
+            aktiv = False
+            raise
     except _LesezeitAbgelaufen:
-        raise Eingabegrenze("Zeitlimit beim Lesen") from None
+        raise Lesezeitgrenze("Zeitlimit beim Lesen") from None
     finally:
+        aktiv = False
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, vorher)
         if rest:
             signal.setitimer(signal.ITIMER_REAL, max(0.000001, rest - (monotonic() - start)), intervall)
+    return ergebnis
 
 
 def _kuerzung(feld, n, einheit=""):
@@ -1942,9 +1963,15 @@ class _MailParser(email.feedparser.BytesFeedParser):
     Die beiden Hooks des FeedParser erfassen auch weitergeleitete Nachrichten.
     """
     def __init__(self, roh):
+        for name in ("_new_message", "_parse_headers", "_set_headersonly"):
+            if not callable(getattr(email.feedparser.BytesFeedParser, name, None)):
+                raise RuntimeError("Interne FeedParser-Schnittstelle geändert")
         super().__init__(policy=email.policy.default)
+        if not isinstance(getattr(self, "_msgstack", None), list):
+            raise RuntimeError("Interne FeedParser-Schnittstelle geändert")
         self.roh = roh
         self.teile = -1  # ohne die äußere Mail
+        self._kopf_geprueft = False
 
     def _new_message(self):
         self.teile += 1
@@ -1960,14 +1987,29 @@ class _MailParser(email.feedparser.BytesFeedParser):
         super()._new_message()
 
     def _parse_headers(self, lines):
+        self._kopf_geprueft = True
         umfang = sum(map(len, lines))
         if umfang > 65536:
             raise Eingabegrenze(_kuerzung("Kopfzeilen", umfang, " Bytes"))
         super()._parse_headers(lines)
+        if self._cur is None or not hasattr(self._cur, "raw_items"):
+            raise RuntimeError("Interne FeedParser-Schnittstelle geändert")
         for name, wert in self._cur.raw_items():
-            limit = 2048 if name.lower().startswith("content-") else 8192
+            feld = name.lower()
+            if feld.startswith("content-"):
+                limit = 2048
+            elif feld in _DEKODIERTE_KOEPFE:
+                limit = 8192
+            else:
+                continue
             if len(wert) > limit:
                 raise Eingabegrenze(_kuerzung("Kopffeld", len(wert), " Bytes"))
+
+    def close(self):
+        msg = super().close()
+        if self.teile < 0 or not self._kopf_geprueft:
+            raise RuntimeError("Interne FeedParser-Schnittstelle geändert")
+        return msg
 
 
 def _parse_mail(roh, nur_kopf=False):
@@ -2047,11 +2089,11 @@ def _teil_bytes(teil):
         pl = teil.get_payload()
         if isinstance(pl, list) and pl:
             try:
-                return pl[0].as_bytes(), defekt
+                return pl[0].as_bytes(policy=_ROH_POLICY), defekt
             except Exception:
                 return b"", True
         try:
-            return teil.as_bytes(), defekt
+            return teil.as_bytes(policy=_ROH_POLICY), defekt
         except Exception:
             return b"", True
     cte = str(teil.get("Content-Transfer-Encoding") or "").strip().lower()
@@ -2116,8 +2158,7 @@ def _durchlaufe_mime(mail):
     return ergebnis
 
 
-@_lesezeit()
-def zerlege(roh, *, vorschau=False):
+def _zerlege(roh, *, vorschau=False):
     """Erst vollständig dekodieren und maskieren, dann die Anzeige begrenzen."""
     mail = _parse_mail(roh)
     klar, htmltext, htmlroh, links, anhaenge, hinweise = [], [], [], [], [], []
@@ -2184,6 +2225,10 @@ def zerlege(roh, *, vorschau=False):
         inhalt["html_als_text"] = maskiere_codes(html_klar, betreff)
         inhalt["html_roh"] = maskiere_codes("\n".join(htmlroh), betreff)
     return mail, inhalt
+
+
+def zerlege(roh, *, vorschau=False):
+    return _mit_lesezeit(_zerlege, roh, vorschau=vorschau)
 
 
 def _inhalt_echtheit(mail, inhalt):
@@ -2693,10 +2738,6 @@ def _relay_hinweis(echt):
 
 def header_pruefung(mail):
     """Echtheit nach den vertrauenswürdigen von iCloud eingetragenen Authentication-Results."""
-    hinweise = []
-    _anzeigekopf(mail, hinweise)
-    if hinweise:
-        return _unlesbar_echtheit("Kopfzeilen in der Anzeige gekürzt. Echtheit nicht bestätigt.")
     von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
     vd = domain(von)
     auth_list = _vertrauenswuerdige_auth_header(mail)
@@ -3042,15 +3083,20 @@ def cmd_pruefen(a, z):
                 if neue >= a.max and not ist_junk_offen:
                     offen += 1
                     continue
+                def lese_eintrag():
+                    try:
+                        return _mailangaben(roh, ordner_name, uid, abm)
+                    except Lesezeitgrenze:
+                        raise
+                    except Exception as ex:
+                        return _mailangaben_unlesbar(roh, ex)
+
                 try:
-                    with _lesezeit():
-                        try:
-                            angaben = _mailangaben(roh, ordner_name, uid, abm)
-                        except Exception as ex:
-                            angaben = _mailangaben_unlesbar(roh, ex)
-                except Eingabegrenze as ex:
-                    # Nach Zeitablauf auch die Kopfzeilen nicht erneut lesen.
-                    angaben = _mailangaben_unlesbar(None, ex)
+                    angaben = _mit_lesezeit(lese_eintrag)
+                except Lesezeitgrenze as ex:
+                    # Maschinenabhängiger Zeitablauf: nächster Lauf versucht es erneut, keine dauerhafte Sperre.
+                    nicht_geliefert.append({"ordner": ordner_name, "uid": uid, "uidvalidity": val, "grund": str(ex)})
+                    continue
                 eintrag = {
                     "instanz_id": instanz_id(ordner_name, val, uid, h),
                     "sha256": h,
@@ -3221,6 +3267,7 @@ def imap_datum(iso):
 
 def cmd_suchen(a, z):
     """Vorauswahl über das Datum auf dem Server, Textvergleich hier (Umlaute sicher, unabhängig vom Server)."""
+    uebersprungen = []
     with sitzung(z) as c:
         o, treffer, stop = ordnerliste(c), 0, False
         namen = [a.ordner] if a.ordner else [n for n in o if b"\\noselect" not in o[n][1]]
@@ -3230,25 +3277,41 @@ def cmd_suchen(a, z):
                 roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]" if a.text else "BODY.PEEK[HEADER]")
                 if roh is None:
                     continue
-                mail = _parse_mail(roh)
-                if a.von and a.von.casefold() not in kopf(mail, "From").casefold():
+                def suche_eintrag():
+                    mail = _parse_mail(roh, nur_kopf=not a.text)
+                    if a.von and a.von.casefold() not in kopf(mail, "From").casefold():
+                        return None
+                    if a.betreff and a.betreff.casefold() not in kopf(mail, "Subject").casefold():
+                        return None
+                    if a.text:
+                        i = zerlege(roh)[1]
+                        if a.text.casefold() not in (i["text"] + " " + i["html_als_text"] + " " + kopf(mail, "Subject")).casefold():
+                            return None
+                    betr = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+                    return (internal_utc or zeitpunkt(mail) or "?")[:16], kopf(mail, "From"), betr
+
+                try:
+                    gefunden = _mit_lesezeit(suche_eintrag)
+                except Eingabegrenze as ex:
+                    uebersprungen.append((name, uid, str(ex)))
+                    print(f"ÜBERSPRUNGEN: {name} | UID {uid} | {ex}")
                     continue
-                if a.betreff and a.betreff.casefold() not in kopf(mail, "Subject").casefold():
+                if gefunden is None:
                     continue
-                if a.text:
-                    i = zerlege(roh)[1]
-                    if a.text.casefold() not in (i["text"] + " " + i["html_als_text"] + " " + kopf(mail, "Subject")).casefold():
-                        continue
-                betr = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
-                print(f"{name} | UID {uid} | {(internal_utc or zeitpunkt(mail) or '?')[:16]} | {kopf(mail, 'From')} | {betr}")
+                zeit_text, von_text, betr = gefunden
+                print(f"{name} | UID {uid} | {zeit_text} | {von_text} | {betr}")
                 treffer += 1
                 if a.max > 0 and treffer >= a.max:
                     stop = True
                     break
             if stop:
                 break
-    if stop:
+    if stop and uebersprungen:
+        print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: Trefferlimit erreicht – mit --max 0 vollständig suchen; {len(uebersprungen)} Mail(s) über Eingabegrenze übersprungen.")
+    elif stop:
         print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: Trefferlimit erreicht – mit --max 0 vollständig suchen.")
+    elif uebersprungen:
+        print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: {len(uebersprungen)} Mail(s) über Eingabegrenze übersprungen.")
     else:
         print(f"{treffer} Treffer (vollständig durchsucht).")
 
@@ -5031,6 +5094,8 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
             echt_ret, hat_anhaenge = _inhalt_echtheit(mail, inhalt_ret), bool(inhalt_ret["anhaenge"])
             von_ret, _, betreff_ret = _anzeigekopf(mail, inhalt_ret["lesehinweise"])
             unlesbar = ""
+        except Lesezeitgrenze:
+            raise
         except Exception as ex:
             ersatz = _mailangaben_unlesbar(roh, ex)
             von_ret, betreff_ret = ersatz["von"], ersatz["betreff"]
@@ -5416,7 +5481,7 @@ def cmd_abmeldungen(a, z):
             h = verlauf_hash(key, v)
             art_sha[h] = v.get("art") if h not in art_sha or art_sha[h] == v.get("art") else None
         aktiv = [e for e in reg if e["status"] in ("abgemeldet", "angenommen")]
-        funde, gesehen_sha, geprueft, fehlende_ordner, ohne_zeit = {e["id"]: [] for e in reg}, set(), {}, [], []
+        funde, gesehen_sha, geprueft, fehlende_ordner, ohne_zeit, uebersprungen = {e["id"]: [] for e in reg}, set(), {}, [], [], []
         attr_map = {"Junk": b"\\junk", "Deleted Messages": b"\\trash"}
         if aktiv:
             ab_tag = dt.date.fromisoformat(min(e["datum"] for e in aktiv)) - dt.timedelta(days=1)
@@ -5438,8 +5503,15 @@ def cmd_abmeldungen(a, z):
                         kopf_roh, _, _ = hole(c, uid, "BODY.PEEK[HEADER]")
                         if kopf_roh is None:
                             continue
-                        kopf_mail = _parse_mail(kopf_roh, nur_kopf=True)
-                        if not any(zuordnung(e, kopf_mail) for e in aktiv):
+                        def kopf_passt():
+                            kopf_mail = _parse_mail(kopf_roh, nur_kopf=True)
+                            return any(zuordnung(e, kopf_mail) for e in aktiv)
+
+                        try:
+                            if not _mit_lesezeit(kopf_passt):
+                                continue
+                        except Eingabegrenze as ex:
+                            uebersprungen.append({"ordner": name, "uid": uid, "grund": str(ex)})
                             continue
                         roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]")
                         if roh is None:
@@ -5447,7 +5519,11 @@ def cmd_abmeldungen(a, z):
                         h_roh = sha(roh)
                         if (h_roh, internal_utc) in gesehen_sha:
                             continue
-                        mail = _parse_mail(roh)
+                        try:
+                            mail = _mit_lesezeit(_parse_mail, roh)
+                        except Eingabegrenze as ex:
+                            uebersprungen.append({"ordner": name, "uid": uid, "grund": str(ex)})
+                            continue
                         wann_utc = internal_utc
                         for e in aktiv:
                             nah = zuordnung(e, mail)
@@ -5553,12 +5629,17 @@ def cmd_abmeldungen(a, z):
             md += ["", "WARNUNG fehlende überwachte Ordner: " + ", ".join(fehlende_ordner)]
         if ohne_zeit:
             md += ["", "WARNUNG Mails ohne Empfangszeit: " + ", ".join(ohne_zeit)]
+        if uebersprungen:
+            md += ["", "WARNUNG UNVOLLSTÄNDIG – übersprungene Mails: " + ", ".join(
+                f"{u['ordner']} UID {u['uid']} ({u['grund']})" for u in uebersprungen)]
         md += ["", "Durchsucht: " + (", ".join(f"{k} {v}" for k, v in geprueft.items()) or "nichts") + " Mails seit der ersten Abmeldung."]
         schreibe(z / "Abmeldebericht.json", {
             "erstellt_utc": jetzt(),
             "frist_tage": a.frist,
+            "vollstaendig": not uebersprungen and not fehlende_ordner,
             "durchsucht": geprueft,
             "fehlende_ordner": fehlende_ordner,
+            "uebersprungen": uebersprungen,
             "eintraege": zeilen,
         })
         schreibe(z / "Abmeldebericht.md", "\n".join(md) + "\n")
