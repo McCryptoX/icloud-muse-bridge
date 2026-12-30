@@ -3450,6 +3450,8 @@ def cmd_suchen(a, z):
 
 def cmd_entscheiden(a, z):
     neu = inventar.read(Path(a.datei))
+    if not isinstance(neu, list):
+        raise Stopp("Entscheidungsdatei muss eine JSON-Liste von Objekten sein.")
     with sperre(z):
         pruefliste = lade(z / "Pruefliste.json", {"eintraege": []})
         if pruefliste.get("konto_hash") != _konto_hash():
@@ -3463,18 +3465,50 @@ def cmd_entscheiden(a, z):
         index = _lade_uid_index(z)
         fertig, probleme, bereits = [], [], []
         gesehene_iids_stapel = {}
-        for n in neu:
+        for nr, n in enumerate(neu, 1):
+            if not isinstance(n, dict):
+                probleme.append(f"Eintrag {nr}: muss ein JSON-Objekt sein")
+                continue
+            if "instanz_id" in n and not isinstance(n["instanz_id"], str):
+                probleme.append(f"Eintrag {nr}: instanz_id muss ein Text sein")
+                continue
             iid = n.get("instanz_id")
             e = by_inst.get(iid) if isinstance(iid, str) else None
             if e is None:
                 probleme.append("instanz_id steht nicht in der Prüfliste oder fehlt")
                 continue
+            kurz = f"{e['betreff'][:50]}"
+            if "sha256" in n and not isinstance(n["sha256"], str):
+                probleme.append(f"{kurz}: sha256 muss ein Text sein")
+                continue
             if "sha256" in n and n["sha256"] != e["sha256"]:
                 probleme.append("sha256 stimmt nicht mit der instanz_id überein")
                 continue
-            kurz = f"{e['betreff'][:50]}"
+            if "ordner" in n and not isinstance(n["ordner"], str):
+                probleme.append(f"{kurz}: ordner muss ein Text sein")
+                continue
+            if "uidvalidity" in n and type(n["uidvalidity"]) is not int:
+                probleme.append(f"{kurz}: uidvalidity muss eine ganze Zahl sein")
+                continue
+            if "uid" in n and type(n["uid"]) is not int:
+                probleme.append(f"{kurz}: uid muss eine ganze Zahl sein")
+                continue
+            if "entscheidung" in n and not isinstance(n["entscheidung"], str):
+                probleme.append(f"{kurz}: entscheidung muss ein Text sein")
+                continue
+            if "art" in n and not isinstance(n["art"], str):
+                probleme.append(f"{kurz}: art muss ein Text sein")
+                continue
+            if "grund" in n and not isinstance(n["grund"], str):
+                probleme.append(f"{kurz}: grund muss ein Text sein")
+                continue
+            if "zielordner" in n and n["zielordner"] is not None and not isinstance(n["zielordner"], str):
+                probleme.append(f"{kurz}: zielordner muss ein Text oder null sein")
+                continue
             # Veralteten Stand prüfen
-            if (n.get("ordner") and n["ordner"] != e["ordner"]) or (n.get("uidvalidity") and n["uidvalidity"] != e["uidvalidity"]) or (n.get("uid") and n["uid"] != e["uid"]):
+            if (("ordner" in n and n["ordner"] != e["ordner"])
+                    or ("uidvalidity" in n and n["uidvalidity"] != e["uidvalidity"])
+                    or ("uid" in n and n["uid"] != e["uid"])):
                 probleme.append(f"{kurz}: Entscheidung bezieht sich auf einen veralteten Stand")
                 continue
             idx_key = f"{e['ordner']}|{e['uidvalidity']}|{e['uid']}"
@@ -3525,7 +3559,10 @@ def cmd_entscheiden(a, z):
                 # Wiederholt eingelesen: nichts ändern, nichts doppelt zählen, Anhangsstand behalten.
                 bereits.append(kurz)
                 continue
-            if n.get("entscheidung") not in ("behalten", "aussortieren") or n.get("art") not in ARTEN or not n.get("grund"):
+            if (n.get("entscheidung") not in ("behalten", "aussortieren")
+                    or n.get("art") not in ARTEN
+                    or not isinstance(n.get("grund"), str)
+                    or not n["grund"].strip()):
                 probleme.append(f"{kurz}: entscheidung (behalten/aussortieren), art ({', '.join(sorted(ARTEN))}) und grund sind Pflicht")
                 continue
             if n["entscheidung"] == "aussortieren":

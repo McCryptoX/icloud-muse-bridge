@@ -5376,5 +5376,93 @@ class TestRunde2B8(MailTestBasis):
         self.assertFalse(fremd.exists())
 
 
+class TestRunde2Entscheiden(MailTestBasis):
+    def test_entscheiden_lehnt_falsche_typen_einzeln_ab(self):
+        self.start()
+        for i in range(18):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Mail {i + 1}", mid=f"ent-{i}"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        eintraege = self.liste()
+        basis = lambda e: {"instanz_id": e["instanz_id"], "sha256": e["sha256"],
+                           "entscheidung": "behalten", "art": "rechnung", "grund": "Test"}
+        stapel = [
+            basis(eintraege[0]),
+            123,
+            "text",
+            None,
+            [],
+            {**basis(eintraege[1]), "instanz_id": 123},
+            {**basis(eintraege[2]), "instanz_id": ["id"]},
+            {**basis(eintraege[3]), "sha256": 123},
+            {**basis(eintraege[4]), "sha256": None},
+            {**basis(eintraege[5]), "ordner": 123},
+            {**basis(eintraege[6]), "ordner": ""},
+            {**basis(eintraege[7]), "ordner": None},
+            {**basis(eintraege[8]), "uid": True},
+            {**basis(eintraege[9]), "uid": "1"},
+            {**basis(eintraege[10]), "uid": 0},
+            {**basis(eintraege[11]), "uidvalidity": True},
+            {**basis(eintraege[12]), "entscheidung": ["behalten"]},
+            {**basis(eintraege[13]), "art": ["rechnung"]},
+            {**basis(eintraege[14]), "art": {"a": 1}},
+            {**basis(eintraege[15]), "grund": True},
+            {**basis(eintraege[16]), "grund": "   "},
+            basis(eintraege[17]),
+        ]
+        # zielordner mit falschem Typ bei einem zusätzlichen Eintrag
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Mail 19", mid="ent-18"))
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Mail 20", mid="ent-19"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e19 = next(x for x in self.liste() if x["uid"] == 19)
+        e20 = next(x for x in self.liste() if x["uid"] == 20)
+        # Frische Prüfliste enthält 19 und 20; für die volle Stapelprüfung setzen wir die komplette Prüfliste zurück
+        m.schreibe(self.z / "Pruefliste.json", {
+            "konto_hash": m._konto_hash(),
+            "erstellt_utc": m.jetzt(),
+            "in_inbox_und_junk": 20,
+            "neu": 20,
+            "noch_offen": 0,
+            "junk_offen": 0,
+            "nicht_geliefert": [],
+            "eintraege": [*eintraege, e19, e20],
+        })
+        stapel += [
+            {**basis(e19), "zielordner": 123},
+            {**basis(e20), "zielordner": ["Haus"]},
+        ]
+        p = self.z / "e_typen.json"
+        p.write_text(json.dumps(stapel), encoding="utf-8")
+        self.assertEqual(self.lauf("entscheiden", "--datei", p), 1, self.aus)
+        self.assertIn("2 Entscheidungen übernommen", self.aus)
+        self.assertNotIn("technischer Fehler", self.aus)
+        for erwartung in (
+            "muss ein JSON-Objekt sein",
+            "instanz_id muss ein Text sein",
+            "sha256 muss ein Text sein",
+            "ordner muss ein Text sein",
+            "uid muss eine ganze Zahl sein",
+            "uidvalidity muss eine ganze Zahl sein",
+            "entscheidung muss ein Text sein",
+            "art muss ein Text sein",
+            "grund muss ein Text sein",
+            "zielordner muss ein Text oder null sein",
+        ):
+            self.assertIn(erwartung, self.aus)
+        verlauf = m.lade(self.z / "Verlauf.json", {})
+        self.assertEqual(set(verlauf), {eintraege[0]["instanz_id"], eintraege[17]["instanz_id"]})
+        lern = m.lade(self.z / "Lernregeln.json", {})
+        self.assertEqual(lern["shop.test"]["behalten"], 2)
+
+    def test_entscheiden_top_level_keine_liste(self):
+        self.start()
+        for kaputt in ('{"instanz_id": "x"}', '123'):
+            with self.subTest(kaputt=kaputt):
+                p = self.z / "e_kaputt.json"
+                p.write_text(kaputt, encoding="utf-8")
+                self.assertEqual(self.lauf("entscheiden", "--datei", p), 1)
+                self.assertIn("JSON-Liste", self.aus)
+                self.assertNotIn("technischer Fehler", self.aus)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
