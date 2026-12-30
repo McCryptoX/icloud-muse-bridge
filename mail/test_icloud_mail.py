@@ -4487,6 +4487,45 @@ class TestThemenordner(MailTestBasis):
         self.assertIn("nicht lesbar", self.ausfuehren())
         self.assertEqual(self.moves(), [])
 
+    def test_alte_vormerkung_bewegt_keine_nicht_lesbare_mail(self):
+        # Prüfbericht Runde 4, M1: Verlauf aus einer Version, die nicht lesbare Mails nicht kennzeichnete.
+        self.bereit()
+        self.s.neu("INBOX", b"From: Fremd <a@fremd.test>\r\nSubject: Tief\r\nMIME-Version: 1.0\r\n"
+                   + b"Content-Type: message/rfc822\r\n\r\n" * 40 + b"Subject: Ende\r\n\r\nx")
+        self.lauf("pruefen")
+        e, = self.liste()
+        self.ziel((e,))
+        v = self.verlauf()
+        v[e["instanz_id"]].pop("nicht_lesbar")
+        v[e["instanz_id"]].update(zielordner="Haus", sortierung="offen")
+        m.schreibe(self.z / "Verlauf.json", v)
+        self.ausfuehren(1)
+        self.assertIn("Mail nicht lesbar", self.aus)
+        self.assertEqual(self.moves(), [])
+        self.assertTrue(self.verlauf(e)["nicht_lesbar"])
+        self.ausfuehren(0)  # danach nur noch ein Hinweis, kein Dauerfehler
+        self.assertEqual(self.moves(), [])
+
+    def test_lesestatus_wechselt_auch_bei_gleicher_entscheidung(self):
+        # Prüfbericht Runde 4, M2. Junk-Mails erscheinen auch nach „behalten“ wieder in der Prüfliste.
+        self.bereit()
+        e, = self.lege(ordner="Junk")
+        self.assertEqual(self.ziel((e, "Haus")), 0, self.aus)
+        lern = (self.z / "Lernregeln.json").read_text()
+        with mock.patch.object(m, "zerlege", side_effect=ValueError("kaputt")):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertTrue(e["nicht_lesbar"])
+        self.assertEqual(self.ziel((e,)), 0, self.aus)
+        self.assertTrue(self.verlauf(e)["nicht_lesbar"])
+        self.assertNotIn("zielordner", self.verlauf(e))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertEqual(self.ziel((e,)), 0, self.aus)
+        self.assertNotIn("nicht_lesbar", self.verlauf(e))
+        self.assertEqual((self.z / "Lernregeln.json").read_text(), lern)
+        self.assertEqual(self.vormerken((e["instanz_id"], "Haus")), 0, self.aus)
+
     def test_gerettete_nicht_lesbare_mail_bleibt_gesperrt(self):
         self.bereit()
         self.s.neu("Junk", b"From: Fremd <a@fremd.test>\r\nSubject: Tief\r\nMIME-Version: 1.0\r\n"
@@ -5546,6 +5585,91 @@ class TestRunde2Entscheiden(MailTestBasis):
 
 
 class TestGesamtfrist(MailTestBasis):
+    @contextlib.contextmanager
+    def ablauf_im_abruf(self, name, nummer):
+        """Die Frist läuft während des Abrufs mit dieser Nummer ab, wie bei einem gleichmäßig langsamen Server."""
+        uhr, gelesen, echt = {"t": 100.0}, {"n": 0}, getattr(m, name)
+
+        def abruf(c, *args, **kwargs):
+            gelesen["n"] += 1
+            if gelesen["n"] == nummer:
+                uhr["t"] += m.MAX_LAUFZEIT + 1.0
+            return echt(c, *args, **kwargs)
+        with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]), \
+                mock.patch.object(m, name, side_effect=abruf):
+            yield
+
+    def test_ablauf_mitten_im_abruf_behaelt_gelesene_mails(self):
+        self.start()
+        for i in range(6):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Mail {i}", mid=f"gf-m-{i}"))
+        gesehen = []
+        for nummer, neu, offen in ((3, 2, 4), (4, 3, 1), (9, 1, 0)):
+            with self.ablauf_im_abruf("hole_detail", nummer):
+                self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            pl = json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))
+            self.assertEqual((len(pl["eintraege"]), pl["noch_offen"], pl["nicht_geliefert"]), (neu, offen, []))
+            gesehen += [e["uid"] for e in pl["eintraege"]]
+            self.assertEqual(self.entscheide(*[(e, "behalten", "rechnung") for e in pl["eintraege"]]), 0, self.aus)
+        self.assertEqual(sorted(gesehen), [1, 2, 3, 4, 5, 6])
+
+    def test_ablauf_beim_neuaufbau_des_index_kommt_trotzdem_voran(self):
+        self.start()
+        for i in range(4):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Bekannt {i}", mid=f"gf-i-{i}"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.entscheide(*[(e, "behalten", "rechnung") for e in self.liste()]), 0, self.aus)
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Neu", mid="gf-i-neu"))
+        (self.z / "UidIndex.json").unlink()
+        alt = (self.z / "Pruefliste.json").read_bytes()
+        with self.ablauf_im_abruf("hole_detail", 4):  # nur bekannte Mails gelesen
+            self.assertEqual(self.lauf("pruefen"), 1, self.aus)
+        self.assertEqual((self.z / "Pruefliste.json").read_bytes(), alt)
+        with self.ablauf_im_abruf("hole_detail", 3):  # die ersten drei sind jetzt bekannt
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual([e["betreff"] for e in self.liste()], ["Neu"])
+
+    def test_offene_junk_mails_nehmen_neuen_mails_nicht_die_zeit(self):
+        self.start()
+        for i in range(3):
+            self.s.neu("Junk", mail("Shop <a@shop.test>", f"Junk {i}", mid=f"gf-j-{i}"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.entscheide(*[(e, "behalten", "rechnung") for e in self.liste()]), 0, self.aus)
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Neu", mid="gf-j-neu"))
+        with self.ablauf_im_abruf("hole_detail", 2):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        pl = json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))
+        self.assertEqual([e["ordner"] for e in pl["eintraege"]], ["INBOX"])
+        self.assertEqual(pl["noch_offen"], 3)
+
+    def test_ablauf_mitten_im_abruf_meldet_suche_und_abmeldungen_unvollstaendig(self):
+        self.start()
+        for i in range(3):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Treffer {i}", mid=f"gf-n-{i}"))
+        with self.ablauf_im_abruf("hole", 2):
+            self.assertEqual(self.lauf("suchen", "--von", "shop.test"), 0, self.aus)
+        self.assertIn("1 Treffer. WARNUNG UNVOLLSTÄNDIG: Gesamtfrist erreicht", self.aus)
+        (self.z / "abm.json").write_text(json.dumps([
+            {"name": "Shop", "domains": ["shop.test"], "datum": (HEUTE - dt.timedelta(days=10)).isoformat(),
+             "status": "abgemeldet", "weg": "t", "beleg": "t"}]), encoding="utf-8")
+        self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "abm.json"), 0, self.aus)
+        with self.ablauf_im_abruf("hole", 3):  # zwei Abrufe je Mail, Ablauf bei der zweiten
+            self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))
+        self.assertFalse(rep["vollstaendig"])
+        self.assertEqual(sum(len(e["mails"]) for e in rep["eintraege"]), 1)
+        self.assertLess(rep["durchsucht"]["INBOX"], 3)
+
+    def test_senden_wird_nach_zeitablauf_nie_wiederholt(self):
+        uhr = {"t": 0.0}
+        sock = mock.Mock()
+        sock.sendall.side_effect = [TimeoutError, None]  # ein Teil kann schon beim Server sein
+        with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]):
+            frist = m._LaufFrist(5.0, 180)
+            with self.assertRaises(m.LaufzeitAbgelaufen):
+                m._FristSocket(sock, frist).sendall(b"A1 UID MOVE 1 X\r\n")
+        self.assertEqual(sock.sendall.call_count, 1)
+
     def test_pruefen_frist_nach_drei_von_sechs_mails(self):
         self.start()
         for i in range(6):
@@ -5579,6 +5703,7 @@ class TestGesamtfrist(MailTestBasis):
         self.start()
         self.s.neu("INBOX", mail("Shop <a@shop.test>", "Erste", mid="gf-t-1"))
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.entscheide(*[(e, "behalten", "rechnung") for e in self.liste()]), 0, self.aus)
         alt_bytes = (self.z / "Pruefliste.json").read_bytes()
         self.s.neu("INBOX", mail("Shop <a@shop.test>", "Zweite", mid="gf-t-2"))
 

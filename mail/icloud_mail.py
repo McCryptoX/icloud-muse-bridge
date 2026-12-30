@@ -63,8 +63,11 @@ AENDERUNGEN = """2026-12-30.28
   Junk auf. Meldungen zu defekten Zustandsdateien nennen Datei und nächsten Schritt, UidIndex.json wird
   neu aufgebaut. Verwaiste .tmp-Dateien werden entfernt. entscheiden lehnt falsche Datentypen einzeln ab.
   suchen und abmeldungen überspringen Mails über den Grenzen und melden das Ergebnis als unvollständig.
-  Jeder IMAP-Befehl hat eine Gesamtfrist von 1.200 Sekunden, die laufende Bewegungen und Transferklärungen nicht unterbricht.
-  Eine nicht lesbare Mail bleibt auch nach „behalten“ liegen: kein zielordner, kein Einsortieren.
+  Jeder IMAP-Befehl hat eine Gesamtfrist von 1.200 Sekunden, die laufende Bewegungen und Transferklärungen
+  nicht unterbricht. Bis dahin gelesene Mails bleiben erhalten, der nächste Lauf macht weiter. Neue Mails
+  kommen vor bereits bekannten offenen Junk-Mails.
+  Eine nicht lesbare Mail bleibt auch nach „behalten“ liegen: kein zielordner, kein Einsortieren, auch
+  nicht über eine Vormerkung aus einer früheren Version.
   suchen blendet Anmeldecodes auch im Absender aus. Eine volle Platte wird als solche gemeldet.
 2026-12-23.27
   Behaltene Mails in Themenordner einsortieren. Neue Einstellung themenordner (erlaubte Ordner, Standard
@@ -1209,7 +1212,15 @@ class _FristSocket:
         return self._schritt(fn, buf)
 
     def sendall(self, daten):
-        return self._schritt(self._sock.sendall, daten)
+        # Nie wiederholen: Nach einem Zeitablauf kann ein Teil schon gesendet sein.
+        timeout = self._frist.rest()
+        self._sock.settimeout(timeout)
+        try:
+            return self._sock.sendall(daten)
+        except TimeoutError:
+            if timeout < self._frist.basis_timeout:
+                raise LaufzeitAbgelaufen(_FRIST_MELDUNG) from None
+            raise
 
     def makefile(self, mode="rb", buffering=-1):
         if mode != "rb":
@@ -3369,31 +3380,27 @@ def cmd_pruefen(a, z):
             ziel_neu = ziel_gesamt - ziel_alt
             # Die Hälfte der erlaubten Fehlversuche bleibt für die neuesten Mails, sonst könnten dauerhaft
             # defekte alte Mails sie aussperren.
+            # Die Frist läuft meist mitten in einem Abruf ab. Bereits gelesene Mails bleiben dann in der Liste.
             while plan["alt"] < ziel_alt and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT // 2:
-                if _frist_abgelaufen(c):
+                uid = plan["kandidaten"].popleft()
+                try:
+                    _pruefe_frist(c)
+                    plan["alt"] += verarbeite_uid(plan, uid)
+                except LaufzeitAbgelaufen:
+                    plan["kandidaten"].appendleft(uid)
                     frist_erreicht = True
                     return
-                if verarbeite_uid(plan, plan["kandidaten"].popleft()):
-                    plan["alt"] += 1
             while plan["neu"] < ziel_neu and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
-                if _frist_abgelaufen(c):
+                uid = plan["kandidaten"].pop()
+                try:
+                    _pruefe_frist(c)
+                    plan["neu"] += verarbeite_uid(plan, uid)
+                except LaufzeitAbgelaufen:
+                    plan["kandidaten"].append(uid)
                     frist_erreicht = True
                     return
-                if verarbeite_uid(plan, plan["kandidaten"].pop()):
-                    plan["neu"] += 1
 
         frist_erreicht = False
-        for plan in plaene:
-            for uid in plan["junk_offen_uids"]:
-                if _frist_abgelaufen(c):
-                    frist_erreicht = True
-                    offen += 1
-                    continue
-                if len(nicht_geliefert) >= MAX_NICHT_GELIEFERT:
-                    offen += 1
-                    continue
-                verarbeite_uid(plan, uid)
-
         limit = max(0, a.max)
         aktive = [p for p in plaene if p["kandidaten"]]
         if not frist_erreicht:
@@ -3411,12 +3418,29 @@ def cmd_pruefen(a, z):
                 if not frist_erreicht and rest > 0 and aktive[0]["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
                     fuelle_ordner(aktive[0], limit - belegt_1)
 
+        # Bekannte offene Junk-Mails zuletzt. Sie kommen in jedem Lauf wieder und dürfen neuen Mails weder die
+        # Zeit noch die erlaubten Fehlversuche nehmen.
+        for plan in plaene:
+            for uid in plan["junk_offen_uids"]:
+                if frist_erreicht or len(nicht_geliefert) >= MAX_NICHT_GELIEFERT:
+                    offen += 1
+                    continue
+                try:
+                    _pruefe_frist(c)
+                    verarbeite_uid(plan, uid)
+                except LaufzeitAbgelaufen:
+                    frist_erreicht = True
+                    offen += 1
+
         for plan in plaene:
             plan["eintraege"].sort(key=lambda e: e["uid"])
             liste.extend(plan["eintraege"])
             offen += len(plan["kandidaten"])
 
         schreibe(z / "UidIndex.json", {"_konto": _konto_hash(), **neuer_index})
+        if frist_erreicht and not liste:
+            # Nichts Neues gelesen: Die alte Prüfliste bleibt. Der Index ist gespeichert, der nächste Lauf kommt weiter.
+            raise LaufzeitAbgelaufen(_FRIST_MELDUNG)
         schreibe(z / "Pruefliste.json", {
             "konto_hash": _konto_hash(),
             "erstellt_utc": jetzt(),
@@ -3570,48 +3594,47 @@ def cmd_suchen(a, z):
     with sitzung(z) as c:
         o, treffer, stop = ordnerliste(c), 0, False
         namen = [a.ordner] if a.ordner else [n for n in o if b"\\noselect" not in o[n][1]]
-        for name in namen:
-            if _frist_abgelaufen(c):
-                frist_erreicht = True
-                break
-            oeffne(c, o, name)
-            for uid in reversed(uids(c, "SINCE", imap_datum(a.seit)) if a.seit else uids(c, "ALL")):
-                if _frist_abgelaufen(c):
-                    frist_erreicht = True
-                    break
-                roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]" if a.text else "BODY.PEEK[HEADER]")
-                if roh is None:
-                    continue
-                def suche_eintrag():
-                    mail = _parse_mail(roh, nur_kopf=not a.text)
-                    if a.von and a.von.casefold() not in kopf(mail, "From").casefold():
-                        return None
-                    if a.betreff and a.betreff.casefold() not in kopf(mail, "Subject").casefold():
-                        return None
-                    if a.text:
-                        i = zerlege(roh)[1]
-                        if a.text.casefold() not in (i["text"] + " " + i["html_als_text"] + " " + kopf(mail, "Subject")).casefold():
+        try:
+            for name in namen:
+                _pruefe_frist(c)
+                oeffne(c, o, name)
+                for uid in reversed(uids(c, "SINCE", imap_datum(a.seit)) if a.seit else uids(c, "ALL")):
+                    _pruefe_frist(c)
+                    roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]" if a.text else "BODY.PEEK[HEADER]")
+                    if roh is None:
+                        continue
+                    def suche_eintrag():
+                        mail = _parse_mail(roh, nur_kopf=not a.text)
+                        if a.von and a.von.casefold() not in kopf(mail, "From").casefold():
                             return None
-                    betr = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
-                    von = maskiere_codes(kopf(mail, "From"), kopf(mail, "Subject"))
-                    return (internal_utc or zeitpunkt(mail) or "?")[:16], von, betr
+                        if a.betreff and a.betreff.casefold() not in kopf(mail, "Subject").casefold():
+                            return None
+                        if a.text:
+                            i = zerlege(roh)[1]
+                            if a.text.casefold() not in (i["text"] + " " + i["html_als_text"] + " " + kopf(mail, "Subject")).casefold():
+                                return None
+                        betr = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+                        von = maskiere_codes(kopf(mail, "From"), kopf(mail, "Subject"))
+                        return (internal_utc or zeitpunkt(mail) or "?")[:16], von, betr
 
-                try:
-                    gefunden = _mit_lesezeit(suche_eintrag)
-                except Eingabegrenze as ex:
-                    uebersprungen.append((name, uid, str(ex)))
-                    print(f"ÜBERSPRUNGEN: {name} | UID {uid} | {ex}")
-                    continue
-                if gefunden is None:
-                    continue
-                zeit_text, von_text, betr = gefunden
-                print(f"{name} | UID {uid} | {zeit_text} | {von_text} | {betr}")
-                treffer += 1
-                if a.max > 0 and treffer >= a.max:
-                    stop = True
+                    try:
+                        gefunden = _mit_lesezeit(suche_eintrag)
+                    except Eingabegrenze as ex:
+                        uebersprungen.append((name, uid, str(ex)))
+                        print(f"ÜBERSPRUNGEN: {name} | UID {uid} | {ex}")
+                        continue
+                    if gefunden is None:
+                        continue
+                    zeit_text, von_text, betr = gefunden
+                    print(f"{name} | UID {uid} | {zeit_text} | {von_text} | {betr}")
+                    treffer += 1
+                    if a.max > 0 and treffer >= a.max:
+                        stop = True
+                        break
+                if stop:
                     break
-            if stop or frist_erreicht:
-                break
+        except LaufzeitAbgelaufen:
+            frist_erreicht = True  # Gefundenes bleibt, das Ergebnis gilt als unvollständig.
     gruende = []
     if stop:
         gruende.append("Trefferlimit erreicht – mit --max 0 vollständig suchen")
@@ -3730,12 +3753,15 @@ def cmd_entscheiden(a, z):
             ziel_alt = alt_v.get("zielordner") if alt_v and alt_v.get("entscheidung") == "behalten" else None
             if "zielordner" not in n and n.get("entscheidung") == "behalten":
                 ziel = ziel_alt  # Feld fehlt: Vormerkung bleibt. null hebt sie auf.
-            if ziel is not None and e.get("nicht_lesbar"):
-                probleme.append(f"{kurz}: nicht lesbar, wird nicht einsortiert. Ohne zielordner entscheiden")
-                continue
+            unlesbar = bool(e.get("nicht_lesbar"))
+            if unlesbar and ziel is not None:
+                if n.get("zielordner") is not None:
+                    probleme.append(f"{kurz}: nicht lesbar, wird nicht einsortiert. Ohne zielordner entscheiden")
+                    continue
+                ziel = None  # Eine Vormerkung aus einer früheren Prüfung gilt nicht mehr.
             gleich = bool(alt_v and alt_v.get("status") in ("offen", "bleibt")
                           and alt_v.get("entscheidung") == n.get("entscheidung") and alt_v.get("art") == n.get("art"))
-            if gleich and ziel == ziel_alt:
+            if gleich and ziel == ziel_alt and unlesbar == bool(alt_v.get("nicht_lesbar")):
                 # Wiederholt eingelesen: nichts ändern, nichts doppelt zählen, Anhangsstand behalten.
                 bereits.append(kurz)
                 continue
@@ -4463,6 +4489,18 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
             return "fehler", "Flags oder MODSEQ vor MOVE geändert. Original bleibt liegen.", None
         vorher = stand
 
+    if ziel not in (ZIEL, "INBOX"):
+        # Themenordner: Nur eine Mail, die sich jetzt lesen lässt. Der Verlauf kann aus einer Version stammen,
+        # die nicht lesbare Mails noch nicht kennzeichnete.
+        try:
+            _mit_lesezeit(zerlege, hd["roh"])
+        except Lesezeitgrenze as ex:
+            return "fehler", f"{ex}. Original bleibt liegen.", None
+        except Exception as ex:
+            if verlauf is not None and isinstance(verlauf.get(h_key), dict):
+                verlauf[h_key]["nicht_lesbar"] = True
+            return "fehler", ("Mail nicht lesbar (" + (str(ex) if isinstance(ex, Eingabegrenze) else type(ex).__name__)
+                              + "). Bleibt liegen, selbst in Mail ansehen."), None
     if ziel == ZIEL:
         try:
             echt = _inhalt_echtheit(*zerlege(hd["roh"]))
@@ -5885,101 +5923,99 @@ def cmd_abmeldungen(a, z):
             ab = ab_tag.isoformat()
             with sitzung(z) as c:
                 o = ordnerliste(c)
-                for soll_name in UEBERWACHT:
-                    if _frist_abgelaufen(c):
-                        frist_erreicht = True
-                        break
-                    name = finde_ordner(o, soll_name, attr_map.get(soll_name))
-                    if not name:
-                        if soll_name not in FRUEHERE_ZIEL:
-                            fehlende_ordner.append(soll_name)
-                        continue
-                    val = oeffne(c, o, name)
-                    nummern = uids(c, "SINCE", imap_datum(ab))
-                    geprueft[name] = len(nummern)
-                    for uid in nummern:
-                        if _frist_abgelaufen(c):
-                            frist_erreicht = True
-                            break
-                        # Zuordnung braucht nur Kopfzeilen. Die ganze Mail wird nur bei einem
-                        # Kandidaten geladen (Prüfsumme, Verlauf, Empfangszeit).
-                        kopf_roh, _, _ = hole(c, uid, "BODY.PEEK[HEADER]")
-                        if kopf_roh is None:
+                try:
+                    for soll_name in UEBERWACHT:
+                        _pruefe_frist(c)
+                        name = finde_ordner(o, soll_name, attr_map.get(soll_name))
+                        if not name:
+                            if soll_name not in FRUEHERE_ZIEL:
+                                fehlende_ordner.append(soll_name)
                             continue
-                        def kopf_passt():
-                            kopf_mail = _parse_mail(kopf_roh, nur_kopf=True)
-                            return any(zuordnung(e, kopf_mail) for e in aktiv)
+                        val = oeffne(c, o, name)
+                        nummern = uids(c, "SINCE", imap_datum(ab))
+                        geprueft[name] = 0
+                        for uid in nummern:
+                            _pruefe_frist(c)
+                            geprueft[name] += 1
+                            # Zuordnung braucht nur Kopfzeilen. Die ganze Mail wird nur bei einem
+                            # Kandidaten geladen (Prüfsumme, Verlauf, Empfangszeit).
+                            kopf_roh, _, _ = hole(c, uid, "BODY.PEEK[HEADER]")
+                            if kopf_roh is None:
+                                continue
+                            def kopf_passt():
+                                kopf_mail = _parse_mail(kopf_roh, nur_kopf=True)
+                                return any(zuordnung(e, kopf_mail) for e in aktiv)
 
-                        try:
-                            if not _mit_lesezeit(kopf_passt):
+                            try:
+                                if not _mit_lesezeit(kopf_passt):
+                                    continue
+                            except Eingabegrenze as ex:
+                                uebersprungen.append({"ordner": name, "uid": uid, "grund": str(ex)})
                                 continue
-                        except Eingabegrenze as ex:
-                            uebersprungen.append({"ordner": name, "uid": uid, "grund": str(ex)})
-                            continue
-                        if _frist_abgelaufen(c):
-                            frist_erreicht = True
-                            break
-                        roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]")
-                        if roh is None:
-                            continue
-                        h_roh = sha(roh)
-                        if (h_roh, internal_utc) in gesehen_sha:
-                            continue
-                        try:
-                            mail = _mit_lesezeit(_parse_mail, roh)
-                        except Eingabegrenze as ex:
-                            uebersprungen.append({"ordner": name, "uid": uid, "grund": str(ex)})
-                            continue
-                        wann_utc = internal_utc
-                        for e in aktiv:
-                            nah = zuordnung(e, mail)
-                            if not nah:
+                            _pruefe_frist(c)
+                            roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]")
+                            if roh is None:
                                 continue
-                            if not wann_utc:
-                                eintrag_f = {
-                                    "datum_utc": None,
-                                    "datum_berlin": None,
-                                    "tage_danach": None,
+                            h_roh = sha(roh)
+                            if (h_roh, internal_utc) in gesehen_sha:
+                                continue
+                            try:
+                                mail = _mit_lesezeit(_parse_mail, roh)
+                            except Eingabegrenze as ex:
+                                uebersprungen.append({"ordner": name, "uid": uid, "grund": str(ex)})
+                                continue
+                            wann_utc = internal_utc
+                            for e in aktiv:
+                                nah = zuordnung(e, mail)
+                                if not nah:
+                                    continue
+                                if not wann_utc:
+                                    eintrag_f = {
+                                        "datum_utc": None,
+                                        "datum_berlin": None,
+                                        "tage_danach": None,
+                                        "ordner": name,
+                                        "uid": uid,
+                                        "treffer": nah,
+                                        "klasse": "zu_pruefen",
+                                        "hinweis": "Empfangszeit fehlt",
+                                        "von": kopf(mail, "From"),
+                                        "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")),
+                                    }
+                                    funde[e["id"]].append(eintrag_f)
+                                    ohne_zeit.append(f"{name} UID {uid}")
+                                    gesehen_sha.add((h_roh, internal_utc))
+                                    break
+                                wann_berlin = dt.datetime.fromisoformat(wann_utc).astimezone(BERLIN)
+                                tage = (wann_berlin.date() - dt.date.fromisoformat(e["datum"])).days
+                                if tage < 0:
+                                    continue
+                                if tage == 0:
+                                    ab_ts = e.get("angenommen_utc") or e.get("abgemeldet_utc")
+                                    if ab_ts:
+                                        if dt.datetime.fromisoformat(wann_utc) <= dt.datetime.fromisoformat(ab_ts):
+                                            continue
+                                inst = verlauf.get(instanz_id(name, val, uid, h_roh))
+                                k = inst.get("art") if inst else art_sha.get(h_roh)
+                                if tage == 0 and not ab_ts:
+                                    k = None
+                                klasse = "werbung" if k in WERBUNG else ("keine_werbung" if k and k != "unklar" else "zu_pruefen")
+                                funde[e["id"]].append({
+                                    "datum_utc": wann_utc,
+                                    "datum_berlin": wann_berlin.isoformat(timespec="seconds"),
+                                    "tage_danach": tage,
                                     "ordner": name,
                                     "uid": uid,
                                     "treffer": nah,
-                                    "klasse": "zu_pruefen",
-                                    "hinweis": "Empfangszeit fehlt",
+                                    "klasse": klasse,
+                                    "hinweis": "gleicher Tag ohne exakte Abmeldezeit" if (tage == 0 and not (e.get("angenommen_utc") or e.get("abgemeldet_utc")) and klasse == "zu_pruefen") else "",
                                     "von": kopf(mail, "From"),
                                     "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")),
-                                }
-                                funde[e["id"]].append(eintrag_f)
-                                ohne_zeit.append(f"{name} UID {uid}")
+                                })
                                 gesehen_sha.add((h_roh, internal_utc))
                                 break
-                            wann_berlin = dt.datetime.fromisoformat(wann_utc).astimezone(BERLIN)
-                            tage = (wann_berlin.date() - dt.date.fromisoformat(e["datum"])).days
-                            if tage < 0:
-                                continue
-                            if tage == 0:
-                                ab_ts = e.get("angenommen_utc") or e.get("abgemeldet_utc")
-                                if ab_ts:
-                                    if dt.datetime.fromisoformat(wann_utc) <= dt.datetime.fromisoformat(ab_ts):
-                                        continue
-                            inst = verlauf.get(instanz_id(name, val, uid, h_roh))
-                            k = inst.get("art") if inst else art_sha.get(h_roh)
-                            if tage == 0 and not ab_ts:
-                                k = None
-                            klasse = "werbung" if k in WERBUNG else ("keine_werbung" if k and k != "unklar" else "zu_pruefen")
-                            funde[e["id"]].append({
-                                "datum_utc": wann_utc,
-                                "datum_berlin": wann_berlin.isoformat(timespec="seconds"),
-                                "tage_danach": tage,
-                                "ordner": name,
-                                "uid": uid,
-                                "treffer": nah,
-                                "klasse": klasse,
-                                "hinweis": "gleicher Tag ohne exakte Abmeldezeit" if (tage == 0 and not (e.get("angenommen_utc") or e.get("abgemeldet_utc")) and klasse == "zu_pruefen") else "",
-                                "von": kopf(mail, "From"),
-                                "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")),
-                            })
-                            gesehen_sha.add((h_roh, internal_utc))
-                            break
+                except LaufzeitAbgelaufen:
+                    frist_erreicht = True  # Gefundenes bleibt, das Ergebnis gilt als unvollständig.
         zeilen = []
         for e in reg:
             f = sorted(funde[e["id"]], key=lambda x: x["datum_utc"] or "")
