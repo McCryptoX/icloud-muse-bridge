@@ -41,6 +41,7 @@ Sicherheit:
 Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
 import argparse, base64, binascii, contextlib, datetime as dt, email, email.feedparser, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
 import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, unicodedata, urllib.parse, zipfile, zlib
+from collections import deque
 from html.parser import HTMLParser
 import signal, threading
 from time import monotonic, sleep as _schlafen
@@ -3021,103 +3022,160 @@ def cmd_pruefen(a, z):
         bekannt_legacy = bekannt_alt | verlauf_altbestand_hashes(verlauf)
         abm = lade(z / "Abmeldungen.json", {"eintraege": []})["eintraege"]
         o, liste, junk_hinweise, neuer_index, offen, gesamt = ordnerliste(c), [], [], {}, 0, 0
-        neue = 0  # Wiederkehrende Junk-Hinweise zählen nicht gegen --max.
         nicht_geliefert = []  # Ohne Inhalt keine instanz_id: nicht entscheidbar, nächster Lauf versucht es erneut.
+        plaene = []
+        aktuell_offen = None
+
+        def status_fuer(ordner_name, val, uid, h, ist_junk):
+            vk, ve = verlauf_nach_instanz_oder_hash(verlauf, ordner_name, val, uid, h, allow_legacy_hash=False) if h else (None, None)
+            ve = _eigener_eintrag(ve)
+            hat_klaerung = bool(ve and (
+                ve.get("status") in ("fehler", "uebersprungen", "in_arbeit")
+                or (ve.get("status") == "offen" and (ve.get("ordner") != ordner_name or ve.get("uidvalidity") != val))
+            ))
+            ist_junk_offen = bool(ist_junk and (
+                (ve and ve.get("status") not in ("verschoben", "zurueckgeholt", "gerettet"))
+                or (not ve and h in bekannt_legacy)
+            ))
+            ist_bekannt_inst = bool(ve or (h and h in bekannt_legacy))
+            return ve, hat_klaerung, ist_junk_offen, ist_bekannt_inst
+
         for name in QUELLEN:
             ordner_name = finde_ordner(o, name, b"\\junk" if name == "Junk" else None)
             if not ordner_name:
                 continue
             ist_junk = ordner_name.casefold() == "junk" or b"\\junk" in o[ordner_name][1]
             val = oeffne(c, o, ordner_name)
-            for uid in uids(c, "ALL"):
-                gesamt += 1
+            aktuell_offen = ordner_name
+            alle_uids = uids(c, "ALL")
+            gesamt += len(alle_uids)
+            plan = {
+                "name": ordner_name,
+                "val": val,
+                "ist_junk": ist_junk,
+                "kandidaten": deque(),
+                "junk_offen_uids": [],
+                "eintraege": [],
+                "alt": 0,
+                "neu": 0,
+            }
+            for uid in alle_uids:
                 key = f"{ordner_name}|{val}|{uid}"
                 h = index.get(key)
-                # Prüfen, ob ein bekannter Eintrag ein offenes Problem / Junk-Rettungsfall hat
-                vk, ve = verlauf_nach_instanz_oder_hash(verlauf, ordner_name, val, uid, h, allow_legacy_hash=False) if h else (None, None)
-                ve = _eigener_eintrag(ve)
-                hat_klaerung = bool(ve and (
-                    ve.get("status") in ("fehler", "uebersprungen", "in_arbeit")
-                    or (ve.get("status") == "offen" and (ve.get("ordner") != ordner_name or ve.get("uidvalidity") != val))
-                ))
-                ist_junk_offen = bool(ist_junk and (
-                    (ve and ve.get("status") not in ("verschoben", "zurueckgeholt", "gerettet"))
-                    or (not ve and h in bekannt_legacy)
-                ))
-                ist_bekannt_inst = bool(ve or (h and h in bekannt_legacy))
-                if h and ist_bekannt_inst and not hat_klaerung and not ist_junk_offen:
-                    neuer_index[key] = h
-                    continue
-                if neue >= a.max and not ist_junk_offen:
-                    offen += 1
-                    continue
-                if len(nicht_geliefert) >= MAX_NICHT_GELIEFERT:
-                    offen += 1  # Der Server hat ein allgemeines Problem. Nicht weiter anfragen.
-                    continue
-                try:
-                    hd = hole_detail(c, uid)
-                    if hd is None:
-                        # SEARCH hat die UID gemeldet. Auch ein leeres FETCH OK kenntlich machen.
-                        raise MailUnlesbar("Keine Daten für diese UID erhalten.")
-                except MailUnlesbar as ex:
-                    nicht_geliefert.append({"ordner": ordner_name, "uid": uid, "uidvalidity": val, "grund": str(ex)})
-                    if h:
+                if h:
+                    _, hat_klaerung, ist_junk_offen, ist_bekannt_inst = status_fuer(ordner_name, val, uid, h, ist_junk)
+                    if ist_bekannt_inst and not hat_klaerung and not ist_junk_offen:
                         neuer_index[key] = h
-                    continue
-                roh, flags, internal_utc = hd["roh"], hd["flags"], hd["internal_utc"]
-                h = sha(roh)
-                neuer_index[key] = h
-                vk, ve = verlauf_nach_instanz_oder_hash(verlauf, ordner_name, val, uid, h, allow_legacy_hash=False)
-                ve = _eigener_eintrag(ve)
-                hat_klaerung = bool(ve and (
-                    ve.get("status") in ("fehler", "uebersprungen", "in_arbeit")
-                    or (ve.get("status") == "offen" and (ve.get("ordner") != ordner_name or ve.get("uidvalidity") != val))
-                ))
-                ist_junk_offen = bool(ist_junk and (
-                    (ve and ve.get("status") not in ("verschoben", "zurueckgeholt", "gerettet"))
-                    or (not ve and h in bekannt_legacy)
-                ))
-                ist_bekannt_inst = bool(ve or (h in bekannt_legacy))
-                if ist_bekannt_inst and not hat_klaerung and not ist_junk_offen:
-                    continue
-                if neue >= a.max and not ist_junk_offen:
+                        continue
+                    neuer_index[key] = h
+                    if ist_junk_offen:
+                        plan["junk_offen_uids"].append(uid)
+                        continue
+                plan["kandidaten"].append(uid)
+            plaene.append(plan)
+
+        def sicher_offen(plan):
+            nonlocal aktuell_offen
+            if aktuell_offen != plan["name"]:
+                if oeffne(c, o, plan["name"]) != plan["val"]:
+                    raise Stopp("UIDVALIDITY während der Prüfung geändert.")
+                aktuell_offen = plan["name"]
+
+        def verarbeite_uid(plan, uid):
+            ordner_name, val, ist_junk = plan["name"], plan["val"], plan["ist_junk"]
+            key = f"{ordner_name}|{val}|{uid}"
+            h = index.get(key)
+            sicher_offen(plan)
+            try:
+                hd = hole_detail(c, uid)
+                if hd is None:
+                    # SEARCH hat die UID gemeldet. Auch ein leeres FETCH OK kenntlich machen.
+                    raise MailUnlesbar("Keine Daten für diese UID erhalten.")
+            except MailUnlesbar as ex:
+                nicht_geliefert.append({"ordner": ordner_name, "uid": uid, "uidvalidity": val, "grund": str(ex)})
+                if h:
+                    neuer_index[key] = h
+                return False
+            roh, flags, internal_utc = hd["roh"], hd["flags"], hd["internal_utc"]
+            h = sha(roh)
+            neuer_index[key] = h
+            ve, hat_klaerung, ist_junk_offen, ist_bekannt_inst = status_fuer(ordner_name, val, uid, h, ist_junk)
+            if ist_bekannt_inst and not hat_klaerung and not ist_junk_offen:
+                return False
+
+            def lese_eintrag():
+                try:
+                    return _mailangaben(roh, ordner_name, uid, abm)
+                except Lesezeitgrenze:
+                    raise
+                except Exception as ex:
+                    return _mailangaben_unlesbar(roh, ex)
+
+            try:
+                angaben = _mit_lesezeit(lese_eintrag)
+            except Lesezeitgrenze as ex:
+                # Maschinenabhängiger Zeitablauf: nächster Lauf versucht es erneut, keine dauerhafte Sperre.
+                nicht_geliefert.append({"ordner": ordner_name, "uid": uid, "uidvalidity": val, "grund": str(ex)})
+                return False
+            eintrag = {
+                "instanz_id": instanz_id(ordner_name, val, uid, h),
+                "sha256": h,
+                "ordner": ordner_name,
+                "uid": uid,
+                "uidvalidity": val,
+                "empfang_utc": internal_utc,
+                "markiert": b"\\flagged" in flags,
+                **angaben,
+            }
+            eintrag["datum_utc"] = internal_utc or eintrag["datum_utc"]
+            if hat_klaerung:
+                eintrag["klaerungsfall"] = True
+                eintrag["klaerungsgrund"] = ve.get("status_grund") or f"Status={ve.get('status')} (ggf. Ordnerkennung geändert)"
+            if ist_junk_offen:
+                eintrag["junk_offen"] = True
+                eintrag["junk_hinweis"] = "Liegt noch in Junk (Apple löscht Spam nach 30 Tagen). Nach Ja per 'retten' in INBOX holen."
+                junk_hinweise.append(eintrag)
+            plan["eintraege"].append(eintrag)
+            return not ist_junk_offen
+
+        def fuelle_ordner(plan, ziel_gesamt):
+            # Hälftig älteste/neueste; bei ungerader Zahl geht der zusätzliche Platz an die neuesten.
+            ziel_alt = ziel_gesamt // 2
+            ziel_neu = ziel_gesamt - ziel_alt
+            while plan["alt"] < ziel_alt and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
+                if verarbeite_uid(plan, plan["kandidaten"].popleft()):
+                    plan["alt"] += 1
+            while plan["neu"] < ziel_neu and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
+                if verarbeite_uid(plan, plan["kandidaten"].pop()):
+                    plan["neu"] += 1
+
+        for plan in plaene:
+            for uid in plan["junk_offen_uids"]:
+                if len(nicht_geliefert) >= MAX_NICHT_GELIEFERT:
                     offen += 1
                     continue
-                def lese_eintrag():
-                    try:
-                        return _mailangaben(roh, ordner_name, uid, abm)
-                    except Lesezeitgrenze:
-                        raise
-                    except Exception as ex:
-                        return _mailangaben_unlesbar(roh, ex)
+                verarbeite_uid(plan, uid)
 
-                try:
-                    angaben = _mit_lesezeit(lese_eintrag)
-                except Lesezeitgrenze as ex:
-                    # Maschinenabhängiger Zeitablauf: nächster Lauf versucht es erneut, keine dauerhafte Sperre.
-                    nicht_geliefert.append({"ordner": ordner_name, "uid": uid, "uidvalidity": val, "grund": str(ex)})
-                    continue
-                eintrag = {
-                    "instanz_id": instanz_id(ordner_name, val, uid, h),
-                    "sha256": h,
-                    "ordner": ordner_name,
-                    "uid": uid,
-                    "uidvalidity": val,
-                    "empfang_utc": internal_utc,
-                    "markiert": b"\\flagged" in flags,
-                    **angaben,
-                }
-                eintrag["datum_utc"] = internal_utc or eintrag["datum_utc"]
-                if hat_klaerung:
-                    eintrag["klaerungsfall"] = True
-                    eintrag["klaerungsgrund"] = ve.get("status_grund") or f"Status={ve.get('status')} (ggf. Ordnerkennung geändert)"
-                if ist_junk_offen:
-                    eintrag["junk_offen"] = True
-                    eintrag["junk_hinweis"] = "Liegt noch in Junk (Apple löscht Spam nach 30 Tagen). Nach Ja per 'retten' in INBOX holen."
-                    junk_hinweise.append(eintrag)
-                liste.append(eintrag)
-                if not ist_junk_offen:
-                    neue += 1
+        limit = max(0, a.max)
+        aktive = [p for p in plaene if p["kandidaten"]]
+        if len(aktive) == 1:
+            fuelle_ordner(aktive[0], limit)
+        elif len(aktive) >= 2:
+            # INBOX und Junk verdrängen sich nicht gegenseitig; ungenutzte Plätze gehen an den anderen Ordner.
+            erst = (limit + 1) // 2
+            fuelle_ordner(aktive[0], erst)
+            belegt_0 = aktive[0]["alt"] + aktive[0]["neu"]
+            fuelle_ordner(aktive[1], limit - belegt_0)
+            belegt_1 = aktive[1]["alt"] + aktive[1]["neu"]
+            rest = limit - belegt_0 - belegt_1
+            if rest > 0 and aktive[0]["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
+                fuelle_ordner(aktive[0], limit - belegt_1)
+
+        for plan in plaene:
+            plan["eintraege"].sort(key=lambda e: e["uid"])
+            liste.extend(plan["eintraege"])
+            offen += len(plan["kandidaten"])
+
         schreibe(z / "UidIndex.json", {"_konto": _konto_hash(), **neuer_index})
         schreibe(z / "Pruefliste.json", {
             "konto_hash": _konto_hash(),

@@ -5187,5 +5187,68 @@ class TestAlltagUndGrenzen(MailTestBasis):
                 m._parse_mail(mail("a@b.test", "Test"))
 
 
+class TestRunde2B5(MailTestBasis):
+    def test_b5_haelftig_aelteste_und_neueste(self):
+        self.start()
+        for i in range(5):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Mail {i + 1}", mid=f"b5-{i}"))
+        self.assertEqual(self.lauf("pruefen", "--max", 2), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste()], [1, 5])
+        self.assertIn("3 weitere", self.aus)
+
+    def test_b5_ungerade_zahl_geht_an_neueste(self):
+        self.start()
+        for i in range(6):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Mail {i + 1}", mid=f"b5u-{i}"))
+        self.assertEqual(self.lauf("pruefen", "--max", 3), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste()], [1, 5, 6])
+        self.assertIn("3 weitere", self.aus)
+
+    def test_b5_inbox_und_junk_verdraengen_sich_nicht(self):
+        self.start()
+        for i in range(10):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"I{i + 1}", mid=f"b5i-{i}"))
+            self.s.neu("Junk", mail("Spam <s@spam.test>", f"J{i + 1}", mid=f"b5j-{i}"))
+        self.assertEqual(self.lauf("pruefen", "--max", 4), 0, self.aus)
+        nach_ordner = {}
+        for e in self.liste():
+            nach_ordner.setdefault(e["ordner"], []).append(e["uid"])
+        self.assertEqual(nach_ordner, {"INBOX": [1, 10], "Junk": [1, 10]})
+        self.assertIn("16 weitere", self.aus)
+
+    def test_b5_freie_plaetze_nutzt_andere_haelfte(self):
+        # Viel in INBOX, wenig in Junk
+        self.start()
+        for i in range(10):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"I{i + 1}", mid=f"b5f1i-{i}"))
+        self.s.neu("Junk", mail("Spam <s@spam.test>", "J1", mid="b5f1j-0"))
+        self.assertEqual(self.lauf("pruefen", "--max", 6), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste() if e["ordner"] == "Junk"], [1])
+        self.assertEqual([e["uid"] for e in self.liste() if e["ordner"] == "INBOX"], [1, 2, 8, 9, 10])
+        self.assertIn("5 weitere", self.aus)
+
+        # Wenig in INBOX, viel in Junk
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "I1", mid="b5f2i-0"))
+        for i in range(10):
+            self.s.neu("Junk", mail("Spam <s@spam.test>", f"J{i + 1}", mid=f"b5f2j-{i}"))
+        self.assertEqual(self.lauf("pruefen", "--max", 6), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste() if e["ordner"] == "INBOX"], [1])
+        self.assertEqual([e["uid"] for e in self.liste() if e["ordner"] == "Junk"], [1, 2, 8, 9, 10])
+        self.assertIn("5 weitere", self.aus)
+
+    def test_b5_junk_hinweise_zaehlen_nicht_gegen_max(self):
+        self.start()
+        self.s.neu("Junk", mail("Amt <bescheid@amt.test>", "Behalten", mid="b5jh-0"))
+        self.assertEqual(self.lauf("pruefen", "--max", 1), 0, self.aus)
+        self.assertEqual(self.entscheide((self.liste()[0], "behalten", "rechnung")), 0, self.aus)
+        for i in range(5):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"I{i + 1}", mid=f"b5jh-i-{i}"))
+        self.assertEqual(self.lauf("pruefen", "--max", 2), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste() if e["ordner"] == "Junk"], [1])
+        self.assertEqual([e["uid"] for e in self.liste() if e["ordner"] == "INBOX"], [1, 5])
+        self.assertIn("3 weitere", self.aus)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
