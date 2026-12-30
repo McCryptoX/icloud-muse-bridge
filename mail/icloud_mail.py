@@ -3490,6 +3490,17 @@ def cmd_pruefen(a, z):
             offen += len(plan["kandidaten"])
 
         schreibe(z / "UidIndex.json", {"_konto": _konto_hash(), **neuer_index})
+        # Eine verspätete Rettung kann oben noch gefehlt haben: zu viel neue Post, oder der Server verschiebt erst
+        # während des Laufs. Jetzt ist die Mail gelesen. Sie darf nicht als neu in der Prüfliste stehen.
+        erwartet = {f["mail_sha256"] for _, f in _versuchte_rettungen(z)}
+        spaet = [e for e in liste if e["ordner"] == "INBOX" and e["sha256"] in erwartet]
+        if spaet and frist_erreicht:
+            liste = [e for e in liste if e not in spaet]  # Der nächste Lauf verbucht sie gleich zu Beginn.
+            offen += len(spaet)
+        elif spaet and _verspaetete_rettungen(c, o, z):
+            verlauf = lade(z / "Verlauf.json", {})
+            liste = [e for e in liste if e not in spaet
+                     or (verlauf.get(e["instanz_id"]) or {}).get("status") not in ("gerettet", "zurueckgeholt")]
         if frist_erreicht and not liste:
             # Nichts Neues gelesen: Die alte Prüfliste bleibt. Der Index ist gespeichert, der nächste Lauf kommt weiter.
             raise LaufzeitAbgelaufen(_FRIST_MELDUNG)

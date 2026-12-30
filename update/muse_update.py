@@ -1465,6 +1465,7 @@ def cmd_zurueck(a, upd):
             vorbereitet = []
             try:
                 for paket, ziel, python, gelesen in plan:
+                    upd._reste_entfernen(ziel)
                     vorbereitet.append(upd._rueckgabe_vorbereiten(ziel, gelesen))
             except OSError as ex:
                 for teil in vorbereitet:

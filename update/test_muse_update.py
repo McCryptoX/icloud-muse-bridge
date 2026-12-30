@@ -769,6 +769,15 @@ class Ablauf(unittest.TestCase):
         self.assertIn("UEBERSPRUNGEN", self.ok("pruefen", "--jetzt"))
         self.stopp("zurueck")
 
+    def test_zurueck_entfernt_reste_eines_abgebrochenen_zurueck(self):
+        self.veroeffentlichen(2, {"kalender": "2"})
+        self.ok("installieren", "--release", "2")
+        ziel = self.inst["kalender"]
+        for name in (".tmp-update-rueck-abcd1234", ".tmp-eigene-datei"):
+            (ziel / name).write_text("x", encoding="utf-8")
+        self.ok("zurueck")
+        self.assertEqual([p.name for p in ziel.iterdir() if p.name.startswith(".tmp-")], [".tmp-eigene-datei"])
+
     def test_neue_datei_wird_beim_zurueck_entfernt(self):
         (self.inst["mail"] / "test_paket.py").unlink()
         self.veroeffentlichen(2, {"mail": "2"})

@@ -1219,6 +1219,36 @@ class Test(MailTestBasis):
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
         self.assertEqual(gelesen(), 0)
 
+    def test_verspaetete_rettung_hinter_viel_neuer_post_steht_nie_als_neu_in_der_liste(self):
+        # Beim ersten Nachsehen nicht gefunden: zu viel neue Post, oder der Server führt den MOVE erst im Lauf aus.
+        for aktion, quelle, status in (("retten", "Junk", "gerettet"), ("zurueckholen", "Gefiltert", "zurueckgeholt")):
+            for frist in (False, True):
+                with self.subTest(aktion=aktion, frist=frist):
+                    self.verspaetete_rettung(aktion, quelle)
+                    for i in range(6):
+                        self.s.neu("INBOX", mail("Neu <n@x.test>", f"Neu {i}"))
+                    self.s.neu("INBOX", self.s.ordner[quelle]["mails"].pop(1)[0])
+                    echt, gelesen = m._pruefe_frist, []
+
+                    def pruefe_frist(c):
+                        gelesen.append(1)
+                        if frist and len(gelesen) > 5:  # Drei älteste und zwei neueste sind gelesen, auch die späte.
+                            raise m.LaufzeitAbgelaufen("Testfrist")
+                        return echt(c)
+                    with mock.patch.object(m, "RETTUNG_LESEN", 4), mock.patch.object(m, "_pruefe_frist", pruefe_frist):
+                        self.assertEqual(self.lauf("pruefen", "--max", 6 if frist else 40), 0, self.aus)
+                    index = json.loads((self.z / "UidIndex.json").read_text(encoding="utf-8"))
+                    self.assertIn(8, [int(k.split("|")[2]) for k in index if k.startswith("INBOX|")])
+                    self.assertNotIn("Wichtig", [e["betreff"] for e in self.liste()])
+                    self.assertEqual("verspätet" in self.aus, not frist)
+                    self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                    self.assertEqual("verspätet" in self.aus, frist)
+                    self.assertNotIn("Wichtig", [e["betreff"] for e in self.liste()])
+                    self.assertEqual(len(self.liste()), 7)
+                    v, = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).values()
+                    self.assertEqual((v["betreff"], v["status"], v["ordner"], v["uid"]), ("Wichtig", status, "INBOX", 8))
+                    self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
+
     def test_verspaeteter_move_nach_unvollstaendigem_vergleich(self):
         with mock.patch.object(m, "MAX_KLAER_LESEN", 5):
             self.vorbereitet(abbruch_bei="move_vor")
