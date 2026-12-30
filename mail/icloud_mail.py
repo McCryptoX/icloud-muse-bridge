@@ -66,7 +66,8 @@ AENDERUNGEN = """2026-12-30.28
   Jeder IMAP-Befehl hat eine Gesamtfrist von 1.200 Sekunden, die laufende Bewegungen und Transferklärungen
   nicht unterbricht. Für diese gilt eine eigene Grenze von 1.800 Sekunden. Gelesene Mails bleiben erhalten,
   der nächste Lauf macht weiter. Bei Zeitnot wechseln sich neue und bereits bekannte offene Junk-Mails ab.
-  Nach einem Zeitablauf wird die Verbindung nicht weiterverwendet.
+  Nach einem Zeitablauf wird die Verbindung nicht weiterverwendet. Bricht die Verbindung beim Verschieben
+  ab, klärt der nächste verschieben-Lauf den Verbleib nur lesend, statt dauerhaft gesperrt zu bleiben.
   Eine nicht lesbare Mail bleibt auch nach „behalten“ liegen: kein zielordner, kein Einsortieren, auch
   nicht über eine Vormerkung aus einer früheren Version.
   suchen blendet Anmeldecodes auch im Absender aus. Eine volle Platte wird als solche gemeldet.
@@ -4574,10 +4575,15 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
             status_info["move_gesendet"] = True
         c.response("COPYUID")
         ok(c.uid("MOVE", str(uid), zitat(o[ziel][0])), "Verschieben nach " + ziel)
+        antwort = c.untagged_responses.get("COPYUID")
         cu = _parse_copyuid(c)
         if not cu or cu[1] != uid:
+            if antwort and antwort != [None]:
+                # Der Server widerspricht sich. Anders als eine fehlende Antwort klärt das kein späterer Abgleich.
+                _speichere_transfer(zustand, verlauf, h_key, copyuid_widerspruch=True)
             return "fehler", "COPYUID fehlt oder passt nicht. MOVE nicht wiederholen, beide Ordner prüfen.", None
         if ziel_val_soll is not None and cu[0] != ziel_val_soll:
+            _speichere_transfer(zustand, verlauf, h_key, copyuid_widerspruch=True)
             return "fehler", (f"Zielordner „{ziel}“ wurde während des Laufs ersetzt (andere Kennung). "
                               "MOVE nicht wiederholen, beide Ordner prüfen."), None
         _speichere_transfer(zustand, verlauf, h_key, phase="move_bestaetigt", ziel_val=cu[0], ziel_uid=cu[2])
@@ -5043,22 +5049,34 @@ def cmd_verschieben(a, z):
                     break
                 bearbeitet += 1
                 soll_sha = verlauf_hash(h_key, v)
-                info_move = {}
+                info_move, stand_fehlt = {}, False
                 try:
                     with (_ohne_frist(c) if ist_klaerung else contextlib.nullcontext()):
                         # Vor jedem MOVE: derselbe Zielordner wie gemerkt (nicht zwischendurch ersetzt).
                         if oeffne(c, o, ZIEL) != ziel_soll:
                             raise Stopp(f"Zielordner „{ZIEL}“ wurde während des Laufs ersetzt. Keine weiteren Mails verschoben.")
-                        status, grund, z_info = verschiebe(
-                            c, o, v["ordner"], ZIEL, v["uid"], v["uidvalidity"], soll_sha,
-                            zustand=z, verlauf=verlauf, h_key=h_key, status_info=info_move,
-                            ziel_val_soll=ziel_soll,
-                        )
+                        if ist_klaerung and v["transfer"].get("ziel") == ZIEL:
+                            status, grund, z_info = _klaere_transfer(c, o, z, verlauf, h_key, v)
+                        else:
+                            if not ist_klaerung:
+                                # Stand im Ziel vor dem MOVE. verschiebe speichert ihn mit dem Transfer, damit sich
+                                # ein Abbruch später allein durch Lesen klären lässt.
+                                stand_fehlt = True
+                                v["ziel_stand_val"], v["ziel_stand_uid"] = ziel_soll, max(
+                                    _uid_suche(c, f"Ordnerbestand {ZIEL}", "ALL"), default=0)
+                                stand_fehlt = False
+                            status, grund, z_info = verschiebe(
+                                c, o, v["ordner"], ZIEL, v["uid"], v["uidvalidity"], soll_sha,
+                                zustand=z, verlauf=verlauf, h_key=h_key, status_info=info_move,
+                                ziel_val_soll=ziel_soll,
+                            )
                 except (ZielErsetzt, LaufzeitAbgelaufen):
                     raise
                 except (Stopp, imaplib.IMAP4.error, OSError) as ex:
-                    status = "in_arbeit" if v.get("transfer") else "fehler"
+                    status = "in_arbeit" if v.get("transfer") else "suchfehler" if stand_fehlt else "fehler"
                     grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
+                    if stand_fehlt:
+                        grund = f"{_SUCHFEHLER} Bestand in {ZIEL} nicht lesbar ({grund}). Nichts verschoben."
                     z_info = None
                 if info_move.get("move_gesendet"):
                     _zaehle_bewegung(z)
@@ -5066,7 +5084,11 @@ def cmd_verschieben(a, z):
                     status = "in_arbeit"
                 ist_deleted_skip = status == "uebersprungen" and "(\\Deleted)" in grund
                 alarm = info_move.get("quellalarm")
-                if status == "suchfehler":
+                if status == "nicht_bewegt":
+                    # Nur lesend geklärt: Die Mail liegt unverändert in der Quelle und nicht im Ziel.
+                    v.pop("transfer", None)
+                    v.update(status="offen", status_grund=grund, status_utc=jetzt())
+                elif status == "suchfehler":
                     # Vor dem MOVE gescheitert: nichts bewegt, Vormerkung bleibt für den nächsten Lauf.
                     v.update(status="offen", status_grund=grund, status_utc=jetzt())
                 elif ist_deleted_skip:
@@ -5083,6 +5105,9 @@ def cmd_verschieben(a, z):
                     if z_info:
                         v["uidvalidity"], v["uid"] = z_info[0], z_info[1]
                         v["rueck_uidvalidity"], v["rueck_uid"] = z_info[0], z_info[1]
+                if v.get("transfer") is None:
+                    v.pop("ziel_stand_uid", None)
+                    v.pop("ziel_stand_val", None)
                 if alarm:
                     v["quellalarm"] = alarm
                 schreibe(z / "Verlauf.json", verlauf)
@@ -5178,7 +5203,7 @@ def _thema_bereit(c, o, z, name):
     return o, real, val
 
 
-def _klaere_einsortierung(c, o, z, verlauf, k, v):
+def _klaere_transfer(c, o, z, verlauf, k, v):
     """Begonnenen MOVE nur lesend klären, nie wiederholen. Liefert (Status, Grund, Zielstelle).
 
     Ohne bestätigtes COPYUID zählt der Inhalt: Angekommen ist die Mail, wenn sie in der Quelle fehlt und oberhalb
@@ -5186,12 +5211,14 @@ def _klaere_einsortierung(c, o, z, verlauf, k, v):
     """
     t, soll = v["transfer"], verlauf_hash(k, v)
     if t.get("ziel") not in o:
-        return "fehler", "Themenordner nach Transfer nicht gefunden. Beide Ordner prüfen.", None
+        return "fehler", "Zielordner nach Transfer nicht gefunden. Beide Ordner prüfen.", None
     if t.get("phase") != "vor_move" or not isinstance(v.get("ziel_stand_uid"), int):
         return verschiebe(c, o, v["ordner"], t["ziel"], v["uid"], v["uidvalidity"], soll,
                           zustand=z, verlauf=verlauf, h_key=k)
     unklar = "fehler", "Transfer nach Abbruch unklar. Keine Wiederholung. Beide Ordner prüfen.", None
-    if t.get("sha256") != soll or oeffne(c, o, v["ordner"]) != v["uidvalidity"]:
+    if (t.get("sha256") != soll or t.get("copyuid_widerspruch")
+            or (t.get("quelle"), t.get("quell_val"), t.get("quell_uid")) != (v["ordner"], v["uidvalidity"], v["uid"])
+            or oeffne(c, o, v["ordner"]) != v["uidvalidity"]):
         return unklar
     quelle = hole_detail(c, v["uid"])
     if quelle is not None and sha(quelle["roh"]) != soll:
@@ -5204,7 +5231,8 @@ def _klaere_einsortierung(c, o, z, verlauf, k, v):
         hd = hole_detail(c, uid) if uid > v["ziel_stand_uid"] else None
         if hd and sha(hd["roh"]) == soll:
             neu.append((uid, hd))
-    if quelle is None and len(neu) == 1 and neu[0][1]["flags_ok"] and b"\\deleted" not in neu[0][1]["flags"]:
+    if (quelle is None and len(neu) == 1 and neu[0][1]["flags_ok"] and b"\\deleted" not in neu[0][1]["flags"]
+            and not (t["ziel"] == ZIEL and b"\\flagged" in neu[0][1]["flags"])):
         return "verschoben", "nach Abbruch im Ziel bestätigt", (ziel_val, neu[0][0])
     if quelle is not None and quelle["flags_ok"] and b"\\deleted" not in quelle["flags"] and not neu:
         return "nicht_bewegt", "MOVE hat nicht stattgefunden, bleibt vorgemerkt", None
@@ -5312,7 +5340,7 @@ def cmd_sortieren(a, z):
 
             with _ohne_frist(c):
                 for k, v in begonnen:
-                    if verbuche(k, v, *_klaere_einsortierung(c, o, z, verlauf, k, v)):
+                    if verbuche(k, v, *_klaere_transfer(c, o, z, verlauf, k, v)):
                         return 1
             frei = _freie_bewegungen(z)
             if offen and not frei:

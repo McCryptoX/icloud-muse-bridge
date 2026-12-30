@@ -929,13 +929,47 @@ class Test(MailTestBasis):
             with self.subTest(abbruch=abbruch):
                 self.vorbereitet(abbruch_bei=abbruch)
                 self.s.neu("INBOX", mail("Fremd <f@x.test>", "Bleibt da"))
-                for _ in range(2):
-                    self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+                # Der Folgelauf klärt den Abbruch nur lesend. Fand der MOVE nicht statt, folgt er im Lauf danach.
+                for nr, (code, moves) in enumerate(((1, 1), (0, 1), (0, 2 if abbruch == "move_vor" else 1))):
+                    self.assertEqual(self.lauf("verschieben", "--ausfuehren"), code, self.aus)
+                    if nr == 1:
+                        self.assertIn("hat nicht stattgefunden" if abbruch == "move_vor" else "im Ziel bestätigt", self.aus)
+                        self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
                     self.assertIn(2, self.s.ordner["INBOX"]["mails"])
                     self.assertEqual(sum(b"Rabatt" in x[0] for box in self.s.ordner.values()
                                          for x in box["mails"].values()), 1)
-                self.assertIn("unklar", self.aus)
+                    self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), moves)
+                self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+
+    def test_abbruch_bleibt_gesperrt_wenn_lesen_ihn_nicht_klaert(self):
+        def verschwunden(s, roh):
+            s.ordner["Gefiltert"]["mails"].clear()
+
+        def doppelt(s, roh):
+            s.neu("Gefiltert", roh)
+
+        def in_beiden(s, roh):
+            s.ordner["INBOX"]["mails"][1] = s.ordner["Gefiltert"]["mails"][1]
+
+        def markiert(s, roh):
+            s.ordner["Gefiltert"]["mails"][1][1].add("\\Flagged")
+
+        def ohne_stand(s, roh):  # Abbruch noch unter Release 12
+            v = m.lade(self.z / "Verlauf.json", {})
+            for e in v.values():
+                e.pop("ziel_stand_uid", None)
+            m.schreibe(self.z / "Verlauf.json", v)
+        for fall in (verschwunden, doppelt, in_beiden, markiert, ohne_stand):
+            with self.subTest(fall.__name__):
+                self.vorbereitet(abbruch_bei="move_nach")
+                roh = self.s.ordner["INBOX"]["mails"][1][0]
+                self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+                fall(self.s, roh)
+                for _ in range(2):
+                    self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+                    self.assertIn("Transfer unklar", self.aus)
                 self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), 1)
+                self.assertEqual(self.lauf("update-bereit"), 1)
 
     def test_f11_bytegleiche_mails_und_gemischtes_fetch(self):
         # Zwei bytegleiche Mails + unaufgefordertes FETCH einer anderen UID mit \Flagged
@@ -1202,9 +1236,10 @@ class Test(MailTestBasis):
         self.s.ordner["Gefiltert"] = {"val": 99, "next": 1, "modseq": 1, "attrs": [], "mails": {}}
         self.s.neu("Gefiltert", roh)
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
-        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
-        self.assertIn("unklar", self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertIn("hat nicht stattgefunden", self.aus)  # die alte Kopie gilt nicht als angekommen
         self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
 
     def test_r2_03_23_entscheiden_keine_hash_verwechslung_und_dubletten_sperre(self):
         # Fund 3: Entscheidung mit bekannter sha256 aber ungültiger instanz_id wird auf neue UID NICHT per Hash übertragen
@@ -1511,11 +1546,13 @@ class Test(MailTestBasis):
         self.assertEqual(self.lauf("pruefen"), 0)
         self.assertEqual(len(self.liste()), 2)
         self.assertEqual(self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()]), 0)
-        for _ in range(2):
-            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
-            self.assertIn("unklar", self.aus)
-            self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
-            self.assertEqual(sum(cmd.startswith("UID MOVE") for cmd in self.s.befehle), 1)
+        # Je Lauf höchstens ein MOVE ohne Bestätigung. Der nächste klärt ihn zuerst durch Lesen.
+        for code, rest, moves in ((1, 1, 1), (1, 0, 2), (0, 0, 2)):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), code, self.aus)
+            self.assertEqual("unklar" in self.aus, code == 1)
+            self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), rest)
+            self.assertEqual(sum(cmd.startswith("UID MOVE") for cmd in self.s.befehle), moves)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 2)
 
     def test_r3_wiederaufnahme_nur_mit_gebundener_uid(self):
         self.vorbereitet()
@@ -1771,8 +1808,8 @@ class Test(MailTestBasis):
 
     def test_iscream_ohne_copyuid_stoppt_ohne_ersatz(self):
         self.vorbereitet(move=True, move_capability=True, iscream=True, copyuid_senden=False)
-        for _ in range(2):
-            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        for code in (1, 0):  # ohne COPYUID erst Stopp, dann durch Lesen geklärt
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), code, self.aus)
         self.assertEqual(sum(cmd.startswith("UID MOVE") for cmd in self.s.befehle), 1)
         self.assertFalse(any(cmd.startswith(("UID COPY", "UID STORE", "UID EXPUNGE", "EXPUNGE")) for cmd in self.s.befehle))
         self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
