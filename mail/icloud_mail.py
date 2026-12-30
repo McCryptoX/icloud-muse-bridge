@@ -5596,6 +5596,7 @@ def _lage_zeigen(quelle, ziel, lage):
 
 
 RETTUNG_NACHSEHEN = dt.timedelta(days=7)
+RETTUNG_LESEN = 50  # So viele noch unbekannte INBOX-Mails je Lauf. Mehr würde pruefen aufhalten.
 
 
 def _versuchte_rettungen(z):
@@ -5609,8 +5610,9 @@ def _versuchte_rettungen(z):
 def _verspaetete_rettungen(c, o, z):
     """Verspätet ausgeführte Rettungen und Rückholungen verbuchen, bevor die Mail in der INBOX als neu gilt.
 
-    Liest auf dem Server nur. Liefert die Zahl der verbuchten Vorgänge."""
-    zahl = 0
+    Liest auf dem Server nur. Liefert die Zahl der verbuchten Vorgänge. Eine bytegleiche Mail gilt als dieselbe:
+    Jede neue Zustellung trägt eigene Received-Zeilen."""
+    zahl, index, gelesen = 0, None, 0
     for k, f in _versuchte_rettungen(z):
         quelle, val, uid, soll = f["ordner"], f["uidvalidity"], f["uid"], f["mail_sha256"]
         try:
@@ -5618,13 +5620,31 @@ def _verspaetete_rettungen(c, o, z):
             if quelle not in o or oeffne(c, o, quelle) != val or hole_detail(c, uid, teil="BODY.PEEK[HEADER]") is not None:
                 continue
             m = f["move_versucht"]
-            lage = _bewegungslage(c, o, quelle, val, uid, soll, "INBOX", m.get("stand_val"), m.get("stand_uid"))
+            inbox_val = oeffne(c, o, "INBOX")
+            if inbox_val != m.get("stand_val") or type(m.get("stand_uid")) is not int:
+                continue
+            index = _lade_uid_index(z) if index is None else index
+            treffer = []
+            for u in sorted(_uid_suche(c, "Ordnerbestand INBOX", "ALL")):
+                if u <= m["stand_uid"]:
+                    continue
+                h = index.get(f"INBOX|{inbox_val}|{u}")
+                if h is None and gelesen < RETTUNG_LESEN:
+                    gelesen += 1
+                    try:
+                        hd = hole_detail(c, u)
+                    except MailUnlesbar:
+                        continue
+                    h = hd and sha(hd["roh"])
+                if h == soll:
+                    treffer.append(u)
+            hd = hole_detail(c, treffer[0]) if len(treffer) == 1 else None
         except MailUnlesbar:
             continue
-        if lage["urteil"] != "angekommen":
+        if not hd or sha(hd["roh"]) != soll or not hd["flags_ok"] or b"\\deleted" in hd["flags"]:
             continue
-        neu_uid, hd = lage["kopien"][0]
-        _rettung_verbuchen(z, f["aktion"], k, quelle, val, uid, soll, _rettung_angaben(hd["roh"]), (lage["ziel_val"], neu_uid))
+        neu_uid = treffer[0]
+        _rettung_verbuchen(z, f["aktion"], k, quelle, val, uid, soll, _rettung_angaben(hd["roh"]), (inbox_val, neu_uid))
         print(f"Frühere {'Rettung' if f['aktion'] == 'retten' else 'Rückholung'} aus „{quelle}“ (UID {uid}) wurde verspätet "
               f"ausgeführt und ist jetzt verbucht (INBOX UID {neu_uid}).")
         zahl += 1

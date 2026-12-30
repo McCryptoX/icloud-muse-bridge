@@ -1140,10 +1140,10 @@ class Test(MailTestBasis):
                         self.assertEqual(self.lauf(aktion, "--uid", 1, "--ausfuehren", "--freigabe", self.freigabe_id()), 0, self.aus)
                     self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 2)
 
-    def verspaetete_rettung(self, aktion, quelle):
+    def verspaetete_rettung(self, aktion, quelle, vorher=None):
         """Abbruch, klaeren sagt nicht bewegt."""
         self.start()
-        self.s.neu("INBOX", mail("Fremd <f@x.test>", "Bleibt da"))
+        self.s.neu("INBOX", vorher or mail("Fremd <f@x.test>", "Bleibt da"))
         self.s.neu(quelle, mail("Amt <a@amt.test>", "Wichtig"))
         self.lauf(aktion, "--uid", 1)
         self.s.abbruch_bei = "move_vor"
@@ -1194,6 +1194,30 @@ class Test(MailTestBasis):
             f["move_versucht"]["zeit_utc"] = "2020-01-01T00:00:00+00:00"
         m.schreibe(self.z / "Freigaben.json", reg)
         self.assertIn("Nichts zu klären", self.klaeren(0))
+
+    def test_alte_gleiche_mail_belegt_keine_verspaetete_rettung(self):
+        self.verspaetete_rettung("retten", "Junk", vorher=mail("Amt <a@amt.test>", "Wichtig"))
+        self.assertEqual(*(self.s.ordner[o]["mails"][1][0] for o in ("INBOX", "Junk")))
+        self.s.ordner["Junk"]["mails"].clear()
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertNotIn("verspätet", self.aus)
+        self.assertEqual(len(self.liste()), 1)
+
+    def test_verspaetete_rettung_liest_begrenzt(self):
+        # Viel neue Post darf pruefen nicht aufhalten: höchstens RETTUNG_LESEN unbekannte Mails, bekannte gar nicht.
+        self.verspaetete_rettung("retten", "Junk")
+        self.s.ordner["Junk"]["mails"].clear()
+        for i in range(6):
+            self.s.neu("INBOX", mail("Neu <n@x.test>", f"Neu {i}"))
+
+        def gelesen():
+            ab = len(self.s.befehle)
+            with mock.patch.object(m, "RETTUNG_LESEN", 4):
+                self.klaeren(0)
+            return sum(b.startswith("UID FETCH") and "BODY.PEEK[]" in b for b in self.s.befehle[ab:])
+        self.assertEqual(gelesen(), 4)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(gelesen(), 0)
 
     def test_verspaeteter_move_nach_unvollstaendigem_vergleich(self):
         with mock.patch.object(m, "MAX_KLAER_LESEN", 5):
