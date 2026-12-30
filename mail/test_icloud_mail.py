@@ -5642,6 +5642,72 @@ class TestGesamtfrist(MailTestBasis):
         self.assertEqual([e["ordner"] for e in pl["eintraege"]], ["INBOX"])
         self.assertEqual(pl["noch_offen"], 3)
 
+    def test_neue_und_offene_junk_mails_kommen_auch_bei_knapper_frist_alle_dran(self):
+        # In jeden Lauf passt höchstens ein vollständiger Abruf, und jedes Mal kommt eine neue Mail dazu.
+        self.start()
+        for i in range(3):
+            self.s.neu("Junk", mail("Shop <a@shop.test>", f"Junk {i}", mid=f"gf-w-j{i}"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.entscheide(*[(e, "behalten", "rechnung") for e in self.liste()]), 0, self.aus)
+        junk, neu = set(), set()
+        for i in range(8):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Neu {i}", mid=f"gf-w-n{i}"))
+            with self.ablauf_im_abruf("hole_detail", 2):
+                self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            for e in self.liste():
+                (junk if e["ordner"] == "Junk" else neu).add(e["uid"])
+            eigene = [(e, "behalten", "rechnung") for e in self.liste() if e["ordner"] == "INBOX"]
+            if eigene:
+                self.assertEqual(self.entscheide(*eigene), 0, self.aus)
+        self.assertEqual(junk, {1, 2, 3})
+        self.assertEqual(len(neu), 4)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)  # ohne Zeitnot ist alles wieder da
+        self.assertEqual(len(self.liste()), 7)
+        self.assertFalse(any(k.startswith("_junk") for k in m._lade_uid_index(self.z)))
+
+    def test_verbindung_ist_nach_zeitablauf_tot(self):
+        # Sonst gälte der Rest einer halb gelesenen Mail als Antwort auf den nächsten Befehl.
+        for grund in ("Wartezeit", "Gesamtfrist"):
+            with self.subTest(grund):
+                uhr = {"t": 0.0}
+
+                def recv_into(buf):
+                    uhr["t"] += 10.0
+                    raise TimeoutError
+                sock = mock.Mock()
+                sock.recv_into.side_effect = recv_into
+                with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]):
+                    s = m._FristSocket(sock, m._LaufFrist(5.0 if grund == "Gesamtfrist" else 100.0, 10.0))
+                    with self.assertRaises(m.LaufzeitAbgelaufen if grund == "Gesamtfrist" else TimeoutError):
+                        s.recv_into(bytearray(9))
+                    sock.recv_into.side_effect = lambda buf: 9
+                    for zugriff in (lambda: s.recv_into(bytearray(9)), lambda: s.sendall(b"x"), lambda: s.recv(1)):
+                        with self.assertRaisesRegex(OSError, "nicht mehr verwendbar"):
+                            zugriff()
+                    sock.sendall.assert_not_called()
+
+    def test_nachfrist_bricht_haengenden_move_ab_und_naechster_lauf_klaert(self):
+        uhr = {"t": 100.0}
+
+        def hook(bef, rest, srv, name, box):
+            if bef == "UID" and rest.startswith("UID MOVE "):
+                uhr["t"] += m.MAX_NACHFRIST + 1.0
+
+        self.start(hook=hook)
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Werbung", mid="gf-nf"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()]), 0, self.aus)
+        with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
+        v, = m.lade(self.z / "Verlauf.json", {}).values()
+        self.assertIn(v["transfer"]["phase"], ("vor_move", "move_bestaetigt"))  # je nach Zeitpunkt des Abbruchs
+        with m.sperre(self.z):
+            pass
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual((len(self.s.ordner["INBOX"]["mails"]), len(self.s.ordner["Gefiltert"]["mails"])), (0, 1))
+        self.assertEqual(len([b for b in self.s.befehle if b.startswith("UID MOVE")]), 1)
+        self.assertNotIn("transfer", next(iter(m.lade(self.z / "Verlauf.json", {}).values())))
+
     def test_ablauf_mitten_im_abruf_meldet_suche_und_abmeldungen_unvollstaendig(self):
         self.start()
         for i in range(3):

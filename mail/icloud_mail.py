@@ -64,8 +64,9 @@ AENDERUNGEN = """2026-12-30.28
   neu aufgebaut. Verwaiste .tmp-Dateien werden entfernt. entscheiden lehnt falsche Datentypen einzeln ab.
   suchen und abmeldungen überspringen Mails über den Grenzen und melden das Ergebnis als unvollständig.
   Jeder IMAP-Befehl hat eine Gesamtfrist von 1.200 Sekunden, die laufende Bewegungen und Transferklärungen
-  nicht unterbricht. Bis dahin gelesene Mails bleiben erhalten, der nächste Lauf macht weiter. Neue Mails
-  kommen vor bereits bekannten offenen Junk-Mails.
+  nicht unterbricht. Für diese gilt eine eigene Grenze von 1.800 Sekunden. Gelesene Mails bleiben erhalten,
+  der nächste Lauf macht weiter. Bei Zeitnot wechseln sich neue und bereits bekannte offene Junk-Mails ab.
+  Nach einem Zeitablauf wird die Verbindung nicht weiterverwendet.
   Eine nicht lesbare Mail bleibt auch nach „behalten“ liegen: kein zielordner, kein Einsortieren, auch
   nicht über eine Vormerkung aus einer früheren Version.
   suchen blendet Anmeldecodes auch im Absender aus. Eine volle Platte wird als solche gemeldet.
@@ -222,6 +223,7 @@ MAX_ANHAENGE = 100
 MAX_HTML = 1048576
 MAX_LESEZEIT = 15.0
 MAX_LAUFZEIT = 1200.0
+MAX_NACHFRIST = 1800.0  # für eine begonnene Bewegung oder Klärung, solange die Gesamtfrist ruht
 _DEKODIERTE_KOEPFE = frozenset({
     "from", "to", "cc", "subject", "date", "message-id",
     "list-id", "list-unsubscribe", "list-unsubscribe-post",
@@ -1140,17 +1142,24 @@ class _TLSImTunnel:
 
 
 class _LaufFrist:
-    """Gesamtfrist eines IMAP-Befehls. Kann für ununterbrechbare Transfers pausiert werden."""
+    """Gesamtfrist eines IMAP-Befehls. Ruht während begonnener Transfers, für die eine eigene Nachfrist gilt."""
     def __init__(self, sekunden, basis_timeout):
         self.basis_timeout = basis_timeout
         self.ende = monotonic() + sekunden if sekunden is not None else None
         self.pausiert = 0
+        self.pause_ende = None
 
     def abgelaufen(self):
         return self.ende is not None and not self.pausiert and monotonic() >= self.ende
 
     def rest(self):
-        if self.ende is None or self.pausiert:
+        if self.pausiert:
+            verbleibend = self.pause_ende - monotonic()
+            if verbleibend <= 0:
+                # Wie ein Verbindungsabbruch: Die Phase ist gespeichert, der nächste Lauf klärt den Transfer.
+                raise TimeoutError("Nachfrist für den Transfer abgelaufen")
+            return min(self.basis_timeout, verbleibend)
+        if self.ende is None:
             return self.basis_timeout
         verbleibend = self.ende - monotonic()
         if verbleibend <= 0:
@@ -1170,11 +1179,13 @@ def _pruefe_frist(c):
 
 @contextlib.contextmanager
 def _ohne_frist(c):
-    """Pausiert die Gesamtfrist für begonnene Bewegungen und Transferklärungen."""
+    """Lässt die Gesamtfrist für begonnene Bewegungen und Transferklärungen ruhen, höchstens MAX_NACHFRIST."""
     f = getattr(c, "_lauffrist", None)
     if f is None:
         yield
         return
+    if not f.pausiert:
+        f.pause_ende = monotonic() + MAX_NACHFRIST
     f.pausiert += 1
     try:
         yield
@@ -1183,23 +1194,36 @@ def _ohne_frist(c):
 
 
 class _FristSocket:
-    """Begrenzt jeden Socket-Lese-/Schreibvorgang auf die verbleibende Gesamtfrist."""
+    """Begrenzt jeden Socket-Lese-/Schreibvorgang auf die verbleibende Gesamtfrist.
+
+    Nach einem Zeitablauf ist die Verbindung tot. Sonst gälte der Rest einer halb gelesenen Mail als Antwort des
+    Servers auf den nächsten Befehl."""
     def __init__(self, sock, frist):
         self._sock = sock
         self._frist = frist
+        self._tot = False
+
+    @contextlib.contextmanager
+    def _lebend(self):
+        if self._tot:
+            raise OSError("Verbindung nach Zeitablauf nicht mehr verwendbar")
+        try:
+            yield
+        except (TimeoutError, LaufzeitAbgelaufen):
+            self._tot = True
+            raise
 
     def _schritt(self, fn, *args):
-        while True:
-            timeout = self._frist.rest()
-            self._sock.settimeout(timeout)
-            try:
-                return fn(*args)
-            except TimeoutError:
-                if self._frist.ende is not None and not self._frist.pausiert and timeout < self._frist.basis_timeout:
-                    if self._frist.abgelaufen():
-                        raise LaufzeitAbgelaufen(_FRIST_MELDUNG) from None
-                    continue
-                raise
+        with self._lebend():
+            while True:
+                timeout = self._frist.rest()
+                self._sock.settimeout(timeout)
+                try:
+                    return fn(*args)
+                except TimeoutError:
+                    if timeout >= self._frist.basis_timeout:
+                        raise
+                    # Mit verkürzter Wartezeit entscheidet rest(), ob die Frist wirklich vorbei ist.
 
     def recv(self, n):
         return self._schritt(self._sock.recv, n)
@@ -1213,14 +1237,15 @@ class _FristSocket:
 
     def sendall(self, daten):
         # Nie wiederholen: Nach einem Zeitablauf kann ein Teil schon gesendet sein.
-        timeout = self._frist.rest()
-        self._sock.settimeout(timeout)
-        try:
-            return self._sock.sendall(daten)
-        except TimeoutError:
-            if timeout < self._frist.basis_timeout:
-                raise LaufzeitAbgelaufen(_FRIST_MELDUNG) from None
-            raise
+        with self._lebend():
+            timeout = self._frist.rest()
+            self._sock.settimeout(timeout)
+            try:
+                return self._sock.sendall(daten)
+            except TimeoutError:
+                if timeout < self._frist.basis_timeout and not self._frist.pausiert:
+                    raise LaufzeitAbgelaufen(_FRIST_MELDUNG) from None
+                raise
 
     def makefile(self, mode="rb", buffering=-1):
         if mode != "rb":
@@ -3401,6 +3426,31 @@ def cmd_pruefen(a, z):
                     return
 
         frist_erreicht = False
+        junk_offen = [(plan, uid) for plan in plaene for uid in plan["junk_offen_uids"]]
+
+        def lies_junk_offen(plan, uid):
+            nonlocal offen, frist_erreicht
+            if not frist_erreicht and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
+                try:
+                    _pruefe_frist(c)
+                    verarbeite_uid(plan, uid)
+                    return True
+                except LaufzeitAbgelaufen:
+                    frist_erreicht = True
+            offen += 1
+            return False
+
+        # Blieben im letzten Lauf offene Junk-Mails ungelesen, geht es bei der ersten davon weiter, und in jedem
+        # zweiten Lauf kommt eine vor den neuen Mails dran. So verdrängt keine Seite die andere auf Dauer, auch wenn
+        # nur ein einziger Abruf in die Frist passt.
+        stelle = next((i for i, (plan, uid) in enumerate(junk_offen)
+                       if f"{plan['name']}|{plan['val']}|{uid}" == index.get("_junk_ab")), 0)
+        junk_offen = junk_offen[stelle:] + junk_offen[:stelle]
+        ausgelassen, vorrang = [], bool(junk_offen and index.get("_junk_vorrang"))
+        if vorrang and not lies_junk_offen(*junk_offen[0]):
+            ausgelassen.append(junk_offen[0])
+        junk_offen = junk_offen[vorrang:]
+
         limit = max(0, a.max)
         aktive = [p for p in plaene if p["kandidaten"]]
         if not frist_erreicht:
@@ -3418,19 +3468,14 @@ def cmd_pruefen(a, z):
                 if not frist_erreicht and rest > 0 and aktive[0]["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
                     fuelle_ordner(aktive[0], limit - belegt_1)
 
-        # Bekannte offene Junk-Mails zuletzt. Sie kommen in jedem Lauf wieder und dürfen neuen Mails weder die
-        # Zeit noch die erlaubten Fehlversuche nehmen.
-        for plan in plaene:
-            for uid in plan["junk_offen_uids"]:
-                if frist_erreicht or len(nicht_geliefert) >= MAX_NICHT_GELIEFERT:
-                    offen += 1
-                    continue
-                try:
-                    _pruefe_frist(c)
-                    verarbeite_uid(plan, uid)
-                except LaufzeitAbgelaufen:
-                    frist_erreicht = True
-                    offen += 1
+        # Übrige offene Junk-Mails zuletzt. Sie kommen in jedem Lauf wieder und dürfen neuen Mails weder die Zeit
+        # noch die erlaubten Fehlversuche nehmen.
+        ausgelassen = [(plan, uid) for plan, uid in junk_offen if not lies_junk_offen(plan, uid)] + ausgelassen
+        if ausgelassen:
+            plan, uid = ausgelassen[0]
+            neuer_index["_junk_ab"] = f"{plan['name']}|{plan['val']}|{uid}"
+            if not vorrang:
+                neuer_index["_junk_vorrang"] = "1"
 
         for plan in plaene:
             plan["eintraege"].sort(key=lambda e: e["uid"])
