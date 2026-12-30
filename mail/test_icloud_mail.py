@@ -9,6 +9,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import icloud_mail as m
 
+# Feste Zeitgrenzen gelten nur in der CI. Bei einer Installation laufen diese Tests auf dem Rechner des Nutzers.
+# Eine kurze Last dort darf ein gültiges Release nicht sperren.
+ZEITMESSUNG = os.environ.get("GITHUB_ACTIONS") == "true"
+
 
 # Kein Test darf den echten Schlüssel im Benutzerprofil anlegen oder lesen.
 _SCHLUESSEL_TMP = tempfile.mkdtemp(prefix="icloud-schluessel-test-")
@@ -5176,7 +5180,8 @@ class TestEingabegrenzen(MailTestBasis):
         with mock.patch.object(m, "MAX_LESEZEIT", 0.2), \
                 mock.patch.object(m._Text, "feed", side_effect=lambda *_: time.sleep(0.6)):
             self.assertEqual(self.lauf("pruefen"), 0, self.aus)
-        self.assertLess(time.monotonic() - start, 1.0)
+        if ZEITMESSUNG:
+            self.assertLess(time.monotonic() - start, 1.0)
         self.assertIs(signal.getsignal(signal.SIGALRM), vorher)
         self.assertEqual(self.liste(), [])
         ng, = json.loads((self.z / "Pruefliste.json").read_text())["nicht_geliefert"]
@@ -6051,7 +6056,8 @@ class TestGesamtfrist(MailTestBasis):
         dauer = time.monotonic() - start
         self.assertEqual(rc, 1, self.aus)
         self.assertIn("Gesamtfrist", self.aus)
-        self.assertLess(dauer, 2.0)
+        if ZEITMESSUNG:
+            self.assertLess(dauer, 2.0)
         with m.sperre(self.z):
             pass
         self.assertEqual((self.z / "Pruefliste.json").read_bytes(), alt_bytes)

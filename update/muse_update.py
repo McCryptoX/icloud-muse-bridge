@@ -42,6 +42,7 @@ AENDERUNGEN = """1.4.0
   Jedes Release braucht zwei gültige Signaturen: ML-DSA-87 (quantensicher) und ECDSA P-521, beide mit
   neuen, nur dafür erzeugten Schlüsseln. Der bisherige Schlüssel gilt nicht mehr. Manifest und Signaturen
   kommen in einer Datei (release/v2/STAND.json), die Prüfsummen sind SHA-512.
+  Ein harter Abbruch beim Anlegen oder Löschen des Arbeitsordners blockiert die nächste Installation nicht.
   status nennt ein nicht fertig installiertes Release und nachträglich geänderte Dateien.
 1.3.1
   Eine volle Platte wird als Grund genannt und sperrt das Release nicht mehr für die Automatik. Die Dateien
@@ -965,6 +966,45 @@ class Updater:
             if TMP_NAME.fullmatch(eintrag.name) and eintrag.is_file() and not eintrag.is_symlink():
                 eintrag.unlink()
 
+    @staticmethod
+    def _arbeit_entfernen(arbeit):
+        """Die Marke geht zuletzt. Ein harter Abbruch lässt so entweder einen markierten oder einen leeren Ordner."""
+        if not arbeit.exists():
+            return
+        for eintrag in arbeit.iterdir():
+            if eintrag.name == ARBEIT_MARKE:
+                continue
+            if eintrag.is_dir() and not eintrag.is_symlink():
+                shutil.rmtree(str(eintrag))
+            else:
+                eintrag.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            (arbeit / ARBEIT_MARKE).unlink()
+        arbeit.rmdir()
+
+    def _arbeit_uebernehmen(self, arbeit):
+        """Rest eines abgebrochenen Laufs wegräumen. Fremde Inhalte werden nie gelöscht."""
+        fremd = UpdateFehler("zustand/arbeit gehört nicht dem Updater. Nichts geändert.")
+        if arbeit.is_symlink() or not arbeit.is_dir():
+            raise fremd
+        if (arbeit / ARBEIT_MARKE).is_file():
+            self._arbeit_entfernen(arbeit)
+            return
+        eintraege = list(arbeit.iterdir())
+        if not eintraege:
+            arbeit.rmdir()  # Abbruch zwischen Anlegen und Marke. rmdir löscht nur einen leeren Ordner.
+            return
+        if not all(e.name in PAKETE and e.is_dir() and not e.is_symlink() for e in eintraege):
+            raise fremd
+        # Updater bis 1.3.x löschten die Marke unter Umständen zuerst. Der Rest sieht nach eigener Arbeit aus,
+        # sicher ist es nicht: beiseitelegen statt löschen.
+        for n in range(1, 1000):
+            ziel = arbeit.with_name(f"arbeit-rest-{n}")
+            if not ziel.exists() and not ziel.is_symlink():
+                os.rename(str(arbeit), str(ziel))
+                return
+        raise fremd
+
     def _aufraeumen(self, d):
         ordner = self.z / "sicherungen"
         if not ordner.is_dir():
@@ -1024,9 +1064,7 @@ class Updater:
             marke, n = f"{basis_marke}-{n}", n + 1
         arbeit = self.z / "arbeit"
         if arbeit.exists() or arbeit.is_symlink():
-            if arbeit.is_symlink() or not (arbeit / ARBEIT_MARKE).is_file():
-                raise UpdateFehler("zustand/arbeit gehört nicht dem Updater. Nichts geändert.")
-            shutil.rmtree(str(arbeit))
+            self._arbeit_uebernehmen(arbeit)
         arbeit.mkdir(mode=0o700)
         try:
             (arbeit / ARBEIT_MARKE).write_bytes(b"")
@@ -1129,8 +1167,9 @@ class Updater:
                 "" if "Gemischter Stand" in str(ex) else " Nichts installiert.")
             raise UpdateFehler(f"{ex}{rest}") from None
         finally:
-            if arbeit.exists():
-                shutil.rmtree(str(arbeit))
+            # Was sich nicht löschen lässt, räumt der nächste Lauf weg. Das Ergebnis steht trotzdem fest.
+            with contextlib.suppress(OSError):
+                self._arbeit_entfernen(arbeit)
         self._abschluss(d, m, marke, erledigt, vollstaendig=True)
         return erledigt
 

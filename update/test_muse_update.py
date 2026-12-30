@@ -1027,6 +1027,75 @@ class Pruefbericht6(Pruefbericht):
         self.ok("installieren", "--release", "2")
         self.assertEqual(sorted(p.name for p in ordner.glob(".tmp-*")), [".tmp-fremd", ".tmp-update-zu-lang-fremd"])
 
+    def test_harter_abbruch_am_arbeitsordner_blockiert_nicht(self):
+        # Prüfbericht Runde 8: Abbruch nach jedem einzelnen Schritt beim Anlegen und Löschen von zustand/arbeit.
+        class Ende(BaseException):
+            pass
+        self.veroeffentlichen(2, {"kalender": "2"})
+        arbeit = os.path.realpath(str(self.z)) + os.sep + "arbeit"
+
+        def installieren(schritt):
+            """Bricht nach dem n-ten Schritt im Arbeitsordner ab. Danach ändert auch das Aufräumen nichts mehr."""
+            nr = [0]
+
+            def nach(original):
+                def f(pfad, *a, **kw):
+                    fd = kw.get("dir_fd")
+                    voll = os.path.realpath(os.path.dirname(os.fspath(pfad)) or ".") + os.sep + os.path.basename(os.fspath(pfad))
+                    if fd is None and not (voll + os.sep).startswith(arbeit + os.sep):
+                        return original(pfad, *a, **kw)
+                    if nr[0] >= schritt:
+                        raise Ende()
+                    ergebnis = original(pfad, *a, **kw)
+                    nr[0] += 1
+                    if nr[0] >= schritt:
+                        raise Ende()
+                    return ergebnis
+                return f
+            with mock.patch.object(os, "mkdir", nach(os.mkdir)), mock.patch.object(os, "unlink", nach(os.unlink)), \
+                    mock.patch.object(os, "rmdir", nach(os.rmdir)):
+                try:
+                    self.lauf("installieren", "--release", "2")
+                except Ende:
+                    return True
+            return False
+        for schritt in range(1, 60):
+            with self.subTest(schritt=schritt):
+                abgebrochen = installieren(schritt)
+                self.ok("installieren", "--release", "2")
+                self.assertEqual(self.version("kalender"), "2")
+                self.assertFalse((self.z / "arbeit").exists())
+                self.ok("zurueck")
+            if not abgebrochen:
+                break
+        self.assertFalse(abgebrochen)
+        self.assertGreater(schritt, 2)  # Unter Python 3.9 sind nicht alle Schritte abfangbar.
+        self.assertEqual(list(self.z.glob("arbeit*")), [])
+
+    def test_unmarkierter_arbeitsordner(self):
+        self.veroeffentlichen(2, {"kalender": "2"})
+        arbeit = self.z / "arbeit"
+        # Rest eines Updaters bis 1.3.x: beiseitegelegt, nicht gelöscht.
+        (arbeit / "mail").mkdir(parents=True)
+        (arbeit / "mail" / "x").write_text("x")
+        self.ok("installieren", "--release", "2")
+        self.assertEqual((self.z / "arbeit-rest-1" / "mail" / "x").read_text(), "x")
+        self.ok("zurueck")
+        fremd = self.tmp / "fremd"
+        fremd.mkdir()
+        for fall in ("datei", "verweis", "gemischt"):
+            with self.subTest(fall):
+                if fall == "datei":
+                    arbeit.write_text("fremd")
+                elif fall == "verweis":
+                    arbeit.symlink_to(fremd)
+                else:
+                    (arbeit / "mail").mkdir(parents=True)
+                    (arbeit / "notiz.txt").write_text("fremd")
+                self.assertIn("gehört nicht dem Updater", self.stopp("installieren", "--release", "2"))
+                self.assertTrue(arbeit.exists())
+                shutil.rmtree(arbeit) if fall == "gemischt" else arbeit.unlink()
+
     def test_volle_platte_vor_der_installation_blockiert_spaeter_nichts(self):
         # Prüfbericht Runde 4, U2 bis U4: Arbeitsmarke, Prüftag und Teststart.
         import errno

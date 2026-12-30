@@ -18,6 +18,10 @@ if HIER not in sys.path:
 
 import mldsa87
 
+# Feste Zeitgrenzen gelten nur in der CI. Bei einer Installation laufen diese Tests auf dem Rechner des Nutzers.
+# Eine kurze Last dort darf ein gültiges Release nicht sperren.
+ZEITMESSUNG = os.environ.get("GITHUB_ACTIONS") == "true"
+
 MODUL_PFAD = os.path.join(HIER, "mldsa87.py")
 VEKTOR_PFAD = os.path.join(HIER, "mldsa87_vektoren.json")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -460,7 +464,8 @@ class MlDsa87Test(unittest.TestCase):
         )
         dauer = time.perf_counter() - start
         self.assertIs(ergebnis, True)
-        self.assertLess(dauer, 2.0)
+        if ZEITMESSUNG:
+            self.assertLess(dauer, 2.0)
 
 
 if __name__ == "__main__":

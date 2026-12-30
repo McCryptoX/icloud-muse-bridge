@@ -187,6 +187,42 @@ def bisheriges_release() -> int:
     return max(nummern)
 
 
+# Der Updater prüft den Änderungstext mit str.isprintable(). Das hängt von der Python-Version ab: Neuere
+# Zeichen lehnt ein älteres Python ab, das Release wäre dort nie installierbar. Deshalb nur diese Zeichen.
+AENDERUNG_ZEICHEN = re.compile("[ -~\u00a1-\u00ac\u00ae-\u017f\u2013\u2014\u2018-\u201a\u201c-\u201e\u2026\u2192\u20ac]+")
+
+
+def fuer_alle_installierbar(u, m: dict) -> None:
+    """Lehnt ab, was zwar gültig signiert wäre, aber bestehende Installationen dauerhaft aussperrt."""
+    for zeile in m["aenderungen"]:
+        if not AENDERUNG_ZEICHEN.fullmatch(zeile):
+            fremd = sorted({f"U+{ord(z):04X}" for z in zeile if not AENDERUNG_ZEICHEN.fullmatch(z)})
+            sys.exit(f"ABBRUCH: Änderungstext enthält Zeichen, die nicht jedes Python annimmt: {', '.join(fremd)}")
+    if set(m["pakete"]) != set(u.PAKETE):
+        sys.exit("ABBRUCH: Im Manifest fehlt ein Paket.")
+    # Jeder früher veröffentlichte Stand zählt, auch einer, der inzwischen überschrieben ist.
+    for frueher in fruehere_manifeste():
+        if frueher["release"] >= m["release"]:
+            continue
+        for paket, p in frueher["pakete"].items():
+            alt = u._versions_schluessel(p["version"])
+            neu = u._versions_schluessel(m["pakete"][paket]["version"])
+            if neu is None or (alt is not None and neu < alt):
+                sys.exit(f"ABBRUCH: {paket} {m['pakete'][paket]['version']} ist älter als {p['version']} aus Release "
+                         f"{frueher['release']}. Jeder Updater lehnt das dauerhaft ab.")
+
+
+def fruehere_manifeste() -> list[dict]:
+    if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+        sys.exit("ABBRUCH: Unvollständiger Klon, frühere Releases fehlen (git fetch --unshallow).")
+    ergebnis = []
+    for pfad in ("release/STAND.json", "release/v2/STAND.json"):
+        for commit in git("log", "--format=%H", "--diff-filter=AM", "HEAD", "--", pfad).decode().split():
+            d = json.loads(git("show", f"{commit}:{pfad}"))
+            ergebnis.append(json.loads(d["manifest"]) if "manifest" in d else d)
+    return ergebnis
+
+
 def manifest_schreiben(aenderungen_datei: str) -> int:
     if git("status", "--porcelain", "--untracked-files=no", "--", ".", ":!release").strip():
         sys.exit("ABBRUCH: Arbeitsordner hat uncommittete Änderungen. Erst committen.")
@@ -209,7 +245,7 @@ def manifest_schreiben(aenderungen_datei: str) -> int:
         m = {"format": format, "release": release, "datum": date.today().isoformat(), "commit": commit,
              "pakete": pakete, "aenderungen": aenderungen}
         roh = (json.dumps(m, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
-        u.manifest_pruefen(roh, format=format)
+        fuer_alle_installierbar(u, u.manifest_pruefen(roh, format=format))
         pruefen("Manifest", roh, sperrwoerter())
         return roh
 
@@ -288,7 +324,7 @@ def signieren(ordner_text: str) -> int:
         if oeffentliche_schluessel(u, ordner) != (u.RELEASE_SCHLUESSEL_P521, u.RELEASE_SCHLUESSEL_MLDSA87):
             sys.exit("ABBRUCH: Die Schlüssel im Ordner sind nicht die in muse_update.py eingetragenen.")
         manifest = ENTWURF.read_bytes()
-        u.manifest_pruefen(manifest)
+        fuer_alle_installierbar(u, u.manifest_pruefen(manifest))
         daten = doppelt_signieren(u, ordner, manifest)
         # Erst prüfen, dann ablegen: Eine ungültige Datei ersetzt nie die bisherige.
         if u.stand_pruefen(daten) != manifest:
@@ -306,12 +342,21 @@ def signieren_alt(schluessel: str) -> int:
     u = updater()
     if not ALT.exists() or json.loads(ALT.read_text(encoding="utf-8")).get("release") != u.UEBERGANG_RELEASE:
         sys.exit(f"ABBRUCH: Der alte Schlüssel signiert nur noch Release {u.UEBERGANG_RELEASE}.")
-    ALT_SIG.unlink(missing_ok=True)
+    roh = ALT.read_bytes()
     try:
-        ausfuehren("Signatur mit dem früheren Schlüssel",
-                   ["ssh-keygen", "-q", "-Y", "sign", "-n", ALT_ZWECK.decode("ascii"), "-f", schluessel, str(ALT)])
-    except ValueError as ex:
-        sys.exit(f"ABBRUCH: {ex}")
+        fuer_alle_installierbar(u, u.manifest_pruefen(roh, format=1))
+        # In einer Kopie signieren und prüfen. Ein Fehlversuch lässt die bisherige Signatur stehen.
+        with tempfile.TemporaryDirectory(prefix="icloud-release-") as t:
+            datei = Path(t) / "manifest"
+            datei.write_bytes(roh)
+            ausfuehren("Signatur mit dem früheren Schlüssel",
+                       ["ssh-keygen", "-q", "-Y", "sign", "-n", ALT_ZWECK.decode("ascii"),
+                        "-f", str(Path(schluessel).expanduser()), str(datei)])
+            sig = datei.with_name("manifest.sig").read_bytes()
+        u.signatur_pruefen(roh, sig, ALT_SCHLUESSEL, ALT_ZWECK)
+    except (u.UpdateFehler, OSError, ValueError) as ex:
+        sys.exit(f"ABBRUCH: Nicht signiert: {ex}")
+    schreiben(ALT_SIG, sig)
     alt_pruefen(u)
     print("release/STAND.json: alte Signatur gültig.")
     return 0
@@ -362,11 +407,17 @@ def dateien_pruefen(m: dict, summe) -> None:
 
 def release_pruefen() -> int:
     u = updater()
+    if ENTWURF.exists():
+        nummer = json.loads(ENTWURF.read_text(encoding="utf-8"))["release"]
+        sys.exit(f"ABBRUCH: Release {nummer} ist vorbereitet, aber nicht signiert ({ENTWURF.relative_to(ROOT)}). "
+                 "Erst --signieren ausführen oder den Entwurf löschen.")
     alt = neu = None
     if ALT.exists():
         alt = alt_pruefen(u)
         print(f"release/STAND.json: Release {alt['release']}, Signatur gültig.")
         dateien_pruefen(alt, sha)
+        if alt["release"] == u.UEBERGANG_RELEASE:
+            fuer_alle_installierbar(u, alt)
     if STAND.exists():
         try:
             neu = u.manifest_pruefen(u.stand_pruefen(STAND.read_bytes()))
@@ -374,6 +425,7 @@ def release_pruefen() -> int:
             sys.exit(f"ABBRUCH: release/v2/STAND.json ungültig: {ex}")
         print(f"release/v2/STAND.json: Release {neu['release']}, beide Signaturen gültig.")
         dateien_pruefen(neu, lambda b: hashlib.sha512(b).hexdigest())
+        fuer_alle_installierbar(u, neu)
     if alt is None and neu is None:
         print("Kein Release vorhanden. Nichts zu prüfen.")
         return 0

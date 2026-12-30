@@ -76,7 +76,9 @@ Kein Paket wird auf eine ältere Version gesetzt, auch nicht nach einer Teilinst
 
 ## Grenzen
 
-- Nie Dateien von Hand aus GitHub kopieren, um eine Prüfung zu umgehen. Nie `zustand/` des Updaters bearbeiten.
+- Nie Dateien von Hand aus GitHub kopieren, um eine Prüfung zu umgehen. `zustand/` des Updaters nur bearbeiten, wo es hier steht.
 - `mldsa87.py fehlt oder ist beschädigt` heißt: Der Updater ist nach einem abgebrochenen Update unvollständig. Dem Nutzer berichten und mit seinem Ja `zurueck` ausführen. Die Datei nicht von Hand nachlegen.
+- `zustand/arbeit gehört nicht dem Updater` heißt: Dort liegt etwas, das der Updater nicht löschen will. Dem Nutzer den Inhalt nennen und fragen. Nur mit seinem Ja den Ordner umbenennen, etwa in `arbeit-alt`, nicht löschen. Bei Updatern bis 1.3.x kann es der leere Rest eines abgebrochenen Laufs sein.
+- `arbeit-rest-1` in `zustand/` ist der Rest eines abgebrochenen Laufs eines älteren Updaters. Er stört nicht. Löschen nur mit dem Ja des Nutzers.
 - `SIGNATUR UNGÜLTIG` heißt: Dieses Release stammt nicht nachweislich vom Projekt. Dem Nutzer sofort sagen, nichts wiederholen, nichts installieren.
 - Beide Release-Schlüssel stehen fest in `muse_update.py`. Neue Schlüssel kommen nur über ein Release, das noch mit den bisherigen signiert ist.
