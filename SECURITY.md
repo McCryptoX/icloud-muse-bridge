@@ -3,11 +3,12 @@
 ## Private Daten
 
 - `zustand/` (in `mail/` und `kalender/`) ist privat: Zugangsdaten, persönliche Einstellungen, Prüflisten, Journale, Caches. Auch IDs, Adressen, Betreffzeilen und Prüfsummen erlauben Rückschlüsse auf Personen. Nie in ein Repository, einen Chat oder ein Issue geben.
-- Nur **app-spezifische Passwörter** verwenden. Mail: bevorzugt `ICLOUD_APP_PASSWORT` aus einem Geheimnisspeicher; `zustand/zugang.json` nur als ausdrücklich genehmigte Ausnahme. Kalender: `zustand/zugang.json`. Beim Lesen muss `zugang.json` eine eigene reguläre Datei mit Rechten 600 und genau einem Link sein. Mail nutzt ein nicht leeres `ICLOUD_APP_PASSWORT` vorrangig.
+- Nur **app-spezifische Passwörter** verwenden. Mail: bevorzugt `ICLOUD_APP_PASSWORT` aus einem Geheimnisspeicher; `zustand/zugang.json` nur als ausdrücklich genehmigte Ausnahme. Kalender: eine vorhandene `zustand/zugang.json` gilt immer. Fehlt sie, gelten `ICLOUD_KONTO` und `ICLOUD_APP_PASSWORT` zusammen. Beim Lesen muss `zugang.json` eine eigene reguläre Datei mit Rechten 600 und genau einem Link sein. Mail nutzt ein nicht leeres `ICLOUD_APP_PASSWORT` vorrangig.
+- Variablen kann jedes Programm lesen, das mit ihnen gestartet wird. Nur für den einzelnen Aufruf setzen und den Wert nie in einen Befehl schreiben, sonst steht er im Verlauf.
 - Die `.gitignore` arbeitet mit einer Positivliste: Neue Dateien werden nur versioniert, wenn sie dort ausdrücklich freigegeben sind. Zusätzlich sind `zustand/`, `zugang.json`, `einstellungen.json`, ZIPs und Logs gesperrt.
 - Verschlüsselt wird nur das App-Passwort in `zugang.json`, mit einem getrennt abgelegten Schlüssel (`~/.config/icloud-muse-bridge/schluessel`). Wer beide Dateien lesen kann, kann es entschlüsseln. Den übrigen Zustand verschlüsseln die Programme nicht. Zustand außerhalb geteilter Ordner ablegen.
 
-Die Programme prüfen im Verfahren `/2` Nonce, Adresse und Geheimtext vor dem Entschlüsseln. Die Prüfung gilt für die Feldwerte. JSON-Leerraum und Feldreihenfolge sind unerheblich. Wer den Zustand ersetzen kann, kann eine frühere gültige Datei zurückspielen oder ein vollständiges unterstütztes Klartext-Altformat einsetzen. Eine unabhängige Versionshistorie gibt es nicht. Schreibrechte auf Einstellungen, Journale und Zugangsdaten auf den Eigentümer beschränken.
+Die Programme prüfen im Verfahren `/2` Nonce, Adresse und Geheimtext vor dem Entschlüsseln. Die Prüfung gilt für die Feldwerte. JSON-Leerraum und Feldreihenfolge sind unerheblich. Wer den Zustand ersetzen kann, kann eine frühere gültige Datei zurückspielen oder ein vollständiges unterstütztes Klartext-Altformat einsetzen. Eine unabhängige Versionshistorie gibt es nicht. Die Übergabe von `mail/zustand/` an einen anderen Assistenten enthält private Maildaten, aber nie `zugang.json` oder den Schlüssel. Schreibrechte auf Einstellungen, Journale und Zugangsdaten auf den Eigentümer beschränken.
 
 ## Bedrohungsmodell
 
@@ -19,6 +20,7 @@ Die Programme prüfen im Verfahren `/2` Nonce, Adresse und Geheimtext vor dem En
 
 ## Signierte Releases
 
+- Es gibt zwei Dateien namens `STAND.json`. Aktuell ist nur `release/v2/STAND.json`. `release/STAND.json` bleibt für alte Updater auf Release 13 stehen.
 - `release/v2/STAND.json` enthält das Manifest und zwei Signaturen darüber. Das Manifest nennt den Commit, die Versionen und die SHA-512 jeder Datei. Gelten müssen beide Signaturen: ML-DSA-87 (FIPS 204, ohne Vorab-Hash) und eine SSH-Signatur mit ECDSA P-521, jeweils mit der Zweckangabe `icloud-muse-bridge-release-v2`.
 - ML-DSA-87 schützt auch gegen Angriffe mit Quantencomputern. P-521 bleibt daneben Pflicht, falls die noch junge eigene ML-DSA-Prüfung einen Fehler hat. Ein Angreifer müsste beide überwinden.
 - Beide öffentlichen Schlüssel stehen fest in `update/muse_update.py`. Das Update-Programm prüft selbst, ohne Zusatzpakete (`update/mldsa87.py`), und lädt die Dateien danach aus genau diesem Commit. Jede Abweichung bricht ab, bevor etwas ersetzt wird.

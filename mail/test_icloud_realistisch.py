@@ -1902,11 +1902,11 @@ class TestEinrichtungEinstellungen(unittest.TestCase):
         self.assertEqual(m.AUSSORTIERBAR, frozenset(m.ARTEN - m.BEHALTEN_ARTEN))
 
     def test_E2_zielname(self):
-        for gut in ("Gefiltert", "Aussortiert", "Werbung 2026", "Müll_und-Co", "Ä"):
+        for gut in ("Gefiltert", "Aussortiert", "Werbung 2026", "Müll_und-Co", "Ä", "A.B", "A&B"):
             with self.subTest(gut):
                 self.assertEqual(m.zielname_pruefen(gut), gut)
-        for schlecht in ("", " Gefiltert", "Gefiltert ", "A/B", "A.B", "INBOX", "junk", "Deleted Messages",
-                         "Papierkorb", "Archive", "x" * 65, "A\nB", "A&B", 5, None, "Werbung*"):
+        for schlecht in ("", " Gefiltert", "Gefiltert ", "A/B", ".AB", "INBOX", "junk", "Deleted Messages",
+                         "Papierkorb", "Archive", "x" * 65, "A\nB", 5, None, "Werbung*"):
             with self.subTest(schlecht):
                 with self.assertRaises(m.Stopp):
                     m.zielname_pruefen(schlecht)

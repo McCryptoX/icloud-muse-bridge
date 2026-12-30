@@ -1,4 +1,4 @@
-# Kalenderbetrieb · 1.8.3
+# Kalenderbetrieb · 1.9.0
 
 Lesen, Anlegen, Ändern/Verschieben und Löschen von iCloud-Terminen per CalDAV. Nur Python-Standardbibliothek, Python ≥ 3.9 mit Zeitzonendaten (`tzdata`).
 
@@ -8,7 +8,7 @@ Neben dem Script einen privaten Ordner `zustand/` anlegen (Rechte 700):
 
 | Datei | Inhalt | Pflicht |
 | --- | --- | --- |
-| `zustand/zugang.json` | Apple-Account und verschlüsseltes App-Passwort. `zugang --einlesen DATEI` übernimmt den Upload. [Vorlage](zugang.example.json) | ja |
+| `zustand/zugang.json` | Apple-Account und verschlüsseltes App-Passwort. `zugang --einlesen DATEI` übernimmt den Upload. [Vorlage](zugang.example.json) | ja, oder die Variablen unten |
 | `zustand/einstellungen.json` | `lesen` und `schreiben` (Listen von Kalendernamen, `schreiben` ⊆ `lesen`), optional `vorschau_tage` (z. B. `{"Abfallkalender": 2}`). Legt `einrichten --speichern` an. Vorlage: [`einstellungen.example.json`](einstellungen.example.json). Ohne Datei sind `zugang`, `verbindung` und `einrichten` möglich. | ja |
 | `zustand/cache.json`, `zustand/ids.json` | legt das Script selbst an (Kalenderadressen, Adressen gelesener Termine). Löschen ist jederzeit gefahrlos. | – |
 
@@ -23,6 +23,8 @@ python3 -B icloud_kalender.py einrichten --zeigen
 ```
 
 Alle Offline-Tests müssen mit OK enden. Die Anzahl nennt `unittest` selbst.
+
+**Zugang ohne Datei:** Fehlt `zustand/zugang.json`, liest das Programm `ICLOUD_KONTO` und `ICLOUD_APP_PASSWORT` aus der Umgebung. Das ist für Assistenten mit eigenem Kennwortspeicher gedacht. Beide müssen gesetzt sein, ein leerer Wert zählt als nicht gesetzt. Es entsteht weder `zugang.json` noch ein Schlüssel. Ist die Datei vorhanden, gilt immer sie, auch wenn sie beschädigt ist: Dann stoppt das Programm und weicht nicht auf die Variablen aus. Bei Mail ist es umgekehrt, dort hat `ICLOUD_APP_PASSWORT` Vorrang. `verbindung` nennt die Quelle als `zugang`: `variable`, `verschluesselt` oder `klartext`. `zugang_verschluesselt` ist bei `variable` `null`.
 
 Der Upload liegt außerhalb von `zustand/`. Er enthält eine JSON-Datei oder eine ZIP mit genau einer JSON-Datei. Mac-Beidateien (`__MACOSX/._*` und `.DS_Store`) zählen nicht mit. Die Datei enthält `apple_id` und `app_kennwort`. Ein eigenes `app_kennwort_kalender` hat Vorrang. Erlaubt sind 16 bis 19 Buchstaben aus dem ASCII-Alphabet, Ziffern oder Bindestriche nach Entfernen von Leerraum. Die Adresse darf höchstens 254 Zeichen lang sein und kein Passwort der Datei enthalten. Beim Import erscheint nur ihr erstes Zeichen und bei Apple-Adressen die Domain. Das Passwort wird nie ausgegeben.
 

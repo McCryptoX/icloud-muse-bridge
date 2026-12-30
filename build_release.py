@@ -86,7 +86,7 @@ ALT_SCHLUESSEL = (
     "T5qn4sLnMYmet83FNd/HQz5R2cXrHKhXwdMTTum3BihPYwAZMgO12lFnuXqhw9eFmRJKXZlYEdQZsKup0Z2OcHhTyWdmM35E"
     "rqqF5FgpCI01KMMJ/pmRGidItjB6WvbU/56Zgg=="
 )
-WEITERE = ("README.md", "MUSE-START.md", "SECURITY.md", "LICENSE", ".gitignore", "build_release.py",
+WEITERE = ("README.md", "MUSE-START.md", "ASSISTENT-START.md", "SECURITY.md", "LICENSE", ".gitignore", "build_release.py",
            ".github/workflows/test.yml")
 
 

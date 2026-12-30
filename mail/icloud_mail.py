@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """iCloud Mail per IMAP für einen persönlichen KI-Assistenten (z. B. Muse): lesen, aussortieren, Newsletter-Abmeldungen überwachen.
 
-Nur iCloud. Kein Gmail, kein Versand. Nur Python-Standardbibliothek (Python 3.12).
+Nur iCloud. Kein Gmail, kein Versand. Nur Python-Standardbibliothek (Python 3.12 oder 3.13).
 
 Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zustand):
   --vorab                        Headerbeispiele lokal prüfen, ohne Konto oder Zustand
   move-test [--ausfuehren]       neue synthetische Probe nur nach ausdrücklicher Freigabe
   move-test --fortsetzen [--ausfuehren]   vorhandene Testmail prüfen, optional Hin- und Rückweg ausführen
+  move-test --ersetzen --ausfuehren       neuer Test, wenn der alte Ordner und die Testmail weg sind
   bestand / bestand-hash         Connector-Seiten prüfen und Download-Hashes an eine Version binden
   verbindung                     Anmeldung testen, Ordner, Anzahl und MOVE/UIDPLUS-Fähigkeit anzeigen (nur lesend)
   pruefen [--max 60]             neue Mails aus INBOX und Junk vollständig lesen -> zustand/Pruefliste.json
@@ -23,6 +24,7 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   vormerken --datei D            Themenordner für schon behaltene Mails nachtragen oder aufheben
   themenordner [--bestaetigen O] erlaubte Themenordner mit ihrem Stand auf dem Server zeigen, ersetzten Ordner bestätigen,
                                  fehlenden Unterordner (Pfad wie Finanzen/Rechnungen) anlegen
+  themenordner --aufnehmen O     einen neuen Ordner in die Liste aufnehmen, nur mit themenordner_erweitern: ja
   zurueckholen [--ordner O] --uid N [--ausfuehren --freigabe ID]  aus dem aktuellen oder früheren Ziel in die INBOX
   retten --uid N [--ausfuehren --freigabe ID]        eine Mail aus "Junk" in die INBOX retten
   abmelden --ordner O --uid N [--ausfuehren --freigabe ID]  One-Click-Abmeldung (RFC 8058); nur auf ausdrücklichen Zuruf
@@ -37,7 +39,7 @@ Sicherheit:
   Kein COPY, STORE, CLOSE oder EXPUNGE zum Verschieben.
 - Themenordner wählt der Assistent je Mail nach dem Inhalt (zielordner in entscheiden). Dieses Programm kennt dafür
   keine Stichwort-, Absender- oder Betreffregeln und lernt nichts. Es prüft nur die Liste "themenordner".
-  Unterordner legt nur themenordner --bestaetigen an, nie sortieren. „Zugangsdaten“ ist nie Ziel.
+  Fehlende Ordner legt sortieren beim ersten Gebrauch an, schon benutzte nie von selbst neu. „Zugangsdaten“ ist nie Ziel.
 - Der Papierkorb wird nie geleert. Beim Aussortieren bleiben markierte (\\Flagged), gelöschte (\\Deleted) und auffällige Mails liegen.
 - Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
   Es wird nie ausgegeben oder protokolliert.
@@ -53,8 +55,18 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-30.29"
-AENDERUNGEN = """2026-12-30.29
+VERSION = "2026-12-30.30"
+AENDERUNGEN = """2026-12-30.30
+  sortieren legt fehlende Unterordner aus themenordner beim ersten Gebrauch selbst an, samt Oberordnern und vor der
+  ersten Bewegung. Fehlt ein schon benutzter Ordner, auch als Oberordner, stoppt der Lauf weiter, ohne etwas
+  anzulegen. Neuer Befehl themenordner --aufnehmen: ergänzt genau einen Ordner in der Liste, wenn der Nutzer es mit
+  der neuen Einstellung themenordner_erweitern erlaubt hat. einrichten nennt Einträge, die aus der Liste entfallen.
+  Der Zielordner für Aussortiertes ist frei wählbar, auch mit den Zeichen für Themenordner. Standard bleibt Gefiltert.
+  Ist der bisherige Ordner umbenannt oder gelöscht, sucht zielordner --umziehen die Testmail lesend in allen Ordnern.
+  Liegt sie im neuen Zielordner, gilt der MOVE-Nachweis dort weiter. Ist sie nirgends mehr da, ersetzt
+  move-test --ersetzen --ausfuehren den Nachweis durch einen neuen Test. verbindung zeigt die Ordner auch dann.
+  Namen von Themenordnern dürfen zusätzlich ? ! ( ) [ ] . , + und ' enthalten. Auch mit Python 3.13 getestet.
+2026-12-30.29
   Unterordner als Themenordner. Einträge in themenordner dürfen Pfade sein, zum Beispiel Finanzen/Rechnungen,
   in den Einstellungen immer mit „/“. Das Trennzeichen des Postfachs kommt aus der Ordnerliste des Servers.
   Ein Name, der es selbst enthält oder fehlerhaft kodiert ist, wird gemeldet und nie zugeordnet. Fehlende Unterordner legt nur
@@ -291,8 +303,10 @@ _RESERVIERTE_ORDNER = {"inbox", "junk", "spam", "deleted messages", "trash", "pa
 
 PFAD = "/"               # Trennzeichen in Einstellungen und Entscheidungen. Das des Servers kommt aus LIST.
 MAX_EBENEN = 8
+MAX_THEMEN = 50
+_THEMENZEICHEN = r"0-9A-Za-zÄÖÜäöüß_&?!()\[\],+'\-"  # „-“ maskiert: Sonst wäre es mit dem nächsten Zeichen ein Bereich.
+_THEMENNAME = re.compile(rf"[{_THEMENZEICHEN}](?:[{_THEMENZEICHEN}. ]{{0,62}}[{_THEMENZEICHEN}.])?")  # je Ebene
 _NIE_THEMA = {"zugangsdaten"}  # nie Themenordner, auf keiner Ebene eines Pfads
-_ORDNERNAME = re.compile(r"[0-9A-Za-zÄÖÜäöüß_-](?:[0-9A-Za-zÄÖÜäöüß _-]{0,62}[0-9A-Za-zÄÖÜäöüß_-])?")
 
 
 def testordner():
@@ -301,30 +315,31 @@ def testordner():
 
 
 def zielname_pruefen(name):
-    """Nur einfache Ordner auf oberster Ebene: Buchstaben, Ziffern, Leerzeichen, - und _."""
+    """Frei wählbarer Ordner auf oberster Ebene, Zeichen wie bei Themenordnern."""
     if not isinstance(name, str):
         raise Stopp("zielordner muss ein Text sein.")
-    if not _ORDNERNAME.fullmatch(name):
-        raise Stopp("zielordner: 1 bis 64 Zeichen, nur Buchstaben, Ziffern, Leerzeichen, - und _, "
-                    "ohne Unterordner und ohne Leerzeichen am Anfang oder Ende.")
+    name = unicodedata.normalize("NFC", name)
+    if not _THEMENNAME.fullmatch(name):
+        raise Stopp("zielordner: 1 bis 64 Zeichen, nur Buchstaben, Ziffern, Leerzeichen und - _ & ? ! ( ) [ ] . , + ', "
+                    "ohne Unterordner, ohne Punkt am Anfang und ohne Leerzeichen am Anfang oder Ende.")
     if name.casefold() in _RESERVIERTE_ORDNER:
         raise Stopp(f"„{name}“ ist ein Systemordner und kann nicht Zielordner sein.")
     return name
 
 
 def themennamen_pruefen(liste):
-    """Ordnernamen oder Pfade mit „/“. Je Ebene wie zielname_pruefen, zusätzlich mit „&“. Höchstens 50."""
-    if not isinstance(liste, list) or len(liste) > 50 or not all(isinstance(n, str) for n in liste):
-        raise Stopp("themenordner muss eine Liste mit höchstens 50 Ordnernamen sein.")
+    """Ordnernamen oder Pfade mit „/“, je Ebene nach _THEMENNAME. Höchstens 50."""
+    if not isinstance(liste, list) or len(liste) > MAX_THEMEN or not all(isinstance(n, str) for n in liste):
+        raise Stopp(f"themenordner muss eine Liste mit höchstens {MAX_THEMEN} Ordnernamen sein.")
     namen = tuple(unicodedata.normalize("NFC", n) for n in liste)
     schreibweise = {}
     for n in namen:
         teile = n.split(PFAD)
         # Systemordner gibt es nur auf oberster Ebene. Darunter schützen die Merkmale des Servers.
-        if (len(teile) > MAX_EBENEN or not all(_ORDNERNAME.fullmatch(t.replace("&", "-")) for t in teile)
+        if (len(teile) > MAX_EBENEN or not all(_THEMENNAME.fullmatch(t) for t in teile)
                 or teile[0].casefold() in _RESERVIERTE_ORDNER):
             raise Stopp(f"themenordner: „{n}“ ist kein zulässiger Name (1 bis 64 Zeichen, nur Buchstaben, Ziffern, "
-                        "Leerzeichen, -, _ und &, kein Systemordner). Unterordner als Pfad mit „/“, "
+                        "Leerzeichen und - _ & ? ! ( ) [ ] . , + ', kein Punkt am Anfang, kein Systemordner). Unterordner als Pfad mit „/“, "
                         f"höchstens {MAX_EBENEN} Ebenen.")
         if any(t.casefold() in _NIE_THEMA for t in teile):
             raise Stopp(f"themenordner: „{n}“ ist gesperrt. „Zugangsdaten“ ist nie Ziel, auch nicht als Teil eines Pfads.")
@@ -497,6 +512,8 @@ def einstellungen_anwenden(daten):
     if {n.split(PFAD)[0].casefold() for n in THEMENORDNER} & {n.casefold() for n in (ZIEL, testordner(), *FRUEHERE_ZIEL)}:
         raise Stopp("Ein Themenordner darf nicht zugleich aktueller oder früherer Zielordner für Aussortiertes sein "
                     "und nicht darunter liegen.")
+    if daten.get("themenordner_erweitern", "nein") not in ("ja", "nein"):
+        raise Stopp("themenordner_erweitern muss ja oder nein sein.")
     if "sortieren" in daten:
         if daten["sortieren"] not in SORTIER_MODI:
             raise Stopp("sortieren muss " + ", ".join(SORTIER_MODI) + " sein.")
@@ -1106,7 +1123,7 @@ def _tunnel(host, port, timeout, frist=None):
             antwort.extend(teil)
         status = antwort.split(b"\r\n", 1)[0].split()
         if len(status) < 2 or status[0] not in (b"HTTP/1.0", b"HTTP/1.1") or status[1] != b"200":
-            raise Stopp("Proxy-Tunnel abgelehnt. Freigabe „Direkte Netzwerkprotokolle“ in Muse prüfen.")
+            raise Stopp("Proxy-Tunnel abgelehnt. Freigabe für direkte Verbindungen in der Umgebung des Assistenten prüfen (in Muse „Direkte Netzwerkprotokolle“).")
         return s
     except BaseException:
         s.close()
@@ -1466,9 +1483,11 @@ def hat_move(c):
         return "MOVE" in getattr(c, "capabilities", ())
     o = ordnerliste(c)
     _testordner(o)
-    if (oeffne(c, o, "INBOX") != d["inbox_val"]
-            or oeffne(c, o, testordner()) != _standort(d)["ordner_val"]):
+    if oeffne(c, o, "INBOX") != d["inbox_val"]:
         raise Stopp("UIDVALIDITY seit dem MOVE-Test geändert. Nachweis und Ordner manuell prüfen.")
+    if oeffne(c, o, testordner()) != _standort(d)["ordner_val"]:
+        raise Stopp(f"UIDVALIDITY seit dem MOVE-Test geändert. „{testordner()}“ wurde ersetzt. Die Testmail mit "
+                    "zielordner --umziehen suchen lassen.")
     return True
 
 
@@ -1483,7 +1502,8 @@ def _testordner(o):
     pruefe_ordner(o, t)
     if t not in o:
         raise Stopp(f"Ordner „{t}“ mit der Testmail fehlt. Wurde er umbenannt oder gelöscht? Nichts verschoben. "
-                    "Ordner wiederherstellen oder umbenennen rückgängig machen.")
+                    "Ordner wiederherstellen oder umbenennen rückgängig machen. Soll es ein anderer Ordner werden, "
+                    "ihn als zielordner einstellen und die Testmail mit zielordner --umziehen suchen lassen.")
     if "INBOX" not in o or b"\\noselect" in o["INBOX"][1]:
         raise Stopp("MOVE-Test erfordert einen vorhandenen Posteingang und Testordner.")
     if (t.casefold() == "inbox" or o["INBOX"][0] == o[t][0]
@@ -1705,11 +1725,26 @@ def _test_anlegen(c, o, iv, zv, pfad):
     return d
 
 
+def _nachweis_ablegen(z, pfad, d):
+    """Alten Nachweis aufheben, bevor ein neuer entsteht. Nach einem Abbruch denselben Befehl wiederholen."""
+    if d is not None:
+        schreibe(z / "MoveNachweis.alt.json", d)
+        pfad.unlink()
+    pfad_e, datei = _einstellungen_datei(z)
+    if "testordner" in datei:
+        del datei["testordner"]
+        schreibe(pfad_e, datei)
+
+
 def cmd_move_test(a, z):
     """Eine synthetische Nachricht, zwei einzeln bestätigte UID MOVEs. Niemals aufräumen."""
+    global TESTORDNER
+    if a.ersetzen and a.fortsetzen:
+        raise Stopp("--ersetzen und --fortsetzen schließen sich aus.")
     if not a.ausfuehren and not a.fortsetzen:
-        print(f"Vorschau ohne Anmeldung. Eine Testmail per APPEND in „{testordner()}“, "
-              f"UID MOVE nach INBOX und zurück. Sie bleibt in „{testordner()}“. Keine Löschung.")
+        t = ZIEL if a.ersetzen else testordner()
+        print(f"Vorschau ohne Anmeldung. Eine Testmail per APPEND in „{t}“, "
+              f"UID MOVE nach INBOX und zurück. Sie bleibt in „{t}“. Keine Löschung.")
         return
     with sperre(z):
         if any(v.get("status") in ("in_arbeit", "unklar") or v.get("transfer") is not None
@@ -1720,7 +1755,16 @@ def cmd_move_test(a, z):
             if not c.move_endpoint_ok:
                 raise Stopp("Unerwarteter Server. Keine Testmail erstellt.")
             d = _move_protokoll(c, fortsetzen=a.fortsetzen)
-            if d is not None and d["phase"] == "bestaetigt":
+            if a.ersetzen:
+                o = ordnerliste(c)
+                if d is not None and not _testordner_verloren(c, o, d):
+                    raise Stopp("Der MOVE-Nachweis und sein Ordner sind noch da. Kein neuer Test. "
+                                "Die Testmail nimmt zielordner --umziehen mit.")
+                if ZIEL not in o:
+                    raise Stopp(f"Zielordner „{ZIEL}“ fehlt. Erst zielordner --anlegen. Keine Testmail erstellt.")
+                TESTORDNER = None  # Getestet wird im Zielordner. Gespeichert wird das erst nach der Suche.
+                c.move_bindung = _bindung(c, ZIEL)
+            elif d is not None and d["phase"] == "bestaetigt":
                 hat_move(c)
                 print("MOVE-Test bereits bestätigt. Keine weitere Testmail erstellt.")
                 return
@@ -1740,6 +1784,8 @@ def cmd_move_test(a, z):
                     _keine_fruehere_testmail(c, o)
                     if status_uidvalidity(c, o, testordner()) != zv:
                         raise Stopp("Testordner ersetzt. Kein APPEND.")
+                    if a.ersetzen:
+                        _nachweis_ablegen(z, pfad, d)
                     d = _test_anlegen(c, o, iv, zv, pfad)
             digest, stand = _test_append_pruefen(c, o, d, fortsetzen=a.fortsetzen)
             if a.fortsetzen:
@@ -1892,6 +1938,11 @@ def ordnerliste(c):
         erg.teile[name] = _namensteile(roh, trenner)
         if trenner:
             erg.trenner.add(trenner.decode("ascii"))
+    # Umlaute können auf dem Server zerlegt sein. Der eingestellte Name findet den Ordner trotzdem.
+    for name in {ZIEL, testordner(), *FRUEHERE_ZIEL} - set(erg):
+        treffer = [n for n in erg if unicodedata.normalize("NFC", n) == name and _sauber_kodiert(erg[n][0])]
+        if len(treffer) == 1:
+            erg[name], erg.teile[name] = erg.pop(treffer[0]), erg.teile.pop(treffer[0])
     return erg
 
 
@@ -1918,6 +1969,7 @@ def quellen(o):
 
 
 def pruefe_ziel(o):
+    _pruefe_trennzeichen(o, ZIEL)
     pruefe_ordner(o, ZIEL)
 
 
@@ -1925,7 +1977,8 @@ _SYSTEMMERKMALE = {b"\\junk", b"\\trash", b"\\sent", b"\\drafts", b"\\archive", 
 
 
 def pruefe_ordner(o, target):
-    if any(n != target and n.casefold() == target.casefold() for n in o):
+    gesucht = unicodedata.normalize("NFC", target).casefold()
+    if any(n != target and unicodedata.normalize("NFC", n).casefold() == gesucht for n in o):
         raise Stopp(f"Ordner „{target}“ hat eine uneindeutige Schreibweise.")
     if target in o:
         flags = o[target][1]
@@ -3249,15 +3302,21 @@ def jetzt():
 def cmd_verbindung(a, z):
     with sitzung(z) as c:
         o = ordnerliste(c)
-        has_move = hat_move(c)
+        move_stopp = None
+        try:
+            has_move = hat_move(c)
+        except Stopp as ex:  # Die Ordnerliste hilft gerade dann, wenn ein Ordner umbenannt wurde.
+            has_move, move_stopp = False, ex
         has_uidplus = "UIDPLUS" in c.capabilities
         has_condstore = "CONDSTORE" in c.capabilities
         print(f"Serverfunktionen: MOVE={'ja' if has_move else 'nein'}, UIDPLUS={'ja' if has_uidplus else 'nein'}, CONDSTORE={'ja' if has_condstore else 'nein'}")
         if has_move:
             print("MOVE-Befund: " + ("Selbsttest mit zwei COPYUIDs" if _move_protokoll(c)
                                        else "CAPABILITY") + ". COPYUID bleibt je Transfer Pflicht.")
-        else:
+        elif move_stopp is None:
             print("WARNUNG: Kein MOVE-Nachweis. Verschieben gesperrt. Selbsttest nur nach Freigabe.")
+        else:
+            print("WARNUNG: MOVE-Nachweis derzeit nicht nutzbar. Verschieben gesperrt. Grund am Ende.")
         print(f"Anmeldung in Ordnung. Zugang: {ZUGANG_ART}. {len(o)} Ordner:")
         for name in sorted(o, key=str.casefold):
             if b"\\noselect" in o[name][1]:
@@ -3281,6 +3340,8 @@ def cmd_verbindung(a, z):
         bereit = ZIEL in o and has_move
         print("Schreibsimulation: " + ("Voraussetzungen erfüllt." if bereit else "Voraussetzungen fehlen.")
               + " Nur lesend geprüft. Schreibrechte bleiben ungetestet.")
+        if move_stopp is not None:
+            raise move_stopp
 
 
 def _kopfzeilen(roh):
@@ -4718,7 +4779,7 @@ def ziel_anlegen(c, o):
 
 # ---------- Einrichtung ----------
 _EINRICHTUNG_SCHLUESSEL = ("konto", "name", "sortieren", "aussortieren", "zielordner", "themenordner",
-                           "immer_behalten", "dropbox_ausschluss")
+                           "themenordner_erweitern", "immer_behalten", "dropbox_ausschluss")
 
 
 def _einstellungen_datei(z):
@@ -4746,6 +4807,7 @@ def _wirksame_einstellungen(datei):
         "testordner": testordner(),
         "fruehere_zielordner": list(FRUEHERE_ZIEL),
         "themenordner": list(THEMENORDNER),
+        "themenordner_erweitern": datei.get("themenordner_erweitern", "nein"),
         "immer_behalten": list(datei.get("immer_behalten", IMMER_BEHALTEN_STANDARD)),
         "dropbox_ausschluss": [list(x) for x in _DROPBOX.exclude],
     }
@@ -4780,8 +4842,13 @@ def _einrichtung_fragen(move_nachweis):
          "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": True,
          "frage": "In welche Themenordner darf ich behaltene Mails einsortieren? Den Ordner wähle ich je Mail nach "
                   "dem Inhalt, im Zweifel bleibt sie im Posteingang. Unterordner als Pfad, z. B. "
-                  "Finanzen/Rechnungen. Fehlende Ordner lege ich beim ersten Gebrauch an, fehlende Unterordner erst "
-                  "nach deinem Ja. Leer lassen, wenn behaltene Mails immer liegen bleiben sollen."},
+                  "Finanzen/Rechnungen. Fehlende Ordner und Unterordner lege ich beim ersten Gebrauch an. "
+                  "Leer lassen, wenn behaltene Mails immer liegen bleiben sollen."},
+        {"schluessel": "themenordner_erweitern", "typ": "auswahl", "optionen": ["nein", "ja"], "standard": "nein",
+         "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": True,
+         "frage": "Darf ich selbst neue Haupt- und Unterordner in diese Liste aufnehmen, wenn kein vorhandener passt? "
+                  f"Höchstens {MAX_THEMEN} insgesamt. Ich nenne dir jeden neuen. Entfernen, umbenennen oder löschen "
+                  "werde ich keinen."},
         {"schluessel": "immer_behalten", "typ": "liste", "standard": list(IMMER_BEHALTEN_STANDARD),
          "frage": "Welche Absender sollen nie aussortiert werden? Teile der Absenderdomain, z. B. finanzamt "
                   "oder der Name deiner Bank."},
@@ -4827,7 +4894,7 @@ def cmd_einrichten(a, z):
         raise Stopp("konto muss eine Mailadresse sein.")
     if "name" in neu and (not isinstance(neu["name"], str) or not neu["name"].strip() or len(neu["name"]) > 60):
         raise Stopp("name muss ein kurzer Text sein.")
-    zusammen = {**datei, **neu}
+    vorher, zusammen = THEMENORDNER, {**datei, **neu}
     neues_ziel = zielname_pruefen(zusammen["zielordner"]) if "zielordner" in zusammen else ZIEL_STANDARD
     with sperre(z):
         if "umzug" in lade(z / "MoveNachweis.json", {}):
@@ -4847,6 +4914,10 @@ def cmd_einrichten(a, z):
         einstellungen_anwenden(zusammen)  # prüft alle Werte; bei Fehler wird nichts geschrieben
         schreibe(pfad, zusammen)
     print("Einstellungen gespeichert.")
+    entfallen = [n for n in vorher if n not in THEMENORDNER]
+    if entfallen:
+        print("Hinweis: Nicht mehr in themenordner: " + ", ".join(f"„{n}“" for n in entfallen)
+              + ". Die Ordner und ihre Mails bleiben im Postfach.")
     if move_nachweis and zusammen.get("testordner") and zusammen["testordner"] != ZIEL:
         print(f"Hinweis: Die Testmail liegt noch in „{zusammen['testordner']}“. Diesen Ordner nicht löschen. "
               "Mit zielordner --umziehen nehme ich sie in den neuen Zielordner mit.")
@@ -4901,6 +4972,37 @@ def _umzug_abschliessen(z, pfad, d, neue_uid):
           f"„{u['von']}“ wird für die Testmail nicht mehr gebraucht.")
 
 
+def _testordner_verloren(c, o, d):
+    """Den Ordner mit der Testmail gibt es nicht mehr, oder er wurde durch einen anderen gleichen Namens ersetzt."""
+    t = testordner()
+    return t not in o or b"\\noselect" in o[t][1] or oeffne(c, o, t) != _standort(d)["ordner_val"]
+
+
+def _testmail_wiederfinden(c, o, z, pfad, d, digest):
+    """Testordner verschwunden: Testmail lesend in allen Ordnern suchen. Liegt sie genau einmal vor, und zwar im
+    Zielordner, gilt der Nachweis dort weiter. Bewegt nie eine Mail."""
+    if ZIEL not in o:
+        raise Stopp(f"Zielordner „{ZIEL}“ fehlt. Erst zielordner --anlegen oder einen vorhandenen Ordner einstellen.")
+    betreff = _TESTMAIL_MERKMALE[1][1].decode()
+    namen = [n for n in sorted(o, key=str.casefold) if not o[n][1] & {b"\\noselect", b"\\nonexistent"}]
+    orte = {n: ort for n, ort in _testmail_orte(c, o, namen, digest).items() if ort[1]}
+    if not orte:
+        raise Stopp(f"„{testordner()}“ mit der Testmail ist verschwunden, und sie liegt in keinem anderen Ordner. "
+                    "Nichts geändert. Nur nach dem Ja des Nutzers: move-test --ersetzen --ausfuehren.")
+    if sum(len(u) for _, u in orte.values()) > 1:
+        raise Stopp("Testmail nicht eindeutig, sie liegt mehrfach vor: " + ", ".join(f"„{n}“" for n in orte)
+                    + ". Nichts geändert.")
+    (name, (val, (uid,))), = orte.items()
+    if name != ZIEL:
+        raise Stopp(f"Die Testmail (Betreff „{betreff}“) liegt jetzt in „{name}“. Nichts geändert. Der Nutzer legt "
+                    f"sie in „{ZIEL}“, danach denselben Befehl wiederholen.")
+    st = _standort(d)
+    print(f"Testmail in „{ZIEL}“ wiedergefunden. Keine Mail bewegt.")
+    d["umzug"] = {"phase": "vor_move", "von": testordner(), "nach": ZIEL, "von_val": st["ordner_val"], "nach_val": val,
+                  "uid": st["uid"], "neue_bindung": _bindung(c, ZIEL), "zeit_utc": jetzt()}
+    _umzug_abschliessen(z, pfad, d, uid)
+
+
 def _testmail_umziehen(c, o, z):
     pfad = z / "MoveNachweis.json"
     d = _move_protokoll(c, umzug=True)
@@ -4914,7 +5016,7 @@ def _testmail_umziehen(c, o, z):
             # Auch hier zuerst lesend bestätigen, dass die Testmail an der gemerkten Stelle liegt.
             funde = _testmail_orte(c, o, (u["von"], u["nach"]), digest)
             von, nach = funde[u["von"]], funde[u["nach"]]
-            if nach != (u["nach_val"], [u["neue_uid"]]) or (von is not None and von[1]):
+            if nach != (u["nach_val"], [u["neue_uid"]]) or (u["von"] != u["nach"] and von is not None and von[1]):
                 raise Stopp("Testmail nach abgebrochenem Umzug nicht an der erwarteten Stelle. "
                             "Ordner prüfen. Nichts geändert.")
             return _umzug_abschliessen(z, pfad, d, u["neue_uid"])
@@ -4929,6 +5031,10 @@ def _testmail_umziehen(c, o, z):
             return _umzug_abschliessen(z, pfad, d, nach[1][0])
         raise Stopp("Testmail nach abgebrochenem Umzug nicht eindeutig. Beide Ordner prüfen. Nichts verschoben.")
     alt, neu = testordner(), ZIEL
+    if _testordner_verloren(c, o, d):
+        if _offene_vorgaenge(z):
+            raise Stopp("Offene Vormerkungen, Freigaben oder Transfers. Erst abschließen. Nichts geändert.")
+        return _testmail_wiederfinden(c, o, z, pfad, d, digest)
     if alt == neu:
         print(f"Die Testmail liegt bereits im Zielordner „{neu}“. Nichts zu tun.")
         return
@@ -5306,8 +5412,7 @@ def _fehlende_stufen(o, name):
 
 
 def _pfad_anlegen(c, o, name):
-    """Fehlenden Unterordner samt Oberordnern anlegen, von oben nach unten. Nur nach themenordner --bestaetigen."""
-    trenner, = o.trenner
+    """Fehlenden Ordner samt Oberordnern anlegen, von oben nach unten. Ob er angelegt werden darf, prüft der Aufrufer."""
     for stufe in _fehlende_stufen(o, name):
         *oben, letzter = stufe.split(PFAD)
         roh = utf7_schreiben(letzter)
@@ -5315,6 +5420,7 @@ def _pfad_anlegen(c, o, name):
             ober = _finde_stufe(o, oben)
             if b"\\noinferiors" in o[ober][1]:
                 raise Stopp(f"„{ober}“ erlaubt keine Unterordner. „{stufe}“ nicht angelegt.")
+            trenner, = o.trenner
             roh = o[ober][0] + trenner.encode("ascii") + roh
         ok(c.create(zitat(roh)), f"Ordner {stufe} anlegen")
         o = ordnerliste(c)
@@ -5324,14 +5430,30 @@ def _pfad_anlegen(c, o, name):
     return o
 
 
-def _pruefe_pfade(o, namen, kennungen):
-    """Stoppt, wenn ein Unterordner fehlt. Vor jeder Bewegung und bevor ein einfacher Ordner angelegt wird."""
-    fehlt = [n for n in dict.fromkeys(namen) if PFAD in n and _finde_thema(o, n) is None]
-    if fehlt:
-        raise Stopp("Themenordner fehlt im Postfach: "
-                    + ", ".join(f"„{n}“" + (" (war schon in Gebrauch)" if n in kennungen else "") for n in fehlt)
-                    + ". sortieren legt keine Unterordner an. Nichts verschoben. "
-                      "Nach dem Ja des Nutzers mit themenordner --bestaetigen anlegen.")
+def _benutzt_und_weg(o, name, kennungen):
+    """Name eines schon benutzten Ordners, der auf dem Weg zu „name“ fehlt, oder None.
+
+    Dann wurde er umbenannt, verschoben oder gelöscht. Ihn stillschweigend neu anzulegen, ergäbe einen zweiten."""
+    for stufe in _fehlende_stufen(o, name):
+        for k in kennungen:
+            if (k + PFAD).casefold().startswith((stufe + PFAD).casefold()):
+                return k
+    return None
+
+
+def _pruefe_themen(o, namen, kennungen):
+    """Stoppt vor dem ersten Anlegen und vor jeder Bewegung, wenn ein gebrauchter Ordner nicht nutzbar ist.
+    Rückgabe: die Namen, die es im Postfach schon gibt."""
+    da = set()
+    for n in dict.fromkeys(namen):
+        if _finde_thema(o, n) is not None:
+            da.add(n)
+        elif (weg := _benutzt_und_weg(o, n, kennungen)) is not None:
+            raise Stopp(f"Themenordner „{weg}“ fehlt, war schon in Gebrauch. Wurde er umbenannt, verschoben oder "
+                        "gelöscht? Nichts verschoben und nichts angelegt. Den Nutzer fragen. Liegt er jetzt woanders, "
+                        "den neuen Pfad in themenordner eintragen und vormerken anpassen. Sonst mit "
+                        f"themenordner --bestaetigen „{n}“ neu anlegen.")
+    return da
 
 
 def _themen_kennungen(z):
@@ -5343,22 +5465,20 @@ def _themen_kennungen_speichern(z, kennungen):
     schreibe(z / "ThemenKennungen.json", {"konto_hash": _konto_hash(), "ordner": kennungen})
 
 
-def _thema_bereit(c, o, z, name):
-    """(Ordnerliste, Servername, UIDVALIDITY). Legt einen noch nie benutzten einfachen Ordner an, nie einen
-    Unterordner. Stoppt, wenn ein benutzter fehlt oder ersetzt wurde. Der Ordner ist danach lesend geöffnet."""
+def _thema_bereit(c, o, z, name, anlegen=True):
+    """(Ordnerliste, Servername, UIDVALIDITY). Legt einen noch nie benutzten Ordner samt Oberordnern an. Stoppt,
+    wenn ein benutzter fehlt oder ersetzt wurde. Der Ordner ist danach lesend geöffnet."""
     kennungen = _themen_kennungen(z)
-    _pruefe_pfade(o, [name], kennungen)
     real = _finde_thema(o, name)
     if real is None:
-        if name in kennungen:
-            raise Stopp(f"Themenordner „{name}“ fehlt. Wurde er umbenannt oder gelöscht? Nichts dorthin verschoben. "
-                        "Prüfen und mit themenordner --bestaetigen bestätigen.")
-        ok(c.create(zitat(utf7_schreiben(name))), f"Ordner {name} anlegen")
-        o = ordnerliste(c)
+        _pruefe_themen(o, [name], kennungen)
+        if not anlegen:
+            raise Stopp(f"Themenordner „{name}“ ist während des Laufs verschwunden. Nichts verschoben. "
+                        "Später erneut versuchen.")
+        o = _pfad_anlegen(c, o, name)
         real = _finde_thema(o, name)
         if real is None:
-            raise Stopp(f"Ordner „{name}“ angelegt, aber nicht in der Ordnerliste. Nichts verschoben.")
-        print(f"Themenordner „{name}“ angelegt.")
+            raise Stopp(f"Ordner „{name}“ fehlt gleich nach dem Anlegen. Nichts verschoben.")
     val = oeffne(c, o, real)
     if name not in kennungen:
         _themen_kennungen_speichern(z, {**kennungen, name: val})
@@ -5504,6 +5624,10 @@ def cmd_sortieren(a, z):
             for _, v in offen:
                 zeile(v)
             print(f"{len(offen)} Mail(s) würden einsortiert." if offen or begonnen else "Nichts einzusortieren.")
+            neu = [n for n in dict.fromkeys(v["zielordner"] for _, v in offen) if n not in _themen_kennungen(z)]
+            if neu:
+                print("Noch nicht benutzt: " + ", ".join(f"„{n}“" for n in neu)
+                      + ". Was davon im Postfach fehlt, legt sortieren --ausfuehren an.")
             return 0
         if SORTIEREN != "automatisch" and not (SORTIEREN == "vorschlagen" and auswahl is not None):
             offen = []  # Nur ein bereits begonnener Transfer darf noch geklärt werden.
@@ -5576,13 +5700,13 @@ def cmd_sortieren(a, z):
                 print(f"{_GRENZE_ERREICHT} {len(offen)} offen.")
                 return 1 if fehler else 0
             frist_erreicht = False
-            _pruefe_pfade(o, [v["zielordner"] for _, v in offen], _themen_kennungen(z))
-            # Alle Zielordner prüfen, bevor die erste Mail bewegt wird.
+            # Alle Zielordner prüfen und anlegen, bevor die erste Mail bewegt wird.
+            da = _pruefe_themen(o, [v["zielordner"] for _, v in offen], _themen_kennungen(z))
             for name in dict.fromkeys(v["zielordner"] for _, v in offen[:frei]):
                 if _frist_abgelaufen(c):
                     frist_erreicht = True
                     break
-                o, _, _ = _thema_bereit(c, o, z, name)
+                o, _, _ = _thema_bereit(c, o, z, name, anlegen=name not in da)
             rest = len(offen)
             if not frist_erreicht:
                 for k, v in offen:
@@ -5664,22 +5788,46 @@ def _thema_stand(c, o, name, kennungen):
     except Stopp as ex:
         return f"NICHT NUTZBAR. {ex}", False
     if real is None:
-        stand = "FEHLT, war schon in Gebrauch" if name in kennungen else "fehlt, wird bei Bedarf angelegt"
-        if PFAD in name:
-            stand = "FEHLT, war schon in Gebrauch" if name in kennungen else "fehlt"
-            stand += ", wird erst mit themenordner --bestaetigen angelegt"
-            ober = _fehlende_stufen(o, name)[:-1]
-            if ober:
-                stand += " (samt " + ", ".join(f"„{x}“" for x in ober) + ")"
-        return stand, True
+        weg = _benutzt_und_weg(o, name, kennungen)
+        if weg is not None:
+            return "FEHLT, war schon in Gebrauch" if weg == name else f"FEHLT, „{weg}“ war schon in Gebrauch", True
+        ober = _fehlende_stufen(o, name)[:-1]
+        return "fehlt, wird bei Bedarf angelegt" + (" (samt " + ", ".join(f"„{x}“" for x in ober) + ")" if ober else ""), True
     if name not in kennungen:
         return "vorhanden, noch nicht benutzt", True
     return "in Ordnung" if oeffne(c, o, real) == kennungen[name] else "ERSETZT", True
 
 
+def _thema_aufnehmen(z, name):
+    """Genau einen Eintrag in themenordner ergänzen. Andere Einträge und Einstellungen bleiben, wie sie sind."""
+    name = unicodedata.normalize("NFC", name)
+    with sperre(z):
+        pfad, datei = _einstellungen_datei(z)  # unter der Sperre neu lesen
+        if datei.get("themenordner_erweitern") != "ja":
+            raise Stopp("Der Nutzer hat nicht erlaubt, die Liste selbst zu erweitern (Einstellung "
+                        "themenordner_erweitern). Ihn fragen und die Antwort mit einrichten --speichern festhalten. "
+                        "Nichts geändert.")
+        liste = list(datei.get("themenordner", []))
+        for alt in liste:
+            if unicodedata.normalize("NFC", alt).casefold() == name.casefold():
+                print(f"„{alt}“ steht schon in themenordner. Genau diese Schreibweise verwenden. Nichts geändert.")
+                return 0
+        if len(liste) >= MAX_THEMEN:
+            raise Stopp(f"themenordner enthält schon {MAX_THEMEN} Ordner, mehr sind nicht möglich. Einen vorhandenen "
+                        "verwenden oder den Nutzer fragen, welcher Eintrag entfallen kann. Nichts geändert.")
+        neu = {**datei, "themenordner": [*liste, name]}
+        einstellungen_anwenden(neu)  # prüft alle Werte; bei Fehler wird nichts geschrieben
+        schreibe(pfad, neu)
+    print(f"„{name}“ in themenordner aufgenommen, {len(liste) + 1} von höchstens {MAX_THEMEN}. Im Postfach ist noch "
+          "nichts geändert. Fehlt der Ordner dort, legt ihn sortieren beim ersten Gebrauch an.")
+    return 0
+
+
 def cmd_themenordner(a, z):
     """Erlaubte Themenordner und ihr Stand auf dem Server. Bewegt nichts. Legt nur mit --bestaetigen an, und nur
-    einen fehlenden Unterordner samt Oberordnern."""
+    einen fehlenden Unterordner samt Oberordnern. --aufnehmen ergänzt die Einstellung, ohne Anmeldung."""
+    if a.aufnehmen is not None:
+        return _thema_aufnehmen(z, a.aufnehmen)
     if a.bestaetigen is not None and _erlaubtes_thema(a.bestaetigen) is None:
         raise Stopp("Dieser Ordner steht nicht in der Einstellung themenordner.")
     if not THEMENORDNER:
@@ -5692,10 +5840,10 @@ def cmd_themenordner(a, z):
                 raise Stopp("Begonnene Einsortierung ungeklärt. Erst sortieren --ausfuehren.")
             name = _erlaubtes_thema(a.bestaetigen)
             real = _finde_thema(o, name)
-            if real is None and PFAD in name:
+            kennungen.pop(name, None)
+            if real is None and (PFAD in name or _benutzt_und_weg(o, name, kennungen) is not None):
                 o = _pfad_anlegen(c, o, name)
                 real = _finde_thema(o, name)
-            kennungen.pop(name, None)
             if real is not None:
                 kennungen[name] = oeffne(c, o, real)
             _themen_kennungen_speichern(z, kennungen)
@@ -6721,6 +6869,8 @@ def main(argv=None):
     x.add_argument("--ausfuehren", action="store_true", help="Test nach Freigabe wirklich ausführen")
     x.add_argument("--fortsetzen", action="store_true",
                    help="Nur vorhandene Testmail prüfen. Ohne --ausfuehren rein lesend. Nie ein neues APPEND.")
+    x.add_argument("--ersetzen", action="store_true",
+                   help="Neuer Test im Zielordner, wenn der alte Ordner und die Testmail nachweislich weg sind.")
     s.add_parser("verbindung")
     x = s.add_parser("zugang", help="Hochgeladene Zugangsdatei (ZIP oder JSON) übernehmen")
     x.add_argument("--einlesen", metavar="DATEI", required=True)
@@ -6749,7 +6899,8 @@ def main(argv=None):
     x.add_argument("--ausfuehren", action="store_true")
     x.add_argument("--nur-instanz", metavar="ID", action="append", help="Nur die exakt angegebene instanz_id einsortieren")
     x = s.add_parser("vormerken"); x.add_argument("--datei", required=True)
-    x = s.add_parser("themenordner"); x.add_argument("--bestaetigen", metavar="ORDNER")
+    x = s.add_parser("themenordner").add_mutually_exclusive_group()
+    x.add_argument("--bestaetigen", metavar="ORDNER"); x.add_argument("--aufnehmen", metavar="ORDNER")
     x = s.add_parser("zurueckholen"); x.add_argument("--ordner"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x = s.add_parser("retten"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x = s.add_parser("klaeren", help="Abgebrochene Bewegungen nur lesend prüfen und abschließen. Bewegt nichts.")

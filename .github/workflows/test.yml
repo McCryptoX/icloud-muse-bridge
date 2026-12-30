@@ -7,6 +7,9 @@ jobs:
   mail:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
     defaults:
       run:
         working-directory: mail
@@ -16,7 +19,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
       - run: python -B icloud_mail.py --version
       - run: python -B icloud_mail.py --vorab
       - run: python -B -X warn_default_encoding -W error::EncodingWarning -m unittest -q

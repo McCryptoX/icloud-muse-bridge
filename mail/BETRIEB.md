@@ -1,4 +1,19 @@
-# Mailbetrieb · 2026-12-30.29
+# Mailbetrieb · 2026-12-30.30
+
+`python3.12` steht in dieser Anleitung für das Python, mit dem Mail läuft. Getestet sind 3.12 und 3.13.
+
+## Ein Lauf im Überblick
+
+| Schritt | Befehl | Ergebnis |
+| --- | --- | --- |
+| 1 | `pruefen` | Liest neue Mails und schreibt `zustand/Pruefliste.json`. Ändert im Postfach nichts. |
+| 2 | `lesen --ordner O --uid N` | Zeigt den Text einer Mail, wenn Absender und Betreff nicht reichen. |
+| 3 | `entscheiden --datei D` | Übernimmt je Mail `behalten` oder `aussortieren`, auf Wunsch mit Themenordner. Verschiebt nichts. |
+| 4 | `verschieben --ausfuehren` | Bewegt aussortierte Mails in den Zielordner. |
+| 5 | `anhaenge`, `anhang-fertig` | Legt Anhänge behaltener Mails bereit und hält das Ergebnis fest. |
+| 6 | `sortieren --ausfuehren` | Bewegt behaltene Mails in ihre Themenordner. |
+
+Schritt 4 und 6 hängen von der Einstellung `sortieren` ab. Ohne `--ausfuehren` zeigen beide nur eine Vorschau. Alle Befehle stehen am Anfang von `icloud_mail.py`.
 
 ## Persönliche Einstellungen
 
@@ -12,8 +27,9 @@ Konto, Anzeigename, Schutzlisten und das Verhalten beim Aussortieren stehen nich
 | `dropbox_ausschluss` | Dropbox-Ordner (als Pfadlisten), in die nie abgelegt wird, z. B. `[["archiv", "sicherungen"]]`. Groß- und Kleinschreibung und die Unicode-Schreibweise zählen wie beim Bestand nicht (`Straße` sperrt auch `STRASSE`). Standard: keine. |
 | `sortieren` | `aus` (nur lesen und berichten), `vorschlagen` (Vorschläge vormerken, Verschieben nur einzeln mit `--nur-instanz` nach Freigabe) oder `automatisch` (vorgemerkte Mails im Lauf verschieben). Fehlt der Schlüssel, gilt `automatisch` wie in früheren Fassungen. |
 | `aussortieren` | Arten, die aussortiert werden dürfen: `werbung`, `newsletter`, `umfrage`, `gewinnspiel`, `social`, `spam`, `code`, `sonstiges`. Rechnungen, Verträge, Behördenpost und andere Behalten-Arten sind nie wählbar. Fehlt der Schlüssel, sind alle wählbaren Arten erlaubt. |
-| `zielordner` | Ordner für aussortierte Post, Standard `Gefiltert`. Nur ein Ordner auf oberster Ebene, 1–64 Zeichen aus Buchstaben (auch Umlaute), Ziffern, Leerzeichen, `-` und `_`. Systemordner sind gesperrt. Jederzeit änderbar, solange nichts vorgemerkt ist (siehe unten). |
-| `themenordner` | Liste der Ordner, in die behaltene Mails einsortiert werden dürfen (siehe „Themenordner“). Standard: leer, behaltene Mails bleiben liegen. Auch Unterordner als Pfad mit `/`, z. B. `Finanzen/Rechnungen`, höchstens 8 Ebenen. Je Ebene Regeln wie bei `zielordner`, zusätzlich ist `&` erlaubt. Systemordner sind auf oberster Ebene gesperrt, `Zugangsdaten` auf jeder. Höchstens 50, jeder nur einmal und immer in derselben Schreibweise, nicht zugleich aktueller oder früherer Zielordner und nicht darunter. |
+| `zielordner` | Ordner für aussortierte Post, frei wählbar, Standard `Gefiltert`. Auch ein vorhandener Ordner geht, etwa `Zu prüfen (Löschen?)`. Nur auf oberster Ebene, Zeichen wie bei `themenordner`. Systemordner sind gesperrt. Jederzeit änderbar, solange nichts vorgemerkt ist (siehe unten). |
+| `themenordner` | Liste der Ordner, in die behaltene Mails einsortiert werden dürfen (siehe „Themenordner“). Standard: leer, behaltene Mails bleiben liegen. Auch Unterordner als Pfad mit `/`, z. B. `Finanzen/Rechnungen`, höchstens 8 Ebenen. Je Ebene 1–64 Zeichen aus Buchstaben (auch Umlaute), Ziffern, Leerzeichen und `- _ & ? ! ( ) [ ] . , + '`, kein Punkt am Anfang, kein Leerzeichen am Rand. Systemordner sind auf oberster Ebene gesperrt, `Zugangsdaten` auf jeder. Höchstens 50, jeder nur einmal und immer in derselben Schreibweise, nicht zugleich aktueller oder früherer Zielordner und nicht darunter. |
+| `themenordner_erweitern` | `ja`: Der Assistent darf mit `themenordner --aufnehmen` selbst neue Haupt- und Unterordner in die Liste aufnehmen. Standard: `nein`. |
 | `testordner`, `fruehere_zielordner` | `testordner` trägt `einrichten` ein, wenn der Zielordner nach dem MOVE-Test wechselt; `zielordner --umziehen` entfernt ihn wieder. `fruehere_zielordner` ergänzt `einrichten` bei jedem Wechsel des Zielordners, mit oder ohne MOVE-Nachweis (höchstens 20). Beide nicht von Hand setzen. |
 
 Beim Umstieg von einer Fassung mit fest eingetragenen Werten die bisherigen Werte genau so übernehmen. Der Kontowert fließt in die Bindung offener MOVE-Nachweise ein und muss deshalb unverändert bleiben.
@@ -29,11 +45,20 @@ python3.12 -B icloud_mail.py zielordner [--anlegen] [--umziehen]  # übernehmen,
 ```
 
 - `einrichten --fragen` liefert je Frage `schluessel`, `frage`, `typ`, `optionen`, `standard`, `aktuell` und gegebenenfalls `nur_wenn` und `aenderbar`.
-- `einrichten --speichern` nimmt ein JSON-Objekt mit den beantworteten Schlüsseln. Bestehende Werte bleiben erhalten. Jeder Wert wird geprüft. Bei einem Fehler wird nichts geschrieben.
+- `einrichten --speichern` nimmt ein JSON-Objekt mit den beantworteten Schlüsseln. Bestehende Werte bleiben erhalten. Jeder Wert wird geprüft. Bei einem Fehler wird nichts geschrieben. Eine Liste ersetzt die bisherige ganz. Fallen dabei Themenordner weg, nennt das Programm sie.
 - Den Zielordner ändert `einrichten` nur, wenn keine Vormerkung, Freigabe oder kein Transfer offen ist.
 - **Wechsel nach dem MOVE-Test:** Der Nachweis bleibt an den Ordner gebunden, in dem die Testmail liegt. `einrichten` trägt ihn als `testordner` ein, den bisherigen Zielordner zusätzlich unter `fruehere_zielordner`. Es gibt keinen neuen Test und keine zweite Testmail.
 - **Testmail mitnehmen:** `zielordner --umziehen` verschiebt die Testmail per UID MOVE in den aktuellen Zielordner (`--anlegen` legt ihn vorher an, falls er fehlt). Vorher prüft der Befehl lesend, dass die Testmail genau einmal im bisherigen Ordner liegt und im neuen noch fehlt. Dafür liest er neben der Suche die Köpfe aller Mails beider Ordner, denn ein nachhinkender Suchindex darf keine Kopie verbergen. Sonst stoppt er. Vor dem MOVE wird der Umzug in `MoveNachweis.json` vermerkt. Nach einem Abbruch prüft derselbe Befehl zuerst lesend, wo die Testmail liegt, und schließt ab oder verwirft den Umzug. Abgeschlossen wird nur, wenn die Testmail genau einmal und ohne `\Deleted` oder `\Flagged` im neuen Ordner liegt und im alten fehlt. Ein unklarer Stand stoppt. Bei einem offenen Umzug legt `--anlegen` keinen Ordner an. Bis zum Abschluss sind Verschieben und Einstellungsänderungen gesperrt. Danach wird der frühere Ordner für den Nachweis nicht mehr gebraucht.
 - Solange die Testmail nicht umgezogen ist, muss ihr Ordner bestehen bleiben. Fehlt er oder ändert sich seine UIDVALIDITY, stoppt das Verschieben.
+- **Bisheriger Zielordner umbenannt, gelöscht oder ersetzt:** `verbindung` zeigt die vorhandenen Ordner und endet mit Exit 1. Verschieben und Einsortieren bleiben gesperrt, `pruefen` und `lesen` gehen weiter. So geht es weiter:
+  1. Den Nutzer fragen, welcher Ordner es werden soll, und ihn mit `einrichten --speichern` als `zielordner` eintragen. Offene Vormerkungen zum Aussortieren vorher mit `korrigieren` auf Behalten setzen. Steht der Ordner in `themenordner`, dort zuerst entfernen.
+  2. `zielordner --umziehen`. Fehlt der Ordner der Testmail oder hat er eine andere Kennung, sucht der Befehl sie lesend in allen Ordnern. Das dauert bei großen Postfächern. Liegt sie genau einmal im neuen Zielordner, gilt der Nachweis dort weiter. Es wird keine Mail bewegt.
+  3. Liegt sie in einem anderen Ordner, nennt der Befehl ihn. Der Nutzer legt sie in den Zielordner, dann den Befehl wiederholen. Bei mehreren Treffern stoppt er.
+  4. Ist sie nirgends mehr da, geht nur ein neuer Test, nach dem Ja des Nutzers: `move-test --ersetzen --ausfuehren`. Er sucht vorher selbst noch einmal in allen Ordnern und hebt den alten Nachweis als `MoveNachweis.alt.json` auf. Solange der alte Ordner mit seiner Kennung besteht, lehnt er ab.
+- **Zurück auf 2026-12-30.29 oder älter:** Diese Fassungen erlauben im Zielordner nur Buchstaben, Ziffern, Leerzeichen, `-` und `_`. Enthält er oder ein früherer andere Zeichen, stoppt dort jeder Mailbefehl. Deshalb vor dem Zurücksetzen, noch mit der neuen Fassung und nach dem Ja des Nutzers:
+  1. Mit `einrichten --speichern` einen Zielordner mit erlaubtem Namen eintragen, etwa `Gefiltert`.
+  2. `zielordner --anlegen --umziehen` nimmt die Testmail mit.
+  3. In `zustand/einstellungen.json` die Namen mit anderen Zeichen aus `fruehere_zielordner` streichen, Rechte 600 beibehalten. Das ist die einzige Ausnahme von „nicht von Hand setzen“. Die Mails bleiben in ihrem Ordner, `zurueckholen` erreicht ihn danach aber nicht mehr.
 - Bereits aussortierte Mails bleiben im früheren Ordner. `einrichten` merkt ihn sich bei jedem Wechsel unter `fruehere_zielordner`, mit oder ohne MOVE-Nachweis. `zurueckholen --ordner NAME --uid N` holt sie von dort zurück, zugelassen sind nur der aktuelle und frühere Zielordner, nie ein Systemordner. Die Testmail selbst ist für `zurueckholen` gesperrt: an jeder Stelle, die der Nachweis kennt (auch während eines offenen Tests oder Umzugs), und an ihrem Inhalt, auch mit neuer UID. Eine Freigabe gilt nur für den Ordner, für den sie erstellt wurde.
 - Die Abmelde-Überwachung schaut auch in frühere Zielordner.
 - `zielordner` übernimmt einen vorhandenen Ordner und merkt sich seine UIDVALIDITY in `zustand/Zielordner.json`. Fehlt er, legt ihn erst `--anlegen` an, mit IMAP CREATE und Kontrolle über die Ordnerliste. Systemordner und eine abweichende Groß- und Kleinschreibung sperren. Außer der Testmail bei `--umziehen` wird nie eine Mail bewegt.
@@ -51,7 +76,8 @@ python3.12 -B icloud_mail.py themenordner                     # erlaubte Ordner 
 python3.12 -B icloud_mail.py sortieren                        # Vorschau, ohne Anmeldung
 python3.12 -B icloud_mail.py sortieren --ausfuehren           # vorgemerkte Mails einsortieren
 python3.12 -B icloud_mail.py vormerken --datei V.json         # für schon behaltene Mails nachtragen
-python3.12 -B icloud_mail.py themenordner --bestaetigen NAME  # ersetzten oder entfernten Ordner bestätigen, fehlenden Unterordner anlegen
+python3.12 -B icloud_mail.py themenordner --aufnehmen NAME    # neuen Ordner in die Liste aufnehmen, nur mit themenordner_erweitern: ja
+python3.12 -B icloud_mail.py themenordner --bestaetigen NAME  # ersetzten oder entfernten Ordner nach dem Ja des Nutzers bestätigen
 ```
 
 Entscheidung mit Themenordner:
@@ -64,7 +90,12 @@ Entscheidung mit Themenordner:
 - `zielordner` ist nur bei `behalten` erlaubt. Ein Ordner außerhalb der Liste oder ein `zielordner` bei `aussortieren` lehnt diese Entscheidung ganz ab (Exit 1), die übrigen der Datei gelten. Fehlt das Feld bei einer erneuten Entscheidung, bleibt eine frühere Vormerkung. `null` hebt sie auf.
 - `vormerken` nimmt eine Liste aus `instanz_id` (aus `Verlauf.json`) und `zielordner`. `null` hebt die Vormerkung auf. Stimmt ein Eintrag nicht, wird nichts übernommen.
 - Die Einstellung `sortieren` gilt auch hier. `aus`: kein Einsortieren. `vorschlagen`: nur einzeln mit `sortieren --nur-instanz ID --ausfuehren` nach Freigabe. `automatisch`: im Lauf.
-- Fehlt ein Themenordner auf oberster Ebene, legt ihn `sortieren --ausfuehren` beim ersten Gebrauch an und merkt sich seine UIDVALIDITY in `zustand/ThemenKennungen.json`. Fehlt ein schon benutzter Ordner später oder hat er eine andere Kennung, stoppt der Befehl vor der ersten Bewegung. Nach Prüfung durch den Nutzer bestätigt `themenordner --bestaetigen NAME` den Ordner. Fehlt er, legt ihn der nächste Lauf neu an. Für Unterordner gilt der nächste Abschnitt.
+- **Anlegen:** Fehlt ein Ordner aus der Liste, legt ihn `sortieren --ausfuehren` beim ersten Gebrauch an, Unterordner samt Oberordnern. Das geschieht vor der ersten Bewegung. Scheitert es, wird nichts bewegt, und der nächste Lauf legt nur an, was noch fehlt. Die Vorschau meldet sich nicht an und nennt deshalb nur die noch nicht benutzten Ordner. Die UIDVALIDITY steht danach in `zustand/ThemenKennungen.json`.
+- **Benutzter Ordner fehlt oder wurde ersetzt:** Der Lauf stoppt, ohne etwas anzulegen oder zu bewegen, auch wenn nur ein Oberordner betroffen ist. Den Nutzer fragen:
+  - Liegt der Ordner jetzt woanders, in `themenordner` den alten Namen durch den neuen Pfad ersetzen und offene Vormerkungen mit `vormerken` umstellen. Hier nicht `--bestaetigen` verwenden, sonst entsteht der alte Ordner ein zweites Mal.
+  - Soll er neu entstehen oder wurde er bewusst ersetzt, `themenordner --bestaetigen NAME`.
+- **Liste erweitern:** `themenordner --aufnehmen NAME` ergänzt genau einen Eintrag, ohne Anmeldung, und ändert sonst nichts. Vorher mit `themenordner` nachsehen, ob ein vorhandener Ordner passt. Den Namen wählt der Assistent, nie eine Mail. Neue Ordner dem Nutzer nennen. Einträge entfernen und Ordner umbenennen oder löschen bleibt beim Nutzer.
+- **Namen in Befehlen** in einfache Anführungszeichen setzen, etwa `'Finanzen/Rechnungen (privat)'`. Die Shell deutet `?`, `!`, `&` und Klammern sonst selbst. Enthält der Name einen Apostroph, doppelte verwenden.
 - Mails mit `\Flagged` oder `\Deleted` bleiben liegen und werden beim nächsten Lauf erneut geprüft. Auffällige Mails dürfen einsortiert werden, ihre Anhänge bleiben gesperrt. Nicht lesbare Mails (`nicht_lesbar`) bleiben liegen.
 - **Höchstgrenze:** `verschieben` und `sortieren` bewegen zusammen höchstens 20 Mails je Lauf. Ein Lauf beginnt mit `pruefen` (`zustand/Lauf.json`). Weitere Aufrufe ohne neues `pruefen` zählen weiter.
 - **Nach einem Abbruch** klärt `sortieren --ausfuehren` den begonnenen Transfer zuerst und nur lesend. Liegt die Mail nur noch im Themenordner, gilt sie als einsortiert. Liegt sie nur in der Quelle, fand der MOVE nicht statt und sie bleibt vorgemerkt. Alles andere bleibt `in_arbeit`, sperrt auch `verschieben` und wird mit `klaeren` abgeschlossen (siehe „Nach einem Abbruch“). Kein MOVE wird blind wiederholt.
@@ -76,15 +107,14 @@ Ein Pfad wie `Finanzen/Rechnungen` in `themenordner` erlaubt genau diesen Untero
 
 - **Trennzeichen:** In Einstellungen und Entscheidungen immer `/`. Welches Zeichen das Postfach verwendet, liest das Programm aus der Ordnerliste des Servers und setzt den Pfad damit um. Kennt der Server keine Unterordner oder nennt er verschiedene Trennzeichen, stoppen Pfade mit einer Meldung.
 - **Name mit Trennzeichen:** Enthält ein Ordnername selbst das Trennzeichen, wird er nicht unterstützt und gemeldet. Das gilt auch für Ordner auf oberster Ebene. Ein Ordner, der nur so aussieht wie der eingestellte, etwa durch einen fehlerhaft kodierten Namen, ist nie Ziel.
-- **Anlegen nur nach dem Ja des Nutzers:** `sortieren` legt nie einen Unterordner an. Fehlt einer, den eine vorgemerkte Mail braucht, stoppt es vor der ersten Bewegung und nennt ihn. Auch die übrigen Mails warten dann. `themenordner --bestaetigen Finanzen/Rechnungen` legt ihn samt fehlenden Oberordnern an und bewegt nichts. Bricht das Anlegen ab, denselben Befehl wiederholen. Soll der Ordner nicht angelegt werden, die Vormerkung mit `vormerken` ändern oder aufheben.
 - **Kennung:** Gemerkt wird die UIDVALIDITY je vollständigem Pfad. `Finanzen/Belege` und `Reisen/Belege` sind getrennt.
 - **Schutz:** Ordner unter einem Systemordner, reine Behälter ohne Mails und `Zugangsdaten` auf jeder Ebene sind nie Ziel. Themenordner und ihre Unterordner sind nie Quelle.
-- **Übersicht:** `themenordner` zeigt je Pfad `vorhanden`, `in Ordnung`, `ERSETZT`, `fehlt` (mit den Oberordnern, die auch angelegt würden) oder `NICHT NUTZBAR` mit Grund. Bei `NICHT NUTZBAR` endet der Befehl mit Exit 1.
-- **Vor einem Zurücksetzen** auf Mail 2026-12-30.28 oder älter die Pfade aus `themenordner` entfernen. Ältere Fassungen lehnen die Einstellungen sonst ab, bis `einrichten --speichern` sie ohne Pfade neu schreibt.
+- **Übersicht:** `themenordner` zeigt je Ordner `vorhanden`, `in Ordnung`, `ERSETZT`, `fehlt` (mit den Oberordnern, die auch angelegt würden), `FEHLT` (er oder ein Ordner darüber oder darunter war schon in Gebrauch) oder `NICHT NUTZBAR` mit Grund. Bei `NICHT NUTZBAR` endet der Befehl mit Exit 1.
+- **Vor einem Zurücksetzen** auf Mail 2026-12-30.28 oder älter die Pfade aus `themenordner` entfernen. Vor einem Zurücksetzen auf 2026-12-30.29 die Themenordner mit `? ! ( ) [ ] . , + '` entfernen. Ältere Fassungen lehnen die Einstellungen sonst ab, bis `einrichten --speichern` sie ohne diese Einträge neu schreibt. Für den Zielordner gilt der eigene Ablauf unter „Zurück auf 2026-12-30.29“.
 
 ## Offline aktualisieren
 
-Das Paket braucht Python 3.12 mit Zeitzonendaten für Europe/Berlin. Die Programme, Headerbeispiele, Tests und Betriebsanleitung gemeinsam aktualisieren. Den privaten Zustand einschließlich der Einstellungen und Journale erhalten.
+Das Paket braucht Python 3.12 oder 3.13 mit Zeitzonendaten für Europe/Berlin. Die Programme, Headerbeispiele, Tests und Betriebsanleitung gemeinsam aktualisieren. Den privaten Zustand einschließlich der Einstellungen und Journale erhalten.
 
 Updates übernimmt `update/muse_update.py` (siehe `update/BETRIEB.md`). Es fragt vor dem Ersetzen `update-bereit`. Der Befehl liest nur, meldet sich nicht an und legt nichts an. Er sperrt bei einem Transfer oder einer Freigabe in Arbeit oder ungeklärt, bei einer nicht abgeschlossenen MOVE-Probe, bei einem offenen Testmail-Umzug und bei unvollständig gespeicherten Lernregeln (`LernAuftrag.json`, das nächste `entscheiden` holt sie nach). Offene Vormerkungen sperren nicht. Die Laufsperre hält dabei das Update-Programm.
 
@@ -173,7 +203,7 @@ Meldet `verbindung`, `verschieben`, `retten` oder `zurueckholen`, dass in einem 
 
 ## Einzelne Mail
 
-- Einzelne Mail vormerken und gezielt verschieben. Die `instanz_id` aus der aktuellen Prüfliste als ein einziges Argument übergeben. `python3 icloud_mail.py verschieben --nur-instanz "$ID"` zeigt die Vorschau. Die Ausführung mit demselben Parameter und `--ausfuehren` setzt eine genehmigte, noch offene Entscheidung voraus. Fehlende oder abweichende IDs und ungeklärte Transfers sperren die Einzelaktion.
+- Einzelne Mail vormerken und gezielt verschieben. Die `instanz_id` aus der aktuellen Prüfliste als ein einziges Argument übergeben. `python3.12 -B icloud_mail.py verschieben --nur-instanz "$ID"` zeigt die Vorschau. Die Ausführung mit demselben Parameter und `--ausfuehren` setzt eine genehmigte, noch offene Entscheidung voraus. Fehlende oder abweichende IDs und ungeklärte Transfers sperren die Einzelaktion.
 - `retten` (Junk → INBOX) und `zurueckholen` (Zielordner → INBOX) funktionieren auch bei bereits oder währenddessen mit `\Flagged` markierten Mails; sie legen markierte Mails nach dem Verschieben in die INBOX nicht zurück.
 - One-Click-Abmeldung (`abmelden --ausfuehren`) nutzt bei gesetztem `https_proxy` / `HTTPS_PROXY` denselben `CONNECT`-Proxy wie IMAP, verbindet den Proxy aber ausschließlich an die geprüfte globale IP (nie an den Hostnamen) und prüft TLS-Zertifikat sowie SNI gegen den Hostnamen. Ohne Proxy erfolgt die Verbindung direkt an die geprüfte IP.
 - Apple-Einzelprüfungen zählen nur in der erkannten zusammenhängenden Zustellkette mit passenden Diensten, Absenderdomain und eindeutig zugeordneter DKIM-Signatur. Die kryptografische Prüfung erfolgt bei iCloud. Das Skript ordnet das berichtete Ergebnis zu. Bei der Relay-Zustellung können X-Felder und `Received-SPF` zwischen den Prüfergebnissen stehen. Diese Felder gelten nie als Echtheitsnachweis. Getrennte DKIM-Ergebnisse müssen bei Erfolg jeweils eindeutig zu verschiedenen Signaturen passen. Ein weiterer Received-Hop beendet die Auswertung. Bei Relay-Adressen darf `header.s` im Apple-Ergebnis unter den bisherigen Voraussetzungen fehlen. Für direkte Mails ist diese Zuordnung im vollständigen Apple-Block möglich, wenn DMARC exakt zur eindeutigen From-Domain passt, SPF besteht und alle DKIM-Ergebnisse erfolgreich und eindeutig sind. SPF passt dabei exakt zur From-Domain, oder es besteht für eine andere Domain (Bounce-Adresse, Weiterleitung) und mindestens ein DKIM-Ergebnis gilt exakt für die From-Domain. Die Signatur darf auch von der passenden übergeordneten Domain stammen. Veröffentlicht die Domain keine DMARC-Regel (`dmarc=none`), gilt die Zuordnung ohne `header.s` bei direkten Mails und bei Relay-Adressen nur, wenn SPF und jedes DKIM-Ergebnis exakt für die Absender- bzw. Ursprungsdomain bestehen. Unterdomains, übergeordnete Domains, Bounce-Domains und Signaturen Dritter reichen dann nicht. Der Signaturanfang muss mindestens acht Zeichen lang sein und genau eine Signatur identifizieren. Das `s=` in der Signatur selbst bleibt Pflicht. Bei widersprüchlichen Angaben, nicht signiertem From oder Mehrdeutigkeit bleibt die Mail auffällig. Für One-Click entsteht durch die neue Zuordnung keine zusätzliche Freigabe.
@@ -267,4 +297,4 @@ Die Bestandsprüfung ist unabhängig von der Bestätigung **nach** einem Upload.
 
 ## Bestätigung der Ablage
 
-- Nach dem Upload die zurückgemeldeten Daten der echten Zieldatei für `anhang-fertig --datei BELEG.json` verwenden. Fehlt der Upload-Hash, nutze für genau einen Beleg ohne Hash `python3 icloud_mail.py anhang-fertig --datei BELEG.json --rueckdownload DOWNLOAD` mit einer frischen, unabhängigen Kopie aus Dropbox. Der Originalanhang ist kein Rückdownload. Größe sowie Datei-ID oder Revision sind auch hier erforderlich.
+- Nach dem Upload die zurückgemeldeten Daten der echten Zieldatei für `anhang-fertig --datei BELEG.json` verwenden. Fehlt der Upload-Hash, nutze für genau einen Beleg ohne Hash `python3.12 -B icloud_mail.py anhang-fertig --datei BELEG.json --rueckdownload DOWNLOAD` mit einer frischen, unabhängigen Kopie aus Dropbox. Der Originalanhang ist kein Rückdownload. Größe sowie Datei-ID oder Revision sind auch hier erforderlich.

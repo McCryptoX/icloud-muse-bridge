@@ -17,8 +17,10 @@ muss eine Teilmenge von "lesen" sein. Ohne Einstellungen sind "zugang",
 trifft man mit "einrichten --fragen" und "einrichten --speichern DATEI".
 
 Zugangsdaten kommen aus zustand/zugang.json (Rechte 600) mit den Schluesseln
-"benutzername" und "app_kennwort_verschluesselt". Das Passwort wird
-nie ausgegeben oder protokolliert.
+"benutzername" und "app_kennwort_verschluesselt". Fehlt die Datei, gelten die
+Umgebungsvariablen ICLOUD_KONTO und ICLOUD_APP_PASSWORT, fuer Assistenten mit
+eigenem Kennwortspeicher. Eine vorhandene Datei hat immer Vorrang. Das
+Passwort wird nie ausgegeben oder protokolliert.
 
 Die Adressen der Kalender werden in zustand/cache.json (Rechte 600, ohne
 Zugangsdaten) bis zu 7 Tage zwischengespeichert und bei Bedarf automatisch
@@ -29,7 +31,7 @@ Ausgabe: immer genau ein JSON-Objekt auf stdout. Im Fehlerfall
   anmeldung      Zugang abgelehnt -> NICHT erneut versuchen, Nutzer informieren
   netzwerk       Verbindung gestoert -> spaeter erneut versuchen
   server         iCloud hat unerwartet geantwortet -> spaeter erneut versuchen
-  konfiguration  Einrichtung fehlerhaft (zugang.json, Kalender, Zeitzone)
+  konfiguration  Einrichtung fehlerhaft (Zugang, Kalender, Zeitzone)
   aufruf         Parameter falsch
   nicht_gefunden Termin mit dieser id existiert (dort) nicht -> neu suchen
   nicht_erlaubt  Termin darf nicht geaendert werden (Serie, Einladung)
@@ -95,7 +97,7 @@ SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
 VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
 EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.8.3"
+VERSION = "1.9.0"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
@@ -630,11 +632,43 @@ def _zugang_roh() -> bytes:
         return f.read(4097)
 
 
-ZUGANG_VERSCHLUESSELT = False
+ZUGANG_VERSCHLUESSELT: bool | None = False  # None: Zugang aus den Variablen, keine Datei
+ZUGANG_VARIABLEN = ("ICLOUD_KONTO", "ICLOUD_APP_PASSWORT")
+
+
+def _zugang_aus_variablen() -> tuple[str, str]:
+    """Zugang aus beiden Variablen, nie gemischt mit einer Datei. Schreibt nichts und nennt keinen Wert."""
+    nutzer, kennwort = (os.environ.get(n, "") for n in ZUGANG_VARIABLEN)
+    nutzer, kennwort = nutzer.strip(), re.sub(r"\s", "", kennwort)
+    fehlt = [n for n, wert in zip(ZUGANG_VARIABLEN, (nutzer, kennwort)) if not wert]
+    if len(fehlt) == 2:
+        raise Fehler("Keine Zugangsdaten hinterlegt (zustand/zugang.json fehlt). Zugangsdatei mit zugang --einlesen "
+                     "übernehmen oder ICLOUD_KONTO und ICLOUD_APP_PASSWORT setzen.", "konfiguration")
+    if fehlt:
+        raise Fehler(f"{fehlt[0]} fehlt oder ist leer. Ohne zustand/zugang.json sind ICLOUD_KONTO und "
+                     "ICLOUD_APP_PASSWORT beide nötig.", "konfiguration")
+    if not _APP_KENNWORT.fullmatch(kennwort):
+        raise Fehler("ICLOUD_APP_PASSWORT: Erwartet wird ein app-spezifisches Passwort (16 bis 19 Zeichen), "
+                     "nicht das Apple-ID-Kennwort.", "konfiguration")
+    if not _nutzer_gueltig(nutzer) or _adresse_mit_kennwort(nutzer, {}, kennwort):
+        raise Fehler("ICLOUD_KONTO ist keine gültige Apple-Account-Adresse.", "konfiguration")
+    return nutzer, kennwort
+
+
+def zugang_art() -> str:
+    """Woher der zuletzt geladene Zugang stammt."""
+    if ZUGANG_VERSCHLUESSELT is None:
+        return "variable"
+    return "verschluesselt" if ZUGANG_VERSCHLUESSELT else "klartext"
 
 
 def zugang_laden() -> tuple[str, str]:
     global ZUGANG_VERSCHLUESSELT
+    # Nur wenn wirklich keine Datei da ist. Eine beschädigte oder verlinkte stoppt weiter, statt still auszuweichen.
+    if not os.path.lexists(ZUGANG) and not ZUGANG.parent.is_symlink():
+        zugang = _zugang_aus_variablen()
+        ZUGANG_VERSCHLUESSELT = None
+        return zugang
     _schluessel_getrennt(ZUGANG)
     roh = _zugang_roh()
     try:
@@ -733,7 +767,9 @@ class Sitzung:
                     url = urljoin(url, ort)  # Location darf relativ sein
                     continue
                 if e.code == 401:
-                    raise Fehler("Anmeldung abgelehnt (HTTP 401). Nicht erneut versuchen.",
+                    raise Fehler("Anmeldung abgelehnt (HTTP 401). Nicht erneut versuchen."
+                                 + (" Der Zugang stammt aus ICLOUD_KONTO und ICLOUD_APP_PASSWORT."
+                                    if ZUGANG_VERSCHLUESSELT is None else ""),
                                  "anmeldung", 401)
                 if (e.code in (404, 412) and methode in ("PUT", "DELETE")
                         and not wiederholung_frei):
@@ -1988,6 +2024,7 @@ def main() -> int:
             print(json.dumps({
                 "ok": True,
                 "eingerichtet": eingerichtet,
+                "zugang": zugang_art(),
                 "zugang_verschluesselt": ZUGANG_VERSCHLUESSELT,
                 "kalender_gesamt": [k["name"] for k in kalender],
                 "kalender_erlaubt": [k["name"] for k in erlaubt],

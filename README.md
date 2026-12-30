@@ -1,10 +1,10 @@
 # iCloud Muse Bridge
 
-**iCloud Mail und iCloud Kalender für einen persönlichen KI-Assistenten** wie Muse. Zwei eigenständige Kommandozeilen-Programme, nur Python-Standardbibliothek, ohne zusätzlichen Brückendienst. Der Assistent ruft sie auf und liest die Ergebnisse. Bei Kalenderänderungen und Löschungen zuerst `--probe` verwenden und die Freigabe einholen. Ohne `--probe` schreibt der Kalender direkt.
+**iCloud Mail und iCloud Kalender für einen persönlichen KI-Assistenten** wie Muse oder Grok Bot. Zwei eigenständige Kommandozeilen-Programme, nur Python-Standardbibliothek, ohne zusätzlichen Brückendienst. Der Assistent ruft sie auf und liest die Ergebnisse. Bei Kalenderänderungen und Löschungen zuerst `--probe` verwenden und die Freigabe einholen. Ohne `--probe` schreibt der Kalender direkt.
 
 | Teil | Protokoll | Kann | Python |
 | --- | --- | --- | --- |
-| [`mail/`](mail/) | IMAP | Mails lesen, einordnen, nach Freigabe aussortieren (UID MOVE), behaltene Mails in Themenordner und Unterordner einsortieren, Newsletter-Abmeldungen überwachen, Anhänge mit Duplikatprüfung ablegen | 3.12 |
+| [`mail/`](mail/) | IMAP | Mails lesen, einordnen, nach Freigabe aussortieren (UID MOVE), behaltene Mails in Themenordner und Unterordner einsortieren, Newsletter-Abmeldungen überwachen, Anhänge mit Duplikatprüfung ablegen | 3.12 oder 3.13 |
 | [`kalender/`](kalender/) | CalDAV | Termine lesen, anlegen, ändern/verschieben, löschen | ≥ 3.9 |
 | [`update/`](update/) | HTTPS | Signierte Releases prüfen, testen, installieren, zurücksetzen | ≥ 3.9 |
 
@@ -13,8 +13,8 @@ Beide Teile haben eigene Ordner, private Zustandsdateien und Tests. Standardmä�
 ## Voraussetzungen
 
 - Ein Apple-Account mit **app-spezifischem Passwort** (appleid.apple.com → Anmeldung und Sicherheit → App-spezifische Passwörter). Niemals das Apple-Account-Passwort verwenden.
-- Python mit Zeitzonendaten für `Europe/Berlin` (unter Linux ggf. Paket `tzdata`).
-- Für Muse: eine Umgebung, die Python ausführen, private Dateien dauerhaft halten und iCloud erreichen kann.
+- Python mit Zeitzonendaten für `Europe/Berlin` (unter Linux ggf. Paket `tzdata`). Mail braucht 3.12 oder 3.13, ältere Versionen reichen nicht. Fehlt es, lässt es sich ohne Eingriff ins System installieren, etwa mit `uv python install 3.12`.
+- Für den Assistenten: eine Umgebung, die Python ausführen, private Dateien dauerhaft halten und iCloud erreichen kann.
 
 ## Schnellstart
 
@@ -25,7 +25,11 @@ cd kalender && python3 -B -m unittest -q && cd ..
 cd update && python3 -B -m unittest -q && cd ..
 ```
 
-**Zugang:** eine Datei `zugang.json` mit `{"apple_id": "…", "app_kennwort": "…"}` anlegen, zippen und mit `zugang --einlesen DATEI` in beide Teile übernehmen. Das ist der einzige Handgriff von Hand. Das Passwort wird verschlüsselt abgelegt, der Schlüssel getrennt in `~/.config/icloud-muse-bridge/`.
+`python3.12` steht hier für das Python, mit dem Mail läuft. 3.13 geht auch.
+
+**Zugang mit Datei:** eine Datei `zugang.json` mit `{"apple_id": "…", "app_kennwort": "…"}` anlegen, zippen und mit `zugang --einlesen DATEI` in beide Teile übernehmen. Das ist der einzige Handgriff von Hand. Das Passwort wird verschlüsselt abgelegt, der Schlüssel getrennt in `~/.config/icloud-muse-bridge/`.
+
+**Zugang mit eigenem Kennwortspeicher:** `ICLOUD_KONTO` und `ICLOUD_APP_PASSWORT` als Umgebungsvariablen setzen. Dann entsteht keine Kennwortdatei. Beim Kalender gilt das nur, wenn keine `zugang.json` vorhanden ist.
 
 **Mail:** Einstellungen mit `python3.12 icloud_mail.py einrichten --fragen` / `--speichern` anlegen (Konto, Name, Sortieren, Zielordner, Schutzlisten), dann `python3.12 icloud_mail.py verbindung`. Alles Weitere: [`mail/BETRIEB.md`](mail/BETRIEB.md).
 
@@ -35,7 +39,11 @@ cd update && python3 -B -m unittest -q && cd ..
 
 Den Link zu diesem Repository an Muse geben. Muse folgt [`MUSE-START.md`](MUSE-START.md): Holen, Offline-Tests, Installation, dann ein kurzer Dialog. Darin geht es darum, ob und was aussortiert wird, wohin aussortierte Post kommt und welche Kalender gelesen oder beschrieben werden. Von Hand ist nur die Zugangsdatei nötig, gezippt als Datei an Muse hochgeladen. Zugangsdaten nie in den Chat geben.
 
-Alternativ als Paket:
+## Mit anderen Assistenten
+
+Für Assistenten mit eigenem Kennwortspeicher, etwa Grok Bot, gilt [`ASSISTENT-START.md`](ASSISTENT-START.md). Dort steht auch, wie ein Assistent das Postfach von einem anderen übernimmt. Immer nur einer darf sortieren.
+
+## Als Paket
 
 ```sh
 python3 build_release.py

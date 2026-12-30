@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline-Tests für icloud_mail.py gegen einen nachgebauten IMAP-Server auf 127.0.0.1.
 Kein Zugriff auf iCloud, keine echten Mails. Aufruf: python3 test_icloud_mail.py"""
-import atexit, contextlib, datetime as dt, email, email.policy, hashlib, io, json, os, random, re, shutil, signal, socket, socketserver, sys, tempfile, threading, unicodedata, unittest
+import atexit, contextlib, copy, datetime as dt, email, email.policy, errno, hashlib, io, json, os, random, re, shutil, signal, socket, socketserver, sys, tempfile, threading, unicodedata, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -4476,7 +4476,6 @@ class TestPruefbericht6(MailTestBasis):
                 self.assertFalse((self.z / "Abmeldungen.json").exists())
 
     def test_volle_platte_wird_benannt(self):
-        import errno
         self.start()
         self.s.neu("INBOX", mail("Shop <a@shop.test>", "Rechnung"))
         with mock.patch.object(m, "schreibe", side_effect=OSError(errno.ENOSPC, "voll")):
@@ -5137,19 +5136,70 @@ class TestUnterordner(MailTestBasis):
         self.assertEqual(self.anzahl(name), 1)
 
     # U2: fehlende Unterordner
-    def test_fehlender_unterordner_stoppt_und_wird_nie_beim_sortieren_angelegt(self):
+    def test_fehlende_ordner_entstehen_vor_der_ersten_bewegung(self):
         self.bereit("Haus", "Finanzen/Steuer/2025")
-        aus = self.einsortieren("Haus", "Finanzen/Steuer/2025", code=1)
-        self.assertIn("„Finanzen/Steuer/2025“", aus)
-        self.assertIn("themenordner --bestaetigen", aus)
-        self.assertEqual((self.moves(), self.angelegt()), ([], []))
-        self.assertEqual({v["sortierung"] for v in self.verlauf().values()}, {"offen"})
-        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Steuer/2025"), 0, self.aus)
-        self.assertEqual(self.angelegt(), ["Finanzen", "Finanzen/Steuer", "Finanzen/Steuer/2025"])
+        self.ziel(*zip(self.lege(2), ("Haus", "Finanzen/Steuer/2025")))
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("sortieren"), 0, self.aus)
+        self.assertIn("Noch nicht benutzt: „Haus“, „Finanzen/Steuer/2025“.", self.aus)
+        self.assertEqual(self.s.befehle, [])  # Vorschau ohne Anmeldung
+        aus = self.ausfuehren()
+        for stufe in ("Haus", "Finanzen", "Finanzen/Steuer", "Finanzen/Steuer/2025"):
+            self.assertIn(f"Ordner „{stufe}“ angelegt.", aus)
+        self.assertEqual(self.angelegt(), ["Haus", "Finanzen", "Finanzen/Steuer", "Finanzen/Steuer/2025"])
+        folge = [b.split()[0] if b.startswith("CREATE") else "MOVE" for b in self.s.befehle
+                 if b.startswith(("CREATE", "UID MOVE"))]
+        self.assertEqual(folge, ["CREATE"] * 4 + ["MOVE"] * 2)
+        self.assertEqual((self.anzahl("Finanzen/Steuer/2025"), self.anzahl("Finanzen"), self.anzahl("Haus")), (1, 0, 1))
+        self.assertEqual(self.kennungen(), {"Haus": 99, "Finanzen/Steuer/2025": 99})
+        self.einsortieren("Haus")
+        self.assertEqual(self.lauf("sortieren"), 0)
+        self.assertNotIn("Noch nicht benutzt", self.aus)
+
+    def test_scheitert_das_anlegen_wird_nichts_bewegt(self):
+        self.bereit("Haus", "Finanzen/Steuer/2025")
+        self.s.create_nein = ("Finanzen/Steuer/2025",)
+        self.assertIn("anlegen fehlgeschlagen", self.einsortieren("Haus", "Finanzen/Steuer/2025", code=1))
         self.assertEqual(self.moves(), [])
-        self.assertEqual(self.kennungen(), {"Finanzen/Steuer/2025": 99})
+        self.assertEqual({v["sortierung"] for v in self.verlauf().values()}, {"offen"})
+        self.s.create_nein = ()
+        self.s.befehle.clear()
         self.ausfuehren()
-        self.assertEqual((self.anzahl("Finanzen/Steuer/2025"), self.anzahl("Haus")), (1, 1))
+        self.assertEqual(self.angelegt(), ["Finanzen/Steuer/2025"])
+        self.assertEqual((self.anzahl("Haus"), self.anzahl("Finanzen/Steuer/2025")), (1, 1))
+
+    def test_benutzter_oberordner_entsteht_nie_neu(self):
+        # „Finanzen“ wurde nach „Geld“ umbenannt. Ein neuer Unterordner darf „Finanzen“ nicht wiederbeleben.
+        for neu in ("Finanzen/Steuer", "Finanzen"):
+            with self.subTest(neu):
+                self.bereit("Haus", "Finanzen/Rechnungen", neu)
+                (self.z / "ThemenKennungen.json").unlink(missing_ok=True)
+                self.ordner("Finanzen", "Finanzen/Rechnungen")
+                self.einsortieren("Finanzen/Rechnungen")
+                for n in ("Finanzen", "Finanzen/Rechnungen"):
+                    self.s.ordner[n.replace("Finanzen", "Geld")] = self.s.ordner.pop(n)
+                self.s.befehle.clear()
+                aus = self.einsortieren("Haus", neu, code=1)
+                self.assertIn("„Finanzen/Rechnungen“ fehlt, war schon in Gebrauch", aus)
+                self.assertEqual((self.moves(), self.angelegt()), ([], []))
+                self.assertEqual(self.lauf("themenordner"), 0)
+                self.assertIn(f"  {neu}: FEHLT, „Finanzen/Rechnungen“ war schon in Gebrauch\n", self.aus)
+                self.assertEqual(self.lauf("themenordner", "--bestaetigen", neu), 0, self.aus)
+                self.ausfuehren()
+                self.assertEqual((self.anzahl(neu), self.anzahl("Geld/Rechnungen")), (1, 1))
+
+    def test_verschobener_ordner_wird_durch_den_neuen_pfad_ersetzt(self):
+        self.bereit("Haus", "Belege")
+        self.einsortieren("Belege")
+        self.s.ordner["Finanzen/Belege"] = self.s.ordner.pop("Belege")
+        self.ordner("Finanzen")
+        self.assertIn("„Belege“ fehlt, war schon in Gebrauch", self.einsortieren("Haus", "Belege", code=1))
+        self.stelle_ein("Haus", "Finanzen/Belege")
+        offen = [i for i, v in self.verlauf().items() if v.get("zielordner") == "Belege" and v["sortierung"] == "offen"]
+        self.assertEqual(self.vormerken(*[(i, "Finanzen/Belege") for i in offen]), 0, self.aus)
+        self.ausfuehren()
+        self.assertEqual((self.anzahl("Finanzen/Belege"), self.anzahl("Haus")), (2, 1))
+        self.assertNotIn("Belege", self.s.ordner)
 
     def test_nur_fehlende_stufen_werden_angelegt(self):
         self.bereit("Finanzen/Steuer/2025")
@@ -5171,18 +5221,42 @@ class TestUnterordner(MailTestBasis):
         self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Steuer/2025"), 0, self.aus)
         self.assertEqual(self.angelegt().count("Finanzen/Steuer"), 1)
 
-    def test_fehlender_pfad_blockiert_auch_hinter_der_hoechstgrenze(self):
+    def test_verschwundener_ordner_blockiert_auch_hinter_der_hoechstgrenze(self):
         self.bereit("Haus", "Finanzen/Rechnungen")
+        self.ordner("Finanzen", "Finanzen/Rechnungen")
+        self.einsortieren("Finanzen/Rechnungen")
+        del self.s.ordner["Finanzen/Rechnungen"]
+        self.s.befehle.clear()
         with mock.patch.object(m, "MAX_VERSCHIEBEN", 2):
             self.einsortieren("Haus", "Haus", "Finanzen/Rechnungen", code=1)
-            self.assertEqual(self.moves(), [])
+        self.assertEqual((self.moves(), self.angelegt()), ([], []))
+
+    def test_hinter_der_hoechstgrenze_entsteht_noch_kein_ordner(self):
+        self.bereit("Haus", "Finanzen/Rechnungen")
+        with mock.patch.object(m, "MAX_VERSCHIEBEN", 2):
+            self.einsortieren("Haus", "Haus", "Finanzen/Rechnungen")
+            self.assertEqual((len(self.moves()), self.angelegt()), (2, ["Haus"]))
 
     def test_unterordner_verschwindet_waehrend_des_laufs(self):
         self.bereit("Haus", "Finanzen/Rechnungen")
         self.ordner("Finanzen", "Finanzen/Rechnungen")
         # Beim Anlegen von „Haus“ liest der Lauf die Ordnerliste neu. Der Unterordner ist dann schon weg.
         self.s.hook = lambda b, rest, s, name, akt: b == "CREATE" and s.ordner.pop("Finanzen/Rechnungen", None)
-        self.assertIn("„Finanzen/Rechnungen“", self.einsortieren("Haus", "Finanzen/Rechnungen", code=1))
+        self.assertIn("während des Laufs verschwunden", self.einsortieren("Haus", "Finanzen/Rechnungen", code=1))
+        self.assertEqual((self.moves(), self.angelegt()), ([], ["Haus"]))
+
+    def test_benutzter_oberordner_verschwindet_waehrend_des_laufs(self):
+        self.bereit("Haus", "Finanzen/Rechnungen", "Finanzen/Steuer")
+        self.ordner("Finanzen", "Finanzen/Rechnungen")
+        self.einsortieren("Finanzen/Rechnungen")
+        self.s.befehle.clear()
+
+        def weg(b, rest, s, name, akt):
+            if b == "CREATE":
+                for n in ("Finanzen", "Finanzen/Rechnungen"):
+                    s.ordner.pop(n, None)
+        self.s.hook = weg
+        self.assertIn("war schon in Gebrauch", self.einsortieren("Haus", "Finanzen/Steuer", code=1))
         self.assertEqual((self.moves(), self.angelegt()), ([], ["Haus"]))
 
     def test_nicht_freigegebener_pfad_wird_nicht_angelegt(self):
@@ -5398,8 +5472,8 @@ class TestUnterordner(MailTestBasis):
         self.assertEqual(self.lauf("themenordner"), 0, self.aus)
         for zeile in ("Trennzeichen laut Server: „/“", "  Haus: fehlt, wird bei Bedarf angelegt\n",
                       "  Finanzen/Rechnungen: vorhanden, noch nicht benutzt\n",
-                      "  Finanzen/Steuer: fehlt, wird erst mit themenordner --bestaetigen angelegt\n",
-                      "  Reisen/2025/Tickets: fehlt, wird erst mit themenordner --bestaetigen angelegt "
+                      "  Finanzen/Steuer: fehlt, wird bei Bedarf angelegt\n",
+                      "  Reisen/2025/Tickets: fehlt, wird bei Bedarf angelegt "
                       "(samt „Reisen“, „Reisen/2025“)\n"):
             self.assertIn(zeile, self.aus)
         self.assertEqual((self.moves(), self.angelegt()), ([], []))
@@ -5412,7 +5486,156 @@ class TestUnterordner(MailTestBasis):
         self.assertIn("Alt/Haus: NICHT NUTZBAR", self.aus)
         self.assertIn("Finanzen/Rechnungen: vorhanden", self.aus)
 
+    # Mehr Zeichen in Namen
+    def test_zusaetzliche_zeichen_vom_anlegen_bis_zum_einsortieren(self):
+        for x in "?!()[],+'&-_":
+            with self.subTest(x):
+                namen = [f"{x}A", f"A{x}B", f"A{x}", f"Haus/{x}A", f"Haus/A {x}B", f"Haus {x}/A{x}"]
+                self.bereit(*namen)
+                self.einsortieren(*namen)
+                self.assertEqual([self.anzahl(m.utf7_schreiben(n).decode()) for n in namen], [1] * 6)
+                self.assertEqual(self.lauf("themenordner"), 0, self.aus)
+                self.assertEqual(self.aus.count(": in Ordnung"), 6, self.aus)
+        namen = ["A.B", "A.", "Haus/A.B", "Wer? (alt) [2025], Co. + 'X'!"]
+        self.bereit(*namen)
+        self.einsortieren(*namen)
+        self.assertEqual([self.anzahl(n) for n in namen], [1] * 4)
+
+    def test_weiter_gesperrte_zeichen(self):
+        self.start()
+        for x in ('"', "\\", "*", "%", "<", ">", "|", ":", ";", "#", "{", "}", "~", "`", "$", "é", "\t", "\n", "\x00", "\x7f",
+                  "\u200b", "\u202e", "\u00a0", "\uff1f", "\u2215"):
+            for name in (f"A{x}B", f"Haus/A{x}"):
+                with self.subTest(name), self.assertRaises(m.Stopp):
+                    m.themennamen_pruefen([name])
+        for name in (".A", ".", "..", " A", "A ", "Haus/.A", "Haus/..", "Haus/A ", "", "(" * 65):
+            with self.subTest(name), self.assertRaises(m.Stopp):
+                m.themennamen_pruefen([name])
+
+    def test_punkt_im_namen_bei_trennzeichen_punkt(self):
+        self.bereit("Haus", "Firma Co.")
+        self.s.trenner = '"."'
+        self.assertIn("Trennzeichen des Servers", self.einsortieren("Haus", "Firma Co.", code=1))
+        self.assertEqual((self.moves(), self.angelegt()), ([], []))
+
+    # Liste erweitern
+    def erweitern(self, *themen, darf="ja", **mehr):
+        self.start()
+        self.datei = {"name": "Alex", "themenordner": list(themen), "immer_behalten": ["meine-bank"], "unbekannt": [1], **mehr}
+        if darf is not None:
+            self.datei["themenordner_erweitern"] = darf
+        m.schreibe(self.z / "einstellungen.json", self.datei)
+
+    def gespeichert(self):
+        return json.loads((self.z / "einstellungen.json").read_text(encoding="utf-8"))
+
+    def test_aufnehmen_ergaenzt_genau_einen_eintrag(self):
+        self.erweitern("Haus")
+        for neu in ("Reisen", "Finanzen/Rechnungen (privat)", unicodedata.normalize("NFD", "Persönliches")):
+            self.assertEqual(self.lauf("themenordner", "--aufnehmen", neu), 0, self.aus)
+        self.assertEqual(self.gespeichert(), {**self.datei, "themenordner": ["Haus", "Reisen", "Finanzen/Rechnungen (privat)",
+                                                                              "Persönliches"]})
+        self.assertEqual(self.s.befehle, [])
+        self.einsortieren("Finanzen/Rechnungen (privat)")
+        self.assertEqual(self.anzahl("Finanzen/Rechnungen (privat)"), 1)
+
+    def test_aufnehmen_ohne_liste(self):
+        self.erweitern()
+        del self.datei["themenordner"]
+        m.schreibe(self.z / "einstellungen.json", self.datei)
+        self.assertEqual(self.lauf("themenordner", "--aufnehmen", "Haus"), 0, self.aus)
+        self.assertEqual(self.gespeichert()["themenordner"], ["Haus"])
+
+    def test_aufnehmen_meldet_vorhandene(self):
+        self.erweitern("Haus", "Persönliches")
+        vorher = (self.z / "einstellungen.json").read_bytes()
+        for name, alt in (("Haus", "Haus"), ("haus", "Haus"), (unicodedata.normalize("NFD", "persönliches"), "Persönliches")):
+            self.assertEqual(self.lauf("themenordner", "--aufnehmen", name), 0)
+            self.assertIn(f"„{alt}“ steht schon in themenordner", self.aus)
+        self.assertEqual((self.z / "einstellungen.json").read_bytes(), vorher)
+
+    def test_aufnehmen_nur_mit_erlaubnis(self):
+        for darf in (None, "nein"):
+            self.erweitern("Haus", darf=darf)
+            self.assertEqual(self.lauf("themenordner", "--aufnehmen", "Reisen"), 1)
+            self.assertIn("nicht erlaubt", self.aus)
+            self.assertEqual(self.gespeichert(), self.datei)
+        self.erweitern("Haus", darf=True)  # nur „ja“ zählt
+        self.assertEqual(self.lauf("themenordner", "--aufnehmen", "Reisen"), 1)
+        self.start()  # ohne Einstellungen
+        self.assertEqual(self.lauf("themenordner", "--aufnehmen", "Reisen"), 1)
+        self.assertFalse((self.z / "einstellungen.json").exists())
+
+    def test_aufnehmen_lehnt_gesperrte_namen_und_volle_liste_ab(self):
+        self.erweitern("Haus/Garten", zielordner="Gefiltert")
+        for name in ("Zugangsdaten", "Haus/zugangsdaten", "INBOX", "Archive/2025", "Gefiltert", "Gefiltert/Haus", "haus/Keller",
+                     "A*B", "", "Haus//Keller", "/".join("abcdefghi")):
+            self.assertEqual(self.lauf("themenordner", "--aufnehmen", name), 1, name)
+            self.assertEqual(self.gespeichert(), self.datei, name)
+        self.erweitern(*(f"Ordner {i}" for i in range(m.MAX_THEMEN - 1)))
+        self.assertEqual(self.lauf("themenordner", "--aufnehmen", "Letzter"), 0, self.aus)
+        self.assertEqual(self.lauf("themenordner", "--aufnehmen", "Zu viel"), 1)
+        self.assertIn("schon 50 Ordner", self.aus)
+        self.assertEqual(self.lauf("themenordner", "--aufnehmen", "ordner 0"), 0)
+        self.assertEqual(len(self.gespeichert()["themenordner"]), m.MAX_THEMEN)
+
+    def test_aufnehmen_bei_voller_platte_laesst_die_liste_stehen(self):
+        self.erweitern("Haus")
+        with mock.patch.object(m, "schreibe", side_effect=OSError(errno.ENOSPC, "voll")):
+            self.assertEqual(self.lauf("themenordner", "--aufnehmen", "Reisen"), 1)
+        self.assertEqual(self.gespeichert(), self.datei)
+
+    def test_einrichten_kennt_die_erlaubnis_und_nennt_entfallene(self):
+        self.erweitern("Haus", "Reisen", darf=None)
+        self.assertEqual(self.lauf("einrichten", "--fragen"), 0)
+        frage, = [f for f in json.loads(self.aus)["fragen"] if f["schluessel"] == "themenordner_erweitern"]
+        self.assertEqual((frage["aktuell"], frage["standard"], frage["optionen"]), ("nein", "nein", ["nein", "ja"]))
+        for antwort, code in (({"themenordner_erweitern": True}, 1), ({"themenordner_erweitern": "vielleicht"}, 1),
+                              ({"themenordner_erweitern": "ja"}, 0)):
+            (self.z / "a.json").write_text(json.dumps(antwort), encoding="utf-8")
+            self.assertEqual(self.lauf("einrichten", "--speichern", self.z / "a.json"), code, antwort)
+        self.assertNotIn("Nicht mehr in themenordner", self.aus)
+        self.assertEqual(self.gespeichert(), {**self.datei, "themenordner_erweitern": "ja"})
+        (self.z / "a.json").write_text(json.dumps({"themenordner": ["Haus"]}), encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", self.z / "a.json"), 0)
+        self.assertIn("Nicht mehr in themenordner: „Reisen“.", self.aus)
+
     # U7: Abbruch
+    def test_abbruch_und_volle_platte_an_jeder_stelle(self):
+        """Verbindung reißt vor jedem einzelnen Befehl, jedes Speichern scheitert einmal. Danach stimmt immer alles."""
+        for art in ("verbindung", "platte"):
+            n = 0
+            while True:
+                n += 1
+                self.bereit("Haus", "Finanzen/Rechnungen")
+                self.ziel(*zip(self.lege(3), ("Finanzen/Rechnungen", "Haus", "Finanzen/Rechnungen")))
+                zaehler, getroffen = [0], []
+
+                def stoere(fehler):
+                    zaehler[0] += 1
+                    if zaehler[0] == n:
+                        getroffen.append(n)
+                        raise fehler
+
+                schreibe = m.schreibe
+                if art == "verbindung":
+                    self.s.hook = lambda *a: stoere(ConnectionResetError("Probe"))
+                    self.lauf("sortieren", "--ausfuehren")
+                    self.s.hook = None
+                else:
+                    with mock.patch.object(m, "schreibe", lambda *a: (stoere(OSError(errno.ENOSPC, "voll")), schreibe(*a))):
+                        self.lauf("sortieren", "--ausfuehren")
+                if not getroffen:
+                    break
+                with self.subTest(art=art, stelle=n):
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    for _ in range(4):
+                        self.lauf("sortieren", "--ausfuehren")
+                    self.assertEqual([self.anzahl(x) for x in ("INBOX", "Finanzen", "Finanzen/Rechnungen", "Haus")],
+                                     [0, 0, 2, 1], self.aus)
+                    self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
+            self.assertGreater(n, 10)
+
     def test_abbruch_nach_move_in_unterordner(self):
         for befehl in (("sortieren", "--ausfuehren"), ("klaeren",)):
             with self.subTest(befehl[0]):
@@ -5428,6 +5651,310 @@ class TestUnterordner(MailTestBasis):
                 self.assertEqual((v["status"], v["ziel_ordner"], v["ziel_uidvalidity"]),
                                  ("einsortiert", "Finanzen/Rechnungen", 7))
                 self.assertEqual(len(self.moves()), 1)
+
+
+class TestUebergabe(MailTestBasis):
+    """Ein anderer Assistent übernimmt zustand/ ohne zugang.json, das Passwort kommt aus der Variable."""
+    setUp, stelle_ein, lege, ziel = (TestThemenordner.setUp, TestThemenordner.stelle_ein, TestThemenordner.lege,
+                                     TestThemenordner.ziel)
+    moves = TestThemenordner.moves
+
+    def bisheriger(self):
+        self.start(move_capability=False)
+        self.s.ordner["Gefiltert"] = {"val": 99, "next": 30, "modseq": 1, "attrs": [], "mails": {}}
+        m.schreibe(self.z / "einstellungen.json", {"konto": "name@example.invalid", "themenordner": ["Haus", "Reisen/2026"]})
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0, self.aus)
+        a = self.lege(4)
+        self.assertEqual(self.ziel((a[0], "Haus"), (a[1],)), 0, self.aus)
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.ziel((a[2], "Reisen/2026")), 0, self.aus)
+        m.schreibe(self.z / "zugang.json", {"nur": "Attrappe"})
+        return a
+
+    def uebernehmen(self, datei=0o600):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        neu = Path(t.name) / "zustand"
+        shutil.copytree(self.z, neu, ignore=shutil.ignore_patterns("zugang.json", "*.sperre"))
+        for p in neu.iterdir():
+            p.chmod(datei)
+        self.z = neu
+        self.s.befehle.clear()
+
+    def test_macht_an_derselben_stelle_weiter(self):
+        a = self.bisheriger()
+        self.assertEqual(self.lauf("update-bereit"), 0)
+        self.uebernehmen()
+        for befehl in ("update-bereit", "klaeren", "verbindung", "themenordner", "pruefen"):
+            self.assertEqual(self.lauf(befehl), 0, self.aus)
+        self.assertEqual([e["instanz_id"] for e in self.liste()], [a[3]["instanz_id"]])
+        self.assertFalse(any(b.startswith(("APPEND", "CREATE", "UID MOVE")) for b in self.s.befehle))
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        self.assertEqual((len(self.s.ordner["Reisen/2026"]["mails"]), len(self.moves())), (1, 1))
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0)
+        self.assertIn("bereits bestätigt", self.aus)
+        self.assertFalse((self.z / "zugang.json").exists())
+
+    def test_abgebrochene_bewegung_schliesst_der_neue_ab(self):
+        self.bisheriger()
+        self.s.abbruch_bei = "move_nach"
+        self.lauf("sortieren", "--ausfuehren")
+        self.assertEqual(self.lauf("update-bereit"), 1)
+        self.uebernehmen()
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
+        self.assertEqual((len(self.s.ordner["Reisen/2026"]["mails"]), self.moves()), (1, []))
+
+    def test_offene_dateirechte_und_anderes_konto_sperren(self):
+        self.bisheriger()
+        alt = self.z
+        self.uebernehmen(datei=0o644)
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 1)
+        self.z = alt
+        self.uebernehmen()
+        with mock.patch.dict(os.environ, ICLOUD_KONTO="alias@example.invalid"):
+            self.assertEqual(self.lauf("verbindung"), 1)
+            self.lauf("sortieren", "--ausfuehren")
+        self.assertEqual(self.moves(), [])
+
+    def test_ohne_arbeitsstand_kein_zweiter_move_test(self):
+        self.bisheriger()
+        for p in self.z.iterdir():
+            if p.name != "einstellungen.json":
+                p.unlink()
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 1)
+        self.assertIn("Keine zweite Testmail", self.aus)
+
+
+class TestZielordnerFrei(MailTestBasis):
+    """Der Ordner für Aussortiertes ist frei wählbar, auch wenn der bisherige samt Testmail verschwunden ist."""
+    setUp, lege, ziel, moves = (TestThemenordner.setUp, TestThemenordner.lege, TestThemenordner.ziel,
+                                TestThemenordner.moves)
+    NEU = "Zu prüfen (Löschen?)"
+    ROH = "Zu pr&APw-fen (L&APY-schen?)"
+
+    def lauf(self, *args):
+        """Wie im Betrieb: Jeder Aufruf beginnt mit den Vorgaben und liest die Einstellungen neu."""
+        m.ZIEL, m.TESTORDNER, m.FRUEHERE_ZIEL, m.THEMENORDNER = m.ZIEL_STANDARD, None, (), ()
+        return super().lauf(*args)
+
+    def bereit(self, **einstellungen):
+        self.start(move_capability=False)
+        self.box("Gefiltert", 99)
+        m.schreibe(self.z / "einstellungen.json", {"konto": "name@example.invalid", "themenordner": ["Haus"],
+                                                    **einstellungen})
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+        self.s.befehle.clear()
+
+    def box(self, name, val, mails=None):
+        self.s.ordner[name] = {"val": val, "next": 90, "modseq": 1, "attrs": [], "mails": mails or {}}
+
+    def umbenannt(self, val=99, roh=None):
+        """Ordner umbenannt (gleiche Kennung) oder gelöscht und Mails in einen neuen gelegt (andere Kennung und UIDs)."""
+        mails = self.s.ordner.pop("Gefiltert")["mails"]
+        self.box(roh or self.ROH, val, mails if val == 99 else {50 + i: x for i, x in enumerate(mails.values())})
+
+    def setze(self, code=0, **werte):
+        d = self.z.parent / "antwort.json"
+        d.write_text(json.dumps(werte), encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", d), code, self.aus)
+
+    def werbung(self):
+        n = self.lege(1)[0]
+        self.assertEqual(self.entscheide((n, "aussortieren", "werbung")), 0, self.aus)
+
+    def entscheide(self, *was):
+        d = self.z.parent / "e.json"
+        d.write_text(json.dumps([{"instanz_id": n["instanz_id"], "sha256": n["sha256"], "entscheidung": e, "art": a,
+                                  "grund": "Test"} for n, e, a in was]), encoding="utf-8")
+        return self.lauf("entscheiden", "--datei", d)
+
+    def aendernd(self):
+        return [b for b in self.s.befehle if b.startswith(("APPEND", "CREATE", "UID MOVE", "UID STORE", "RENAME"))]
+
+    def test_gefiltert_bleibt_standard(self):
+        self.assertEqual(m.ZIEL_STANDARD, "Gefiltert")
+        self.bereit()
+        self.werbung()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 2)
+
+    def test_namen(self):
+        for n in ("Gefiltert", self.NEU, "Weg?!", "[Alt] A, B + C", "Oma's Ablage", "A.B", "Kunst & Krempel",
+                  unicodedata.normalize("NFD", self.NEU)):
+            self.assertEqual(m.zielname_pruefen(n), unicodedata.normalize("NFC", n))
+        for n in ("", " A", "A ", ".A", "A/B", "A*", "A%", 'A"B', "A\\B", "A\nB", "INBOX", "junk", "x" * 65, "A:B", 5):
+            with self.assertRaises(m.Stopp, msg=repr(n)):
+                m.zielname_pruefen(n)
+
+    def test_umbenannt_oder_ersetzt_testmail_gilt_im_neuen_ordner(self):
+        for val in (99, 777):
+            with self.subTest(val=val):
+                self.setUp()
+                self.bereit()
+                self.umbenannt(val)
+                self.assertEqual(self.lauf("verbindung"), 1)
+                self.assertIn(self.NEU + ": 1", self.aus)
+                self.assertIn("mit der Testmail fehlt", self.aus)
+                self.setze(zielordner=self.NEU)
+                self.s.befehle.clear()
+                self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+                self.assertIn("wiedergefunden", self.aus)
+                self.assertEqual(self.aendernd(), [])
+                self.assertNotIn("testordner", m.lade(self.z / "einstellungen.json", {}))
+                self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+                self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
+                self.werbung()
+                self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+                self.assertEqual(len(self.s.ordner[self.ROH]["mails"]), 2)
+                self.assertNotIn("Gefiltert", self.s.ordner)
+
+    def test_gleicher_name_neue_kennung(self):
+        self.bereit()
+        self.umbenannt(777, "Gefiltert")
+        self.werbung()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.assertIn("Offene Vormerkungen", self.aus)
+        n = m.lade(self.z / "Verlauf.json", {})
+        for v in n.values():
+            v["status"] = "bleibt" if v.get("status") == "offen" else v.get("status")
+        m.schreibe(self.z / "Verlauf.json", n)
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.assertEqual(self.moves(), [])
+
+    def test_testmail_woanders_mehrfach_oder_geloescht_markiert(self):
+        self.bereit()
+        self.umbenannt()
+        self.setze(zielordner="Weg")
+        self.box("Weg", 5)
+        vorher = (self.z / "MoveNachweis.json").read_bytes()
+
+        def stopp(text):
+            self.s.befehle.clear()
+            self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+            self.assertIn(text, self.aus)
+            self.assertEqual(self.aendernd(), [])
+            self.assertEqual((self.z / "MoveNachweis.json").read_bytes(), vorher)
+        stopp(f"liegt jetzt in „{self.NEU}“")
+        testmail = next(iter(self.s.ordner[self.ROH]["mails"].values()))
+        self.s.ordner["Weg"]["mails"][3] = copy.deepcopy(testmail)
+        stopp("mehrfach")
+        self.s.ordner[self.ROH]["mails"].clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+
+    def test_abbruch_beim_wiederfinden_ist_wiederholbar(self):
+        for val, name in ((99, None), (777, None), (777, "Gefiltert")):
+            for stelle in range(1, 4):
+                with self.subTest(val=val, name=name, stelle=stelle):
+                    self.setUp()
+                    self.bereit()
+                    self.umbenannt(val, name)
+                    if name is None:
+                        self.setze(zielordner=self.NEU)
+                    echt, zahl = m.schreibe, []
+
+                    def voll(p, d):
+                        zahl.append(p)
+                        if len(zahl) == stelle:
+                            raise OSError(errno.ENOSPC, "voll")
+                        echt(p, d)
+                    with mock.patch.object(m, "schreibe", voll):
+                        self.lauf("zielordner", "--umziehen")
+                    self.s.befehle.clear()
+                    self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+                    self.assertEqual(self.aendernd(), [])
+                    self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+
+    def test_testmail_weg_neuer_test_nur_mit_ersetzen(self):
+        self.bereit()
+        self.assertEqual(self.lauf("move-test", "--ersetzen", "--ausfuehren"), 1)
+        self.assertIn("Kein neuer Test", self.aus)
+        self.umbenannt()
+        self.setze(zielordner=self.NEU)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("move-test", "--ersetzen", "--ausfuehren"), 1)
+        self.assertIn("Keine zweite Testmail", self.aus)
+        self.s.ordner[self.ROH]["mails"].clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.assertIn("move-test --ersetzen", self.aus)
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 1)
+        self.assertEqual(self.lauf("move-test", "--ersetzen"), 0)
+        self.assertIn("Vorschau", self.aus)
+        self.assertEqual(self.lauf("move-test", "--ersetzen", "--fortsetzen"), 1)
+        self.assertEqual(self.aendernd(), [])
+        self.assertEqual(self.lauf("move-test", "--ersetzen", "--ausfuehren"), 0, self.aus)
+        self.assertTrue((self.z / "MoveNachweis.alt.json").exists())
+        self.assertNotIn("testordner", m.lade(self.z / "einstellungen.json", {}))
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.werbung()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner[self.ROH]["mails"]), 2)
+
+    def test_ersetzen_nach_abbruch_vor_der_testmail_wiederholbar(self):
+        for stelle in (1, 2, 3):
+            with self.subTest(stelle=stelle):
+                self.setUp()
+                self.bereit()
+                self.umbenannt()
+                self.setze(zielordner=self.NEU)
+                self.s.ordner[self.ROH]["mails"].clear()
+                echt, zahl = m.schreibe, []
+
+                def voll(p, d):
+                    zahl.append(p)
+                    if len(zahl) == stelle:
+                        raise OSError(errno.ENOSPC, "voll")
+                    echt(p, d)
+                with mock.patch.object(m, "schreibe", voll):
+                    self.lauf("move-test", "--ersetzen", "--ausfuehren")
+                self.assertFalse(any(b.startswith("APPEND") for b in self.s.befehle))
+                self.assertEqual(self.lauf("move-test", "--ersetzen", "--ausfuehren"), 0, self.aus)
+                self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+
+    def test_zerlegter_umlaut_auf_dem_server(self):
+        self.bereit()
+        roh = m.utf7_schreiben(unicodedata.normalize("NFD", self.NEU)).decode()
+        self.umbenannt(roh=roh)
+        self.setze(zielordner=self.NEU)
+        self.assertEqual(self.lauf("zielordner", "--anlegen", "--umziehen"), 0, self.aus)
+        self.werbung()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner[roh]["mails"]), 2)
+        self.assertFalse(any(b.startswith("CREATE") for b in self.s.befehle))
+        self.box(self.ROH, 5)
+        self.assertEqual(self.lauf("zielordner"), 1)
+        self.assertIn("uneindeutige Schreibweise", self.aus)
+
+    def test_offene_vormerkung_erst_aufheben_dann_wechseln(self):
+        self.bereit()
+        n = self.lege(1)[0]
+        self.assertEqual(self.entscheide((n, "aussortieren", "werbung")), 0, self.aus)
+        self.umbenannt(777)
+        self.setze(code=1, zielordner=self.NEU)
+        self.assertIn("Offene Vormerkungen", self.aus)
+
+        def korrigiere(wie, art):
+            self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", n["uid"], "--entscheidung", wie,
+                                       "--art", art, "--grund", "Test", "--sha256", n["sha256"]), 0, self.aus)
+        korrigiere("behalten", "sonstiges")
+        self.setze(zielordner=self.NEU)
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        korrigiere("aussortieren", "werbung")
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner[self.ROH]["mails"]), 2)
+
+    def test_punkt_im_namen_bei_trennzeichen_punkt(self):
+        self.bereit()
+        self.setze(zielordner="A.B")
+        self.s.trenner = '"."'
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 1)
+        self.assertIn("Trennzeichen", self.aus)
+        self.assertEqual(self.aendernd(), [])
 
 
 class TestFehlerfall(MailTestBasis):

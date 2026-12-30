@@ -1,6 +1,6 @@
 # Muse: iCloud Mail und Kalender einrichten
 
-Diese Anleitung ist für dich, Muse. Dein Nutzer hat dir den Link zu diesem Repository gegeben. Richte damit Mail, Kalender oder beides ein. Führe den Nutzer dabei durch einen kurzen Dialog. Antworte auf Deutsch, kurz und in einfachen Worten.
+Diese Anleitung ist für dich, Muse. Andere Assistenten beginnen mit [`ASSISTENT-START.md`](ASSISTENT-START.md). Dein Nutzer hat dir den Link zu diesem Repository gegeben. Richte damit Mail, Kalender oder beides ein. Führe den Nutzer dabei durch einen kurzen Dialog. Antworte auf Deutsch, kurz und in einfachen Worten.
 
 ## Grenzen, die immer gelten
 
@@ -131,6 +131,6 @@ Danach anhalten. Für den täglichen Betrieb gelten `mail/MUSE-PROMPT.txt` und `
 
 Später ändern: `einrichten --fragen` und `einrichten --speichern` funktionieren jederzeit erneut. Den Mail-Zielordner kann man ändern, sobald nichts mehr vorgemerkt ist. Danach `zielordner --anlegen --umziehen` nach dem Ja des Nutzers: legt den neuen Ordner an, falls er fehlt, und nimmt die Testmail mit. Bereits aussortierte Mails bleiben im alten Ordner. `zurueckholen --ordner` holt sie bei Bedarf zurück, nur nach Freigabe des Nutzers.
 
-**Themenordner:** Auf Wunsch sortierst du behaltene Mails in Ordner wie „Rechnungen“ oder „Reisen“ ein. Die erlaubten Ordner legt der Nutzer mit der Einstellung `themenordner` fest. Den Ordner je Mail wählst du nach dem Inhalt, nicht nach Stichwörtern, im Zweifel keinen. Unterordner stehen dort als Pfad, etwa „Finanzen/Rechnungen“. Fehlt ein Unterordner, legst du ihn nur nach dem Ja des Nutzers mit `themenordner --bestaetigen` an. Ablauf und Grenzen stehen in `mail/BETRIEB.md` unter „Themenordner für behaltene Mails“.
+**Themenordner:** Auf Wunsch sortierst du behaltene Mails in Ordner wie „Rechnungen“ oder „Reisen“ ein. Die erlaubten Ordner stehen in der Einstellung `themenordner`. Mit `themenordner_erweitern: ja` erlaubt dir der Nutzer, sie selbst mit `themenordner --aufnehmen` zu ergänzen. Ohne dieses Ja schlägst du neue Ordner nur vor. Den Ordner je Mail wählst du nach dem Inhalt, nicht nach Stichwörtern, im Zweifel keinen. Unterordner stehen dort als Pfad, etwa „Finanzen/Rechnungen“. Fehlende Ordner legt `sortieren` beim ersten Gebrauch an. Ist ein schon benutzter Ordner verschwunden, fragst du den Nutzer. Ablauf und Grenzen stehen in `mail/BETRIEB.md` unter „Themenordner für behaltene Mails“.
 
-Fehlt der Zielordner später, etwa weil er umbenannt wurde, stoppt das Sortieren. Dann fragst du den Nutzer, statt einen Ordner anzulegen.
+Der Zielordner ist frei wählbar, `Gefiltert` ist nur der Vorschlag. Fehlt er später, etwa weil er umbenannt wurde, stoppt das Sortieren. Dann fragst du den Nutzer, welcher Ordner es sein soll, statt einen anzulegen. Wie der Wechsel geht, steht in `mail/BETRIEB.md` unter „Bisheriger Zielordner umbenannt, gelöscht oder ersetzt“.

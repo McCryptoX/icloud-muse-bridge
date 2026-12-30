@@ -36,6 +36,9 @@ import icloud_kalender as k  # noqa: E402
 # Kein Test darf den echten Schlüssel im Benutzerprofil anlegen oder lesen.
 _SCHLUESSEL_TMP = tempfile.mkdtemp(prefix="icloud-schluessel-test-")
 os.environ["ICLOUD_MUSE_SCHLUESSEL"] = os.path.join(_SCHLUESSEL_TMP, "schluessel")
+# Ein Assistent mit eigenem Kennwortspeicher startet die Tests vielleicht mit gesetzten Variablen.
+for _name in ("ICLOUD_KONTO", "ICLOUD_APP_PASSWORT"):
+    os.environ.pop(_name, None)
 atexit.register(shutil.rmtree, _SCHLUESSEL_TMP, True)
 
 HOST = "https://p42-caldav.icloud.com:443"
@@ -1047,6 +1050,148 @@ class Zugang(Basis):
                 d = self.fehler("konfiguration", "zugang", "--einlesen", self._zip(name + ".zip", dateien))
                 self.assertNotIn(self.KENNWORT, json.dumps(d))
                 self.assertFalse(k.ZUGANG.exists())
+
+
+class ZugangVariablen(Basis):
+    """Ohne zugang.json aus ICLOUD_KONTO und ICLOUD_APP_PASSWORT. Eine vorhandene Datei gilt immer."""
+    KONTO, KENNWORT = "bot@example.invalid", "wxyz-abcd-efgh-ijkl"
+
+    def variablen(self, konto=KONTO, kennwort=KENNWORT):
+        werte = {n: w for n, w in zip(k.ZUGANG_VARIABLEN, (konto, kennwort)) if w is not None}
+        p = mock.patch.dict(os.environ, werte)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def lauf(self, *argv):
+        code, d = super().lauf(*argv)
+        text = json.dumps(d, ensure_ascii=False)
+        for geheim in (self.KENNWORT, self.KENNWORT.replace("-", ""), self.KONTO):
+            self.assertNotIn(geheim, text)
+        return code, d
+
+    def keine_spuren(self):
+        self.assertFalse(k.ZUGANG.exists())
+        self.assertFalse(Path(os.environ["ICLOUD_MUSE_SCHLUESSEL"]).parent.exists())
+        for p in self.tmp.rglob("*"):
+            if p.is_file():
+                inhalt = p.read_text(encoding="utf-8")
+                self.assertNotIn(self.KENNWORT, inhalt, p.name)
+                self.assertNotIn(self.KONTO, inhalt, p.name)
+
+    def test_ohne_datei_gelten_beide_variablen(self):
+        k.ZUGANG.unlink()
+        self.variablen()
+        d = self.ok("verbindung")
+        self.assertEqual((d["zugang"], d["zugang_verschluesselt"]), ("variable", None))
+        self.assertEqual(k.zugang_laden(), (self.KONTO, self.KENNWORT))
+        self.ok("termine", "--datum", "heute")
+        self.ok("einrichten", "--fragen")
+        self.ok("anlegen", "--kalender", "Privat", "--titel", "Test", "--datum", "morgen")
+        self.keine_spuren()
+
+    def test_ohne_zustandsordner(self):
+        shutil.rmtree(self.zustand)
+        self.variablen()
+        self.assertEqual(self.ok("verbindung")["zugang"], "variable")
+        self.keine_spuren()
+
+    def test_leerraum_wird_entfernt(self):
+        k.ZUGANG.unlink()
+        self.variablen(f" {self.KONTO}\n", " wxyz abcd\tefgh ijkl\n")
+        self.assertEqual(k.zugang_laden(), (self.KONTO, "wxyzabcdefghijkl"))
+
+    def test_unvollstaendig_nennt_die_fehlende(self):
+        k.ZUGANG.unlink()
+        for konto, kennwort, fehlt in ((None, self.KENNWORT, "ICLOUD_KONTO fehlt"), ("  ", self.KENNWORT, "ICLOUD_KONTO fehlt"),
+                                       (self.KONTO, None, "ICLOUD_APP_PASSWORT fehlt"),
+                                       (self.KONTO, "", "ICLOUD_APP_PASSWORT fehlt"),
+                                       (None, None, "Keine Zugangsdaten"), ("", " ", "Keine Zugangsdaten")):
+            with self.subTest(konto=konto, kennwort=kennwort), \
+                    mock.patch.dict(os.environ, {n: w for n, w in zip(k.ZUGANG_VARIABLEN, (konto, kennwort)) if w is not None}):
+                self.assertIn(fehlt, self.fehler("konfiguration", "verbindung")["fehler"])
+        self.assertEqual(self.server.log, [])
+        self.keine_spuren()
+
+    def test_ungueltige_werte_stoppen_vor_der_anmeldung(self):
+        k.ZUGANG.unlink()
+        for konto, kennwort, name in ((self.KONTO, "geheim", "ICLOUD_APP_PASSWORT"), (self.KONTO, "x" * 20, "ICLOUD_APP_PASSWORT"),
+                                      ("kein-konto", self.KENNWORT, "ICLOUD_KONTO"), ("a@b.de\x00", self.KENNWORT, "ICLOUD_KONTO"),
+                                      (f"{self.KENNWORT}@example.invalid", self.KENNWORT, "ICLOUD_KONTO")):
+            if "\x00" in konto:
+                konto = konto.replace("\x00", "\x01")  # Umgebungsvariablen können kein Nullbyte enthalten
+            with self.subTest(konto=konto, kennwort=kennwort), \
+                    mock.patch.dict(os.environ, dict(zip(k.ZUGANG_VARIABLEN, (konto, kennwort)))):
+                d = self.fehler("konfiguration", "verbindung")
+                self.assertTrue(d["fehler"].startswith(name), d)
+                self.assertNotIn(kennwort, d["fehler"])
+        self.assertEqual(self.server.log, [])
+
+    def test_vorhandene_datei_gilt_immer(self):
+        self.ok("verbindung")  # stellt die Klartextdatei um, wie bisher
+        vorher = k.ZUGANG.read_bytes()
+        ohne = self.ok("verbindung")
+        self.assertEqual((ohne["zugang"], ohne["zugang_verschluesselt"]), ("verschluesselt", True))
+        for konto, kennwort in ((self.KONTO, self.KENNWORT), (self.KONTO, None), (None, self.KENNWORT), ("", "falsch")):
+            with self.subTest(konto=konto, kennwort=kennwort), \
+                    mock.patch.dict(os.environ, {n: w for n, w in zip(k.ZUGANG_VARIABLEN, (konto, kennwort)) if w is not None}):
+                self.assertEqual(self.ok("verbindung"), ohne)
+                self.assertEqual(k.zugang_laden(), ("konto@example.invalid", "abcd-efgh-ijkl-mnop"))
+        self.assertEqual(k.ZUGANG.read_bytes(), vorher)
+
+    def test_unbrauchbare_datei_weicht_nicht_auf_variablen_aus(self):
+        self.variablen()
+        def kaputt():
+            k.ZUGANG.write_text("{", encoding="utf-8")
+        def leer():
+            k.ZUGANG.write_text("", encoding="utf-8")
+        def rechte():
+            k.ZUGANG.chmod(0o644)
+        def link_ins_leere():
+            k.ZUGANG.unlink()
+            k.ZUGANG.symlink_to(self.tmp / "fehlt")
+        def ordner():
+            k.ZUGANG.unlink()
+            k.ZUGANG.mkdir()
+        for fall in (kaputt, leer, rechte, link_ins_leere, ordner):
+            with self.subTest(fall.__name__):
+                fall()
+                self.server.log.clear()
+                code, d = self.lauf("verbindung")
+                self.assertEqual((code, d["ok"]), (1, False), d)
+                self.assertEqual(self.server.log, [])
+
+    def test_verlinkter_zustandsordner_ohne_datei_stoppt(self):
+        k.ZUGANG.unlink()
+        self.variablen()
+        link = self.tmp / "link"
+        link.symlink_to(self.zustand)
+        with mock.patch.object(k, "ZUGANG", link / "zugang.json"):
+            self.assertIn("Symlinks", self.fehler("konfiguration", "verbindung")["fehler"])
+
+    def test_kontowechsel_nutzt_keinen_fremden_cache(self):
+        k.ZUGANG.unlink()
+        self.variablen()
+        self.ok("verbindung")
+        self.assertIsNotNone(k.cache_laden(self.KONTO))
+        self.assertIsNone(k.cache_laden("anderes@example.invalid"))
+
+    def test_abgelehnte_anmeldung_nennt_die_quelle(self):
+        k.ZUGANG.unlink()
+        self.variablen()
+        k.zugang_laden()
+        antwort = urllib.error.HTTPError("https://caldav.icloud.com/", 401, "nein", {}, io.BytesIO(b""))
+        self.addCleanup(antwort.close)
+        self.patches[-1].stop()  # echte HTTP-Schicht, ohne Netz
+        try:
+            sitzung = k.Sitzung(self.KONTO, self.KENNWORT)
+            with mock.patch.object(k.urllib.request, "urlopen", side_effect=antwort), self.assertRaises(k.Fehler) as f:
+                sitzung.anfrage("PROPFIND", "https://caldav.icloud.com/")
+        finally:
+            self.patches[-1].start()
+        self.assertEqual(f.exception.art, "anmeldung")
+        self.assertIn("ICLOUD_APP_PASSWORT", str(f.exception))
+        self.assertNotIn(self.KENNWORT, str(f.exception))
+        self.assertNotIn(self.KONTO, str(f.exception))
 
 
 class ZugangPruefbericht(Zugang):
