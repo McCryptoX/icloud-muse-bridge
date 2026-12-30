@@ -71,7 +71,7 @@ Kein Paket wird auf eine ältere Version gesetzt, auch nicht nach einer Teilinst
 ## Weitere Befehle
 
 - `ueberspringen --release N` und `installieren --release N`: N ist mindestens 1. `update.json` wird vor jedem Speichern vollständig geprüft.
-- `status`: Modus, installiertes Release, Versionen, Übersprungenes, Signaturprüfung, letzte Prüfung. Steht dort `NICHT BEREIT`, nimmt der Updater kein Release an: dem Nutzer berichten.
+- `status`: Modus, installiertes Release, Versionen, Übersprungenes, Signaturprüfung, letzte Prüfung. `UNVOLLSTÄNDIG` heißt, dass ein Release nach einem Abbruch nicht fertig installiert ist: nach Rückfrage `installieren` wiederholen oder `zurueck` ausführen. `ABWEICHEND` heißt, dass Dateien nach der Installation geändert wurden: dem Nutzer berichten. Steht dort `NICHT BEREIT`, nimmt der Updater kein Release an: dem Nutzer berichten.
 - `pruefen --jetzt`: sofort prüfen, auch wenn heute schon geprüft wurde.
 
 ## Grenzen

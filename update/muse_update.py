@@ -42,6 +42,7 @@ AENDERUNGEN = """1.4.0
   Jedes Release braucht zwei gültige Signaturen: ML-DSA-87 (quantensicher) und ECDSA P-521, beide mit
   neuen, nur dafür erzeugten Schlüsseln. Der bisherige Schlüssel gilt nicht mehr. Manifest und Signaturen
   kommen in einer Datei (release/v2/STAND.json), die Prüfsummen sind SHA-512.
+  status nennt ein nicht fertig installiertes Release und nachträglich geänderte Dateien.
 1.3.1
   Eine volle Platte wird als Grund genannt und sperrt das Release nicht mehr für die Automatik. Die Dateien
   für das Zurücksetzen liegen vor dem ersten Austausch bereit, auch bei voller Platte bleibt so eine
@@ -1212,6 +1213,17 @@ def cmd_status(a, upd):
         if inst:
             v = Updater.installierte_version(Path(inst["pfad"]), PAKETE[paket][1])
             print(f"  {paket}: {v or 'fehlt'} in {inst['pfad']}")
+            # Nach einem harten Abbruch kann das Hauptprogramm schon neu sein, der Rest aber nicht.
+            li = d.get("letzte_installation") or {}
+            summen = (li.get("summen") or {}).get(paket)
+            if summen:
+                daten = {name: _lies_regulaer(Path(inst["pfad"]) / name) for name in summen}
+                passt = all(daten[n] is not None and hashlib.sha256(daten[n]).hexdigest() == h for n, h in summen.items())
+                if (d.get("paket_release") or {}).get(paket) != li["release"]:
+                    print(f"    UNVOLLSTÄNDIG: Release {li['release']} wurde hier nicht fertig installiert. "
+                          f"installieren --release {li['release']} wiederholen oder zurueck ausführen.")
+                elif not passt:
+                    print(f"    ABWEICHEND: Dateien passen nicht zu Release {li['release']}.")
     if d.get("uebersprungen"):
         print("Übersprungen: " + ", ".join(map(str, d["uebersprungen"])))
     if d.get("fehlgeschlagen"):

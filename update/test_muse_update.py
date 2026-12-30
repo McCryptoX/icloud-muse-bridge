@@ -777,6 +777,24 @@ class Ablauf(unittest.TestCase):
         self.assertIn("Modus fragen", text)
         self.assertIn("mail: 1", text)
 
+    def test_status_nennt_unvollstaendigen_und_geaenderten_stand(self):
+        self.veroeffentlichen(2, {"mail": "2"})
+        self.ok("installieren", "--release", "2")
+        text = self.ok("status")
+        self.assertNotIn("UNVOLLSTÄNDIG", text)
+        self.assertNotIn("ABWEICHEND", text)
+        programm = self.inst["mail"] / "icloud_mail.py"
+        programm.write_bytes(programm.read_bytes() + b"# geaendert\n")
+        self.assertIn("ABWEICHEND", self.ok("status"))
+        self.ok("installieren", "--release", "2")
+        # Wie nach einem harten Abbruch: Rückweg gespeichert, Paket nie als fertig vermerkt.
+        d = self.zustand()
+        del d["paket_release"]["mail"]
+        (self.z / "update.json").write_text(json.dumps(d))
+        self.assertIn("UNVOLLSTÄNDIG: Release 2", self.ok("status"))
+        self.ok("zurueck")
+        self.assertNotIn("UNVOLLSTÄNDIG", self.ok("status"))
+
 
 class Pruefbericht(Ablauf):
     """Regressionsfälle aus dem Prüfbericht zu Release 4 (Nummern im Testnamen)."""
