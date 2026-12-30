@@ -37,12 +37,18 @@
 /update/*
 !/update/muse_update.py
 !/update/test_muse_update.py
+!/update/mldsa87.py
+!/update/mldsa87_vektoren.json
+!/update/test_mldsa87.py
 !/update/BETRIEB.md
 
 !/release/
 /release/*
 !/release/STAND.json
 !/release/STAND.json.sig
+!/release/v2/
+/release/v2/*
+!/release/v2/STAND.json
 
 # Sicherheitsnetz, auch für später hinzugefügte Unterordner.
 zustand/

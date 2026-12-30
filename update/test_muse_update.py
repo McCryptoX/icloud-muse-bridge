@@ -8,6 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import muse_update as u
 
 # ---------- Vektoren aus ssh-keygen -Y sign mit einem synthetischen Testschlüssel ----------
+# Aus der Zeit vor 1.4.0, deshalb mit dem früheren Namensraum.
+ALTER_ZWECK = b"icloud-muse-bridge-release"
 SCHLUESSEL_A = "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAFuYKgEk00oCUHIqJgvetLlQDIncOVQatBJN/bXZrsL9y6r+WC97qlM0eZWJ7YChskMoRQIKgIl8uIvmbnH5AIwwQFJ0vmDBv7Dp+9Kjx+b4NO6wBjUR12yJ245VbT5QkK+aA9HetHOpv7wlsMqe9nQeY/x+IWN2bZu0E7indvTtWpHxQ=="
 NACHRICHT = b'{"format":1,"beispiel":"synthetisch"}\n'
 SIG_GUT = b"""-----BEGIN SSH SIGNATURE-----
@@ -55,6 +57,120 @@ C3yEcD8ao4bisg8HehoXtcmkXusZPT2Llg4goz2twGWTo=
 -----END SSH SIGNATURE-----
 """
 
+# ---------- Echte Doppelsignatur: ssh-keygen und OpenSSL 3.5.10 mit weggeworfenen Testschlüsseln ----------
+ECHT_P521 = (
+    "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBACB8sP5O+FDdYGcyCvF8aPPKkMbz5ojaw8xKI"
+    "rqkHbHOsXH2qnuo3U4i7X4iu4Ki+7ulkinTygmSOF/3LYvKE4gKgAX3msDOjTyrcdyE/uu0a/LBRUfbi8KFm0FDyOu3JaU06eOs45TcAeKpUGL"
+    "S9k+zdy7J/Q0fcWZHCtV+m+nmwfKDg=="
+)
+ECHT_MLDSA87 = (
+    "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"
+)
+ECHT_STAND = {
+    "manifest": '{"format": 2, "release": 2, "datum": "2026-12-30", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pakete": {"mail": {"version": "2", "dateien": {"icloud_mail.py": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}}}, "aenderungen": ["Synthetisch: Prüfung mit Umlaut"]}\n',
+    "signatur_p521": """-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAAKwAAAATZWNkc2Etc2hhMi1uaXN0cDUyMQAAAAhuaXN0cDUyMQAAAI
+UEAIHyw/k74UN1gZzIK8Xxo88qQxvPmiNrDzEoiuqQdsc6xcfaqe6jdTiLtfiK7gqL7u6W
+SKdPKCZI4X/cti8oTiAqABfeawM6NPKtx3IT+67Rr8sFFR9uLwoWbQUPI67clpTTp46zjl
+NwB4qlQYtL2T7N3Lsn9DR9xZkcK1X6b6ebB8oOAAAAHWljbG91ZC1tdXNlLWJyaWRnZS1y
+ZWxlYXNlLXYyAAAAAAAAAAZzaGE1MTIAAACmAAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAA
+CLAAAAQVutNB7Cp1EaumDQ/uk9+38E5jvr0xF+FaWYGGNhM9LfohHcdAlYEHZMqaP0aHwB
+mLwx3YFj4dBgSI3HSRPV+2ZbAAAAQgHNjupntDfnR4EL74J4XL7qOJ30UJLdq3NYi4xijj
+1r3m+cNugfgW1eWlV48UgZBMqdzQlAN/1vmupuEhF0E/dN3w==
+-----END SSH SIGNATURE-----
+""",
+    "signatur_mldsa87": (
+    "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"
+    "CxAcISwyPg=="
+),
+}
+
 # ---------- Signieren nur für Tests (synthetischer Schlüssel, nirgends sonst verwendet) ----------
 TEST_D = int.from_bytes(hashlib.sha512(b"icloud-muse-bridge synthetischer Testschluessel").digest(), "big") % u.P521.n
 
@@ -101,29 +217,38 @@ class Kurve(unittest.TestCase):
         self.assertEqual(k.n.bit_length(), 521)
         self.assertEqual(u._mal(k, k.n + 1, k.G), k.G)
 
-    def test_eingetragener_release_schluessel_ist_gueltig(self):
-        blob, q = u.schluessel_lesen(u.RELEASE_SCHLUESSEL)
-        self.assertTrue(u._auf_kurve(u.P521, q))
-        self.assertNotIn("@", u.RELEASE_SCHLUESSEL)
+    def test_eingetragene_release_schluessel_sind_beide_leer_oder_beide_gueltig(self):
+        self.assertEqual(bool(u.RELEASE_SCHLUESSEL_P521), bool(u.RELEASE_SCHLUESSEL_MLDSA87))
+        if u.RELEASE_SCHLUESSEL_P521:
+            _, q = u.schluessel_lesen(u.RELEASE_SCHLUESSEL_P521)
+            self.assertTrue(u._auf_kurve(u.P521, q))
+            self.assertEqual(len(u.RELEASE_SCHLUESSEL_P521.split()), 2)  # ohne Kommentar, also ohne Namen
+            u._base64_genau(u.RELEASE_SCHLUESSEL_MLDSA87, 2592, "ML-DSA-87-Schlüssel")
+            self.assertNotIn(u.RELEASE_SCHLUESSEL_P521, (ECHT_P521, SCHLUESSEL_A, test_schluessel()[0]))
+            self.assertNotEqual(u.RELEASE_SCHLUESSEL_MLDSA87, ECHT_MLDSA87)
 
 
 class Signatur(unittest.TestCase):
     def test_ssh_keygen_signatur_wird_angenommen(self):
-        u.signatur_pruefen(NACHRICHT, SIG_GUT, SCHLUESSEL_A)
-        u.signatur_pruefen(b"", SIG_LEER, SCHLUESSEL_A)
+        u.signatur_pruefen(NACHRICHT, SIG_GUT, SCHLUESSEL_A, ALTER_ZWECK)
+        u.signatur_pruefen(b"", SIG_LEER, SCHLUESSEL_A, ALTER_ZWECK)
+
+    def test_signatur_mit_frueherem_zweck_gilt_nicht_mehr(self):
+        with self.assertRaisesRegex(u.SignaturFehler, "anderen Zweck"):
+            u.signatur_pruefen(NACHRICHT, SIG_GUT, SCHLUESSEL_A)
 
     def test_veraenderte_nachricht(self):
         for n in (NACHRICHT + b" ", NACHRICHT[:-1], NACHRICHT.replace(b"1", b"2"), b""):
             with self.subTest(n=n), self.assertRaises(u.SignaturFehler):
-                u.signatur_pruefen(n, SIG_GUT, SCHLUESSEL_A)
+                u.signatur_pruefen(n, SIG_GUT, SCHLUESSEL_A, ALTER_ZWECK)
 
     def test_anderer_namensraum_und_fremder_schluessel(self):
         with self.assertRaisesRegex(u.SignaturFehler, "anderen Zweck"):
-            u.signatur_pruefen(NACHRICHT, SIG_NAMENSRAUM, SCHLUESSEL_A)
+            u.signatur_pruefen(NACHRICHT, SIG_NAMENSRAUM, SCHLUESSEL_A, ALTER_ZWECK)
         with self.assertRaisesRegex(u.SignaturFehler, "nicht vom Release-Schlüssel"):
-            u.signatur_pruefen(NACHRICHT, SIG_FREMDER_SCHLUESSEL, SCHLUESSEL_A)
+            u.signatur_pruefen(NACHRICHT, SIG_FREMDER_SCHLUESSEL, SCHLUESSEL_A, ALTER_ZWECK)
         with self.assertRaisesRegex(u.SignaturFehler, "nicht vom Release-Schlüssel"):
-            u.signatur_pruefen(NACHRICHT, SIG_GUT)
+            u.signatur_pruefen(NACHRICHT, SIG_GUT, test_schluessel()[0], ALTER_ZWECK)
 
     def test_jedes_veraenderte_byte_wird_abgelehnt(self):
         roh = u._armor_lesen(SIG_GUT)
@@ -188,8 +313,96 @@ class Signatur(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+def ersatz_mldsa87(pk, nachricht, zweck):
+    """Platzhalter für die Ablauftests: bindet Schlüssel, Zweck und Nachricht wie eine echte Signatur."""
+    return hashlib.shake_256(pk + zweck + nachricht).digest(4627)
+
+
+def stand(roh, p521=None, mldsa87=None):
+    """release/v2/STAND.json für die Ablauftests."""
+    return json.dumps({"manifest": roh.decode(), "signatur_p521": (p521 or signieren(roh)).decode(),
+                       "signatur_mldsa87": base64.b64encode(
+                           mldsa87 or ersatz_mldsa87(TEST_PK, roh, u.NAMENSRAUM)).decode()}).encode()
+
+
+TEST_PK = hashlib.shake_256(b"synthetisch").digest(2592)
+
+
+class Doppelsignatur(unittest.TestCase):
+    """Mit der echten ML-DSA-87-Prüfung und einer Datei, die ssh-keygen und OpenSSL signiert haben."""
+
+    def pruefen(self, h, p521=ECHT_P521, mldsa=ECHT_MLDSA87):
+        return u.stand_pruefen(h if isinstance(h, bytes) else json.dumps(h).encode(), p521, mldsa)
+
+    def test_echte_datei_wird_angenommen(self):
+        roh = self.pruefen(ECHT_STAND)
+        self.assertEqual(roh, ECHT_STAND["manifest"].encode())
+        self.assertEqual(u.manifest_pruefen(roh)["release"], 2)
+
+    def test_jede_signatur_ist_fuer_sich_noetig(self):
+        def kaputt(text, stelle):
+            return text[:stelle] + ("A" if text[stelle] != "A" else "B") + text[stelle + 1:]
+        with self.assertRaisesRegex(u.SignaturFehler, "ML-DSA-87"):
+            self.pruefen(dict(ECHT_STAND, signatur_mldsa87=kaputt(ECHT_STAND["signatur_mldsa87"], 500)))
+        with self.assertRaises(u.SignaturFehler):
+            self.pruefen(dict(ECHT_STAND, signatur_p521=kaputt(ECHT_STAND["signatur_p521"], 400)))
+        with self.assertRaises(u.SignaturFehler):
+            self.pruefen(ECHT_STAND, p521=test_schluessel()[0])
+        with self.assertRaisesRegex(u.SignaturFehler, "ML-DSA-87"):
+            self.pruefen(ECHT_STAND, mldsa=base64.b64encode(TEST_PK).decode())
+        neu = ECHT_STAND["manifest"].replace('"release": 2', '"release": 3')
+        self.assertNotEqual(neu, ECHT_STAND["manifest"])
+        with self.assertRaises(u.SignaturFehler):
+            self.pruefen(dict(ECHT_STAND, manifest=neu))
+        # Nur die klassische Signatur neu und gültig: Die quantensichere hält allein.
+        with self.assertRaisesRegex(u.SignaturFehler, "ML-DSA-87-Signatur ungültig"):
+            self.pruefen(dict(ECHT_STAND, manifest=neu, signatur_p521=signieren(neu.encode()).decode()),
+                         p521=test_schluessel()[0])
+
+    def test_anderer_zweck_gilt_nicht(self):
+        with mock.patch.object(u, "NAMENSRAUM", b"anderer-zweck"), self.assertRaises(u.SignaturFehler):
+            u.mldsa87_pruefen(ECHT_STAND["manifest"].encode(), ECHT_STAND["signatur_mldsa87"], ECHT_MLDSA87)
+
+    def test_kaputte_huellen(self):
+        sig = ECHT_STAND["signatur_mldsa87"]
+        faelle = [b"", b"\xff", b"[]", b"[" * 100000, b'{"a":' * 20000, {}, dict(ECHT_STAND, mehr="x"),
+                  {k: v for k, v in ECHT_STAND.items() if k != "signatur_mldsa87"},
+                  {k: v for k, v in ECHT_STAND.items() if k != "signatur_p521"}]
+        faelle += [dict(ECHT_STAND, **{k: w}) for k in ECHT_STAND for w in (None, "", 1, [], True, "ä", "\ud800")]
+        faelle += [dict(ECHT_STAND, signatur_mldsa87=w)
+                   for w in (sig + "\n", " " + sig, sig[:-4], sig + "AAAA", sig.replace("A", "-", 1))]
+        for h in faelle:
+            with self.subTest(h=str(h)[:60]), self.assertRaises(u.SignaturFehler):
+                self.pruefen(h)
+
+    def test_ohne_schluessel_oder_modul_wird_nichts_angenommen(self):
+        for p521, mldsa in (("", ""), (ECHT_P521, ""), ("", ECHT_MLDSA87)):
+            with self.subTest(p521=bool(p521)), self.assertRaisesRegex(u.UpdateFehler, "keine Release-Schlüssel"):
+                self.pruefen(ECHT_STAND, p521=p521, mldsa=mldsa)
+        with mock.patch.object(u, "mldsa87", None), self.assertRaisesRegex(u.UpdateFehler, "mldsa87.py fehlt"):
+            self.pruefen(ECHT_STAND)
+
+    def test_nur_genau_true_zaehlt(self):
+        for antwort in (None, 1, "ja", False):
+            with self.subTest(antwort=antwort), mock.patch.object(u.mldsa87, "gueltig", return_value=antwort), \
+                    self.assertRaises(u.SignaturFehler):
+                self.pruefen(ECHT_STAND)
+
+    def test_programm_startet_ohne_mldsa87(self):
+        # Harter Abbruch beim Einsetzen: zurueck muss dann trotzdem laufen.
+        with tempfile.TemporaryDirectory() as t:
+            shutil.copy(u.__file__, t)
+            for inhalt in (None, "kaputt(", "gueltig = 1\n"):
+                if inhalt is not None:
+                    Path(t, "mldsa87.py").write_text(inhalt)
+                r = subprocess.run([sys.executable, "-B", "muse_update.py", "zurueck"], cwd=t, capture_output=True,
+                                   text=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("GESTOPPT: Noch nicht eingerichtet", r.stderr)
+
+
 def manifest(release=2, pakete=None, aenderungen=("Synthetische Änderung",), commit="a" * 40):
-    return {"format": 1, "release": release, "datum": "2026-12-18", "commit": commit,
+    return {"format": 2, "release": release, "datum": "2026-12-18", "commit": commit,
             "pakete": pakete or {}, "aenderungen": list(aenderungen)}
 
 
@@ -198,19 +411,27 @@ class Manifest(unittest.TestCase):
         return json.dumps(m).encode()
 
     def test_gueltig(self):
-        m = manifest(pakete={"mail": {"version": "2026-12-18.18", "dateien": {"icloud_mail.py": "0" * 64}}})
+        m = manifest(pakete={"mail": {"version": "2026-12-18.18", "dateien": {"icloud_mail.py": "0" * 128}}})
         self.assertEqual(u.manifest_pruefen(self.roh(m))["release"], 2)
 
+    def test_altes_format_nimmt_nur_der_release_bau_an(self):
+        alt = manifest(pakete={"mail": {"version": "1", "dateien": {"icloud_mail.py": "0" * 64}}})
+        alt["format"] = 1
+        self.assertEqual(u.manifest_pruefen(self.roh(alt), format=1)["release"], 2)
+        for m in (alt, dict(alt, format=2), dict(alt, format=True), dict(alt, format=2.0)):
+            with self.subTest(m=m), self.assertRaises(u.UpdateFehler):
+                u.manifest_pruefen(self.roh(m))
+
     def test_ungueltig(self):
-        gut = {"version": "1.0", "dateien": {"icloud_mail.py": "0" * 64}}
+        gut = {"version": "1.0", "dateien": {"icloud_mail.py": "0" * 128}}
         faelle = [
             dict(manifest(pakete={"mail": gut}), extra=1),
             manifest(pakete={"fremd": gut}),
-            manifest(pakete={"mail": {"version": "1.0", "dateien": {"../icloud_mail.py": "0" * 64}}}),
-            manifest(pakete={"mail": {"version": "1.0", "dateien": {"icloud_mail.py": "0" * 64, "zustand": "0" * 64}}}),
-            manifest(pakete={"mail": {"version": "1.0", "dateien": {"bestand.py": "0" * 64}}}),
+            manifest(pakete={"mail": {"version": "1.0", "dateien": {"../icloud_mail.py": "0" * 128}}}),
+            manifest(pakete={"mail": {"version": "1.0", "dateien": {"icloud_mail.py": "0" * 128, "zustand": "0" * 128}}}),
+            manifest(pakete={"mail": {"version": "1.0", "dateien": {"bestand.py": "0" * 128}}}),
             manifest(pakete={"mail": {"version": "1.0", "dateien": {"icloud_mail.py": "XYZ"}}}),
-            manifest(pakete={"mail": {"version": "1 0", "dateien": {"icloud_mail.py": "0" * 64}}}),
+            manifest(pakete={"mail": {"version": "1 0", "dateien": {"icloud_mail.py": "0" * 128}}}),
             manifest(release=0, pakete={"mail": gut}),
             manifest(release=True, pakete={"mail": gut}),
             manifest(pakete={"mail": gut}, commit="main"),
@@ -260,8 +481,11 @@ class Ablauf(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="icloud-update-ablauf-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.schluessel, _ = test_schluessel()
-        for ziel, wert in ((u, "RELEASE_SCHLUESSEL"),):
-            p = mock.patch.object(ziel, wert, self.schluessel)
+        for ziel, name, wert in (
+                (u, "RELEASE_SCHLUESSEL_P521", self.schluessel),
+                (u, "RELEASE_SCHLUESSEL_MLDSA87", base64.b64encode(TEST_PK).decode()),
+                (u.mldsa87, "gueltig", lambda pk, n, sig, zweck: sig == ersatz_mldsa87(pk, n, zweck))):
+            p = mock.patch.object(ziel, name, wert)
             p.start()
             self.addCleanup(p.stop)
         p = mock.patch.dict(os.environ, {"ICLOUD_MUSE_SCHLUESSEL": "/nirgends", "ICLOUD_APP_PASSWORT": "x"})
@@ -302,13 +526,12 @@ class Ablauf(unittest.TestCase):
         pakete, commit = {}, hashlib.sha1(str(release).encode()).hexdigest()
         for paket, version in versionen.items():
             inhalt = dateien(paket, version, tests.get(paket, TESTDATEI) if tests else TESTDATEI)
-            pakete[paket] = {"version": version, "dateien": {n: hashlib.sha256(d).hexdigest() for n, d in inhalt.items()}}
+            pakete[paket] = {"version": version, "dateien": {n: hashlib.sha512(d).hexdigest() for n, d in inhalt.items()}}
             for name, daten in inhalt.items():
                 url = u.DATEI_URL.format(repo=u.REPO, commit=commit, ordner=u.PAKETE[paket][0], name=name)
                 self.netz[url] = aendern(name, daten) if aendern else daten
         roh = (json.dumps(manifest(release=release, pakete=pakete, commit=commit), indent=1) + "\n").encode()
-        self.netz[u.MANIFEST_URL] = roh
-        self.netz[u.SIGNATUR_URL] = signatur(roh) if signatur else signieren(roh)
+        self.netz[u.STAND_URL] = signatur(roh) if signatur else stand(roh)
 
     def lauf(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -385,7 +608,7 @@ class Ablauf(unittest.TestCase):
         self.assertEqual(self.version("mail"), "1")
 
     def test_ungueltige_signatur_installiert_nichts(self):
-        self.veroeffentlichen(2, {"mail": "2"}, signatur=lambda roh: signieren(roh, d=TEST_D + 7))
+        self.veroeffentlichen(2, {"mail": "2"}, signatur=lambda roh: stand(roh, p521=signieren(roh, d=TEST_D + 7)))
         self.ok("modus", "automatisch")
         text = self.stopp("pruefen")
         self.assertIn("SIGNATUR UNGÜLTIG", text)
@@ -393,9 +616,42 @@ class Ablauf(unittest.TestCase):
         self.stopp("installieren", "--release", "2")
         self.assertEqual(self.version("mail"), "1")
 
+    def test_nur_eine_gueltige_signatur_installiert_nichts(self):
+        self.ok("modus", "automatisch")
+        self.veroeffentlichen(2, {"mail": "2"}, signatur=lambda roh: stand(roh, mldsa87=bytes(4627)))
+        for befehl in (("pruefen",), ("installieren", "--release", "2")):
+            text = self.stopp(*befehl)
+            self.assertIn("SIGNATUR UNGÜLTIG (ML-DSA-87-Signatur ungültig.)", text)
+        self.assertEqual(self.version("mail"), "1")
+        self.assertEqual(self.abrufe, [u.STAND_URL] * 2)  # keine Programmdatei geladen
+
+    def test_update_json_bleibt_fuer_aeltere_updater_lesbar(self):
+        # Bis 1.3.x sind in letzte_installation.summen nur SHA-256 erlaubt.
+        self.veroeffentlichen(2, {"mail": "2", "update": "2"})
+        self.ok("installieren", "--release", "2")
+        for paket, summen in self.zustand()["letzte_installation"]["summen"].items():
+            for name, summe in summen.items():
+                self.assertEqual(summe, hashlib.sha256((self.inst[paket] / name).read_bytes()).hexdigest())
+
+    def test_zurueck_vom_uebergangsrelease_nennt_den_weg_zurueck(self):
+        n = u.UEBERGANG_RELEASE
+        self.veroeffentlichen(n, {"mail": "2", "update": "2"})
+        self.ok("installieren", "--release", str(n))
+        self.assertIn(f"installieren --release {n}", self.ok("zurueck"))
+        self.veroeffentlichen(n + 1, {"mail": "3", "update": "3"})
+        self.ok("installieren", "--release", str(n + 1))
+        self.assertNotIn("WICHTIG", self.ok("zurueck"))
+
+    def test_status_nennt_die_signaturpruefung(self):
+        self.assertIn("Signaturprüfung: ML-DSA-87 und ECDSA P-521", self.ok("status"))
+        with mock.patch.object(u, "mldsa87", None):
+            self.assertIn("NICHT BEREIT", self.ok("status"))
+
     def test_manifest_nach_signatur_veraendert(self):
         self.veroeffentlichen(2, {"mail": "2"})
-        self.netz[u.MANIFEST_URL] = self.netz[u.MANIFEST_URL].replace(b'"2"', b'"9"')
+        vorher = self.netz[u.STAND_URL]
+        self.netz[u.STAND_URL] = vorher.replace(b'\\"2\\"', b'\\"9\\"')
+        self.assertNotEqual(self.netz[u.STAND_URL], vorher)
         self.assertIn("SIGNATUR UNGÜLTIG", self.stopp("installieren", "--release", "2"))
 
     def test_veraenderte_datei_installiert_nichts(self):
@@ -1082,11 +1338,11 @@ class Pruefbericht6(Pruefbericht):
             (self.inst["kalender"] / name).write_bytes(daten)
         self.ok("modus", "automatisch")
         self.veroeffentlichen(2, {"kalender": "2"})
-        manifest_abrufe = lambda: len([a for a in self.abrufe if a in (u.MANIFEST_URL, u.SIGNATUR_URL)])
+        manifest_abrufe = lambda: len([a for a in self.abrufe if a == u.STAND_URL])
         self.assertIn("ältere Version", self.lauf("pruefen")[1])
-        self.assertEqual(manifest_abrufe(), 2)
+        self.assertEqual(manifest_abrufe(), 1)
         self.assertIn("HEUTE-SCHON-GEPRUEFT", self.ok("pruefen"))
-        self.assertEqual(manifest_abrufe(), 2)
+        self.assertEqual(manifest_abrufe(), 1)
         self.assertIn(2, self.zustand()["fehlgeschlagen"])
         self.assertEqual(self.version("kalender"), "3")
         # Mit --jetzt kommt ein Angebot statt eines weiteren automatischen Versuchs.

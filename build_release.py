@@ -2,19 +2,26 @@
 """Baut die Muse-Pakete nur aus bekannten Projektdateien.
 
     python3 build_release.py
-    python3 build_release.py --manifest AENDERUNGEN.txt   (nach dem Commit: release/STAND.json)
-    python3 build_release.py --signieren SCHLUESSEL.pub    (signiert mit ssh-keygen, auch über den Agent)
-    python3 build_release.py --release-pruefen             (Signatur und Prüfsummen gegen den Commit)
+    python3 build_release.py --testsignatur ORDNER         (Probe für Schlüssel und Sicherung, ändert nichts)
+    python3 build_release.py --manifest AENDERUNGEN.txt    (nach dem Commit: Manifest vorbereiten)
+    python3 build_release.py --signieren-alt SCHLUESSEL.pub  (nur Release 13: alte Adresse, alter Schlüssel)
+    python3 build_release.py --signieren ORDNER            (beide Signaturen: release/v2/STAND.json)
+    python3 build_release.py --release-pruefen             (Signaturen und Prüfsummen gegen den Commit)
 
 Ergebnis in dist/:
   icloud-mail-<version>.zip, icloud-kalender-<version>.zip, icloud-update-<version>.zip
   SHA256SUMS   (Prüfsummen der ZIPs, Format von sha256sum)
   INHALT.txt   (Prüfsummen jeder Datei je Paket)
 
-Release: release/STAND.json nennt Releasenummer, Commit, Versionen und die SHA-256 jeder Datei.
-release/STAND.json.sig ist die SSH-Signatur (Namensraum icloud-muse-bridge-release). Das
-Update-Programm installiert nur, was dazu passt. Die Dateien werden aus dem Commit gelesen,
-nicht aus dem Arbeitsordner.
+Release: release/v2/STAND.json enthält das Manifest (Releasenummer, Commit, Versionen, SHA-512 jeder
+Datei) und zwei Signaturen darüber: ECDSA P-521 (ssh-keygen) und ML-DSA-87 (OpenSSL ab 3.5), beide mit
+der Zweckangabe icloud-muse-bridge-release-v2. Das Update-Programm installiert nur, was zu beiden
+passt. Die Dateien werden aus dem Commit gelesen, nicht aus dem Arbeitsordner.
+
+ORDNER enthält release-klassisch, release-klassisch.pub, release-mldsa87.pem, release-mldsa87.pub.pem.
+
+Unter release/STAND.json bleibt für immer Release 13 liegen, mit dem früheren Schlüssel signiert.
+Ältere Updater kommen nur darüber weiter.
 
 Gleichlauf: Der Zugangs- und Verschlüsselungsteil steht in Mail und Kalender je einmal.
 Weicht er außer an den in GLEICHLAUF_ERLAUBT genannten Zeilen ab, bricht der Build ab.
@@ -27,14 +34,17 @@ nicht ins Repository.
 from __future__ import annotations
 
 import argparse
+import base64
 import difflib
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from datetime import date
 from pathlib import Path
@@ -55,11 +65,26 @@ PAKETE = {
         "einstellungen.example.json", "zugang.example.json",
     ), r'^VERSION = "([^"]+)"'),
     "icloud-update": ("update", (
-        "muse_update.py", "test_muse_update.py", "BETRIEB.md",
+        "muse_update.py", "mldsa87.py", "mldsa87_vektoren.json", "test_muse_update.py", "test_mldsa87.py",
+        "BETRIEB.md",
     ), r'^VERSION = "([^"]+)"'),
 }
 RELEASE = ROOT / "release"
-MANIFEST = RELEASE / "STAND.json"
+STAND = RELEASE / "v2" / "STAND.json"
+ENTWURF = DIST / "MANIFEST-unsigniert.json"
+NAME_P521, NAME_MLDSA, NAME_MLDSA_PUB = "release-klassisch", "release-mldsa87.pem", "release-mldsa87.pub.pem"
+# SubjectPublicKeyInfo für ML-DSA-87 (OID 2.16.840.1.101.3.4.3.19), danach folgen die 2592 Byte.
+SPKI_MLDSA87 = bytes.fromhex("30820a32300b060960864801650304031303820a2100")
+# Alte Adresse und früherer Release-Schlüssel, nur noch bis zum Übergangsrelease.
+ALT = RELEASE / "STAND.json"
+ALT_SIG = RELEASE / "STAND.json.sig"
+ALT_ZWECK = b"icloud-muse-bridge-release"
+ALT_SCHLUESSEL = (
+    "ecdsa-sha2-nistp521 "
+    "AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAHfMDzvwsFxUS4txQYdACgYEs+moR4yIEM3S5ArWZuq"
+    "T5qn4sLnMYmet83FNd/HQz5R2cXrHKhXwdMTTum3BihPYwAZMgO12lFnuXqhw9eFmRJKXZlYEdQZsKup0Z2OcHhTyWdmM35E"
+    "rqqF5FgpCI01KMMJ/pmRGidItjB6WvbU/56Zgg=="
+)
 WEITERE = ("README.md", "MUSE-START.md", "SECURITY.md", "LICENSE", ".gitignore", "build_release.py",
            ".github/workflows/test.yml")
 
@@ -134,64 +159,236 @@ def updater():
     return modul
 
 
+def schreiben(pfad: Path, daten: bytes) -> None:
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pfad.with_name(pfad.name + ".neu")
+    tmp.write_bytes(daten)
+    os.replace(tmp, pfad)
+
+
+def schluessel_vorhanden(u) -> None:
+    if not u.RELEASE_SCHLUESSEL_P521 or not u.RELEASE_SCHLUESSEL_MLDSA87:
+        sys.exit("ABBRUCH: In update/muse_update.py sind noch keine Release-Schlüssel eingetragen.")
+    try:
+        u.schluessel_lesen(u.RELEASE_SCHLUESSEL_P521)
+        u._base64_genau(u.RELEASE_SCHLUESSEL_MLDSA87, u.mldsa87.PK_LAENGE, "ML-DSA-87-Schlüssel")
+    except u.UpdateFehler as ex:
+        sys.exit(f"ABBRUCH: Eingetragener Release-Schlüssel ungültig: {ex}")
+
+
+def bisheriges_release() -> int:
+    """Aus dem Commit, nicht aus dem Arbeitsordner: Ein zweiter Anlauf behält so dieselbe Nummer."""
+    vorhanden = git("ls-tree", "-r", "--name-only", "HEAD", "release").decode().split()
+    nummern = [0]
+    if "release/STAND.json" in vorhanden:
+        nummern.append(json.loads(git("show", "HEAD:release/STAND.json"))["release"])
+    if "release/v2/STAND.json" in vorhanden:
+        nummern.append(json.loads(json.loads(git("show", "HEAD:release/v2/STAND.json"))["manifest"])["release"])
+    return max(nummern)
+
+
 def manifest_schreiben(aenderungen_datei: str) -> int:
-    if git("status", "--porcelain", "--untracked-files=no").strip():
+    if git("status", "--porcelain", "--untracked-files=no", "--", ".", ":!release").strip():
         sys.exit("ABBRUCH: Arbeitsordner hat uncommittete Änderungen. Erst committen.")
+    u = updater()
+    schluessel_vorhanden(u)
     commit = git("rev-parse", "HEAD").decode().strip()
-    bisher = json.loads(MANIFEST.read_text(encoding="utf-8"))["release"] if MANIFEST.exists() else 0
+    release = bisheriges_release() + 1
     aenderungen = [z.strip() for z in Path(aenderungen_datei).read_text(encoding="utf-8").splitlines() if z.strip()]
-    pakete = {}
-    for paket, (ordner, dateien, muster) in PAKETE.items():
-        name = paket.removeprefix("icloud-")
-        inhalt = {d: git("show", f"{commit}:{ordner}/{d}") for d in dateien}
-        version = re.search(muster, inhalt[dateien[0]].decode("utf-8"), re.M).group(1)
-        pakete[name] = {"version": version, "dateien": {d: sha(b) for d, b in inhalt.items()}}
-    m = {"format": 1, "release": bisher + 1, "datum": date.today().isoformat(), "commit": commit,
-         "pakete": pakete, "aenderungen": aenderungen}
-    roh = (json.dumps(m, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
-    updater().manifest_pruefen(roh)
-    pruefen("release/STAND.json", roh, sperrwoerter())
-    RELEASE.mkdir(exist_ok=True)
-    MANIFEST.write_bytes(roh)
-    sig = MANIFEST.with_name("STAND.json.sig")
-    if sig.exists():
-        sig.unlink()
-    print(f"release/STAND.json: Release {m['release']} für Commit {commit[:12]}")
-    for name, p in pakete.items():
+
+    def bauen(format: int, summe) -> bytes:
+        pakete = {}
+        for paket, (ordner, dateien, muster) in PAKETE.items():
+            inhalt = {d: git("show", f"{commit}:{ordner}/{d}") for d in dateien}
+            version = re.search(muster, inhalt[dateien[0]].decode("utf-8"), re.M).group(1)
+            # Der Updater ersetzt in dieser Reihenfolge. Das Hauptprogramm kommt zuletzt, damit nach einem
+            # Stromausfall nie ein neues Programm ohne die Module dasteht, die es braucht.
+            folge = dateien[1:] + dateien[:1]
+            pakete[paket.removeprefix("icloud-")] = {"version": version,
+                                                     "dateien": {d: summe(inhalt[d]) for d in folge}}
+        m = {"format": format, "release": release, "datum": date.today().isoformat(), "commit": commit,
+             "pakete": pakete, "aenderungen": aenderungen}
+        roh = (json.dumps(m, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+        u.manifest_pruefen(roh, format=format)
+        pruefen("Manifest", roh, sperrwoerter())
+        return roh
+
+    ENTWURF.unlink(missing_ok=True)
+    roh = bauen(2, lambda b: hashlib.sha512(b).hexdigest())
+    if release == u.UEBERGANG_RELEASE:
+        # Letztmals auch unter der alten Adresse, für Updater bis 1.3.x mit dem bisherigen Schlüssel.
+        alt = bauen(1, sha)
+        ALT_SIG.unlink(missing_ok=True)
+        schreiben(ALT, alt)
+    schreiben(ENTWURF, roh)
+    print(f"Release {release} für Commit {commit[:12]} vorbereitet: {ENTWURF.relative_to(ROOT)}")
+    for name, p in json.loads(roh)["pakete"].items():
         print(f"  {name} {p['version']}")
-    print("Als Nächstes: --signieren SCHLUESSEL.pub")
+    if release == u.UEBERGANG_RELEASE:
+        print("Übergang: zusätzlich release/STAND.json. Als Nächstes: --signieren-alt SCHLUESSEL.pub")
+    print("Als Nächstes: --signieren ORDNER")
     return 0
 
 
-def signieren(schluessel: str) -> int:
-    sig = MANIFEST.with_name("STAND.json.sig")
-    if sig.exists():
-        sig.unlink()
-    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "icloud-muse-bridge-release", "-f", schluessel,
-                    str(MANIFEST)], check=True)
-    return release_pruefen(nur_signatur=True)
+def openssl() -> str:
+    """Pfad zu einem OpenSSL, das ML-DSA-87 kann. Das LibreSSL von macOS kann es nicht."""
+    for programm in (os.environ.get("ICLOUD_BRIDGE_OPENSSL"), "/opt/homebrew/opt/openssl@3/bin/openssl",
+                     "/usr/local/opt/openssl@3/bin/openssl", "openssl"):
+        if programm and shutil.which(programm):
+            r = subprocess.run([programm, "list", "-signature-algorithms"], capture_output=True, text=True)
+            if r.returncode == 0 and "ML-DSA-87" in r.stdout.upper():
+                return programm
+    sys.exit("ABBRUCH: Kein OpenSSL mit ML-DSA-87 gefunden (ab 3.5, Homebrew-Paket openssl@3).")
 
 
-def release_pruefen(nur_signatur: bool = False) -> int:
-    if not MANIFEST.exists():
-        print("Kein release/STAND.json. Nichts zu prüfen.")
-        return 0
-    u = updater()
-    roh = MANIFEST.read_bytes()
+def oeffentliche_schluessel(u, ordner: Path) -> tuple[str, str]:
+    """Liest beide öffentlichen Schlüssel aus dem Schlüsselordner. Rückgabe wie in muse_update.py."""
+    p521 = " ".join((ordner / (NAME_P521 + ".pub")).read_text(encoding="ascii").split()[:2])
+    u.schluessel_lesen(p521)
+    zeilen = (ordner / NAME_MLDSA_PUB).read_text(encoding="ascii").strip().splitlines()
+    if zeilen[0] != "-----BEGIN PUBLIC KEY-----" or zeilen[-1] != "-----END PUBLIC KEY-----":
+        raise ValueError(f"{NAME_MLDSA_PUB} hat ein unerwartetes Format")
+    der = base64.b64decode("".join(zeilen[1:-1]), validate=True)
+    if len(der) != len(SPKI_MLDSA87) + u.mldsa87.PK_LAENGE or not der.startswith(SPKI_MLDSA87):
+        raise ValueError(f"{NAME_MLDSA_PUB} ist kein ML-DSA-87-Schlüssel")
+    return p521, base64.b64encode(der[len(SPKI_MLDSA87):]).decode("ascii")
+
+
+def ausfuehren(was: str, befehl: list[str]) -> None:
+    print(was, flush=True)
+    if subprocess.run(befehl).returncode != 0:
+        raise ValueError(f"{was} gescheitert. Passphrase und Schlüsseldatei prüfen.")
+
+
+def doppelt_signieren(u, ordner: Path, manifest: bytes) -> bytes:
+    """Signiert mit beiden privaten Schlüsseln und liefert den Inhalt von release/v2/STAND.json.
+    Die Passphrasen fragen ssh-keygen und OpenSSL selbst im Terminal ab. Dieses Programm sieht sie nie."""
+    programm = openssl()
+    zweck = u.NAMENSRAUM.decode("ascii")
+    with tempfile.TemporaryDirectory(prefix="icloud-release-") as t:
+        datei, sig = Path(t) / "manifest", Path(t) / "mldsa87.sig"
+        datei.write_bytes(manifest)
+        ausfuehren("Signatur 1 von 2: ECDSA P-521",
+                   ["ssh-keygen", "-q", "-Y", "sign", "-n", zweck, "-f", str(ordner / NAME_P521), str(datei)])
+        ausfuehren("Signatur 2 von 2: ML-DSA-87",
+                   [programm, "pkeyutl", "-sign", "-inkey", str(ordner / NAME_MLDSA), "-in", str(datei),
+                    "-out", str(sig), "-pkeyopt", f"context-string:{zweck}"])
+        h = {"manifest": manifest.decode("utf-8"),
+             "signatur_p521": datei.with_name("manifest.sig").read_text(encoding="ascii"),
+             "signatur_mldsa87": base64.b64encode(sig.read_bytes()).decode("ascii")}
+    return (json.dumps(h, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+
+
+def signieren(ordner_text: str) -> int:
+    u, ordner = updater(), Path(ordner_text).expanduser()
+    schluessel_vorhanden(u)
+    if not ENTWURF.exists():
+        sys.exit("ABBRUCH: Kein vorbereitetes Manifest. Erst --manifest ausführen.")
     try:
-        u.signatur_pruefen(roh, MANIFEST.with_name("STAND.json.sig").read_bytes())
-        m = u.manifest_pruefen(roh)
+        if oeffentliche_schluessel(u, ordner) != (u.RELEASE_SCHLUESSEL_P521, u.RELEASE_SCHLUESSEL_MLDSA87):
+            sys.exit("ABBRUCH: Die Schlüssel im Ordner sind nicht die in muse_update.py eingetragenen.")
+        manifest = ENTWURF.read_bytes()
+        u.manifest_pruefen(manifest)
+        daten = doppelt_signieren(u, ordner, manifest)
+        # Erst prüfen, dann ablegen: Eine ungültige Datei ersetzt nie die bisherige.
+        if u.stand_pruefen(daten) != manifest:
+            sys.exit("ABBRUCH: Signiertes Manifest weicht ab.")
+    except (u.UpdateFehler, OSError, ValueError) as ex:
+        sys.exit(f"ABBRUCH: Nicht signiert: {ex}")
+    schreiben(STAND, daten)
+    ENTWURF.unlink()
+    print(f"{STAND.relative_to(ROOT)}: beide Signaturen gültig. Als Nächstes: --release-pruefen")
+    return 0
+
+
+def signieren_alt(schluessel: str) -> int:
+    """Nur für das Übergangsrelease: release/STAND.json mit dem bisherigen Schlüssel signieren."""
+    u = updater()
+    if not ALT.exists() or json.loads(ALT.read_text(encoding="utf-8")).get("release") != u.UEBERGANG_RELEASE:
+        sys.exit(f"ABBRUCH: Der alte Schlüssel signiert nur noch Release {u.UEBERGANG_RELEASE}.")
+    ALT_SIG.unlink(missing_ok=True)
+    try:
+        ausfuehren("Signatur mit dem früheren Schlüssel",
+                   ["ssh-keygen", "-q", "-Y", "sign", "-n", ALT_ZWECK.decode("ascii"), "-f", schluessel, str(ALT)])
+    except ValueError as ex:
+        sys.exit(f"ABBRUCH: {ex}")
+    alt_pruefen(u)
+    print("release/STAND.json: alte Signatur gültig.")
+    return 0
+
+
+def testsignatur(ordner_text: str) -> int:
+    """Probe für Schlüssel und Sicherung: signiert einen Zufallstext und prüft ihn wie der Updater.
+    Schreibt nichts ins Projekt und veröffentlicht nichts."""
+    u, ordner = updater(), Path(ordner_text).expanduser()
+    text = f"Testsignatur {os.urandom(16).hex()}\n".encode("ascii")
+    try:
+        p521, mldsa = oeffentliche_schluessel(u, ordner)
+        daten = doppelt_signieren(u, ordner, text)
+        if u.stand_pruefen(daten, p521, mldsa) != text:
+            sys.exit("FEHLER: Signierter Text weicht ab.")
+    except (u.UpdateFehler, OSError, ValueError) as ex:
+        sys.exit(f"FEHLER: Testsignatur gescheitert: {ex}")
+    print("OK: Beide privaten Schlüssel passen zu ihren öffentlichen, beide Signaturen sind gültig.")
+    if not u.RELEASE_SCHLUESSEL_P521 and not u.RELEASE_SCHLUESSEL_MLDSA87:
+        print("Hinweis: In muse_update.py sind noch keine Schlüssel eingetragen.")
+    elif (p521, mldsa) == (u.RELEASE_SCHLUESSEL_P521, u.RELEASE_SCHLUESSEL_MLDSA87):
+        print("OK: Es sind die in muse_update.py eingetragenen Release-Schlüssel.")
+    else:
+        sys.exit("FEHLER: In muse_update.py sind andere Schlüssel eingetragen.")
+    return 0
+
+
+def alt_pruefen(u) -> dict:
+    roh = ALT.read_bytes()
+    try:
+        u.signatur_pruefen(roh, ALT_SIG.read_bytes(), ALT_SCHLUESSEL, ALT_ZWECK)
+        m = u.manifest_pruefen(roh, format=1)
     except (u.UpdateFehler, OSError) as ex:
-        sys.exit(f"ABBRUCH: Release ungültig: {ex}")
-    print(f"Signatur von Release {m['release']} gültig.")
-    if nur_signatur:
-        return 0
+        sys.exit(f"ABBRUCH: release/STAND.json ungültig: {ex}")
+    if m["release"] > u.UEBERGANG_RELEASE:
+        sys.exit(f"ABBRUCH: release/STAND.json muss auf Release {u.UEBERGANG_RELEASE} stehen bleiben.")
+    return m
+
+
+def dateien_pruefen(m: dict, summe) -> None:
     for name, p in m["pakete"].items():
         ordner = PAKETE["icloud-" + name][0]
-        for datei, summe in p["dateien"].items():
-            if sha(git("show", f"{m['commit']}:{ordner}/{datei}")) != summe:
+        for datei, soll in p["dateien"].items():
+            if summe(git("show", f"{m['commit']}:{ordner}/{datei}")) != soll:
                 sys.exit(f"ABBRUCH: {ordner}/{datei} passt nicht zum Manifest.")
     print(f"Alle Dateien von Release {m['release']} passen zu Commit {m['commit'][:12]}.")
+
+
+def release_pruefen() -> int:
+    u = updater()
+    alt = neu = None
+    if ALT.exists():
+        alt = alt_pruefen(u)
+        print(f"release/STAND.json: Release {alt['release']}, Signatur gültig.")
+        dateien_pruefen(alt, sha)
+    if STAND.exists():
+        try:
+            neu = u.manifest_pruefen(u.stand_pruefen(STAND.read_bytes()))
+        except (u.UpdateFehler, OSError) as ex:
+            sys.exit(f"ABBRUCH: release/v2/STAND.json ungültig: {ex}")
+        print(f"release/v2/STAND.json: Release {neu['release']}, beide Signaturen gültig.")
+        dateien_pruefen(neu, lambda b: hashlib.sha512(b).hexdigest())
+    if alt is None and neu is None:
+        print("Kein Release vorhanden. Nichts zu prüfen.")
+        return 0
+    # Ältere Updater kommen nur über das Übergangsrelease weiter. Es muss an beiden Orten dasselbe sein.
+    if neu is None:
+        if alt["release"] >= u.UEBERGANG_RELEASE:
+            sys.exit(f"ABBRUCH: Release {alt['release']} liegt nur unter der alten Adresse.")
+    elif neu["release"] < u.UEBERGANG_RELEASE or alt is None or alt["release"] != u.UEBERGANG_RELEASE:
+        sys.exit(f"ABBRUCH: release/STAND.json muss auf Release {u.UEBERGANG_RELEASE} stehen.")
+    elif neu["release"] == u.UEBERGANG_RELEASE:
+        def kern(m):
+            return (m["commit"], m["datum"], m["aenderungen"],
+                    {n: (p["version"], list(p["dateien"])) for n, p in m["pakete"].items()})
+        if kern(alt) != kern(neu):
+            sys.exit(f"ABBRUCH: Release {neu['release']} unterscheidet sich zwischen alter und neuer Adresse.")
     return 0
 
 
@@ -199,13 +396,19 @@ def main() -> int:
     a = argparse.ArgumentParser(allow_abbrev=False)
     g = a.add_mutually_exclusive_group()
     g.add_argument("--manifest", metavar="AENDERUNGEN.txt")
-    g.add_argument("--signieren", metavar="SCHLUESSEL.pub")
+    g.add_argument("--signieren", metavar="ORDNER")
+    g.add_argument("--signieren-alt", metavar="SCHLUESSEL.pub")
+    g.add_argument("--testsignatur", metavar="ORDNER")
     g.add_argument("--release-pruefen", action="store_true")
     args = a.parse_args()
     if args.manifest:
         return manifest_schreiben(args.manifest)
     if args.signieren:
         return signieren(args.signieren)
+    if args.signieren_alt:
+        return signieren_alt(args.signieren_alt)
+    if args.testsignatur:
+        return testsignatur(args.testsignatur)
     if args.release_pruefen:
         return release_pruefen()
     gleichlauf_pruefen()

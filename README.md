@@ -44,7 +44,7 @@ Erzeugt in `dist/` je ein Paket `icloud-mail-<version>.zip`, `icloud-kalender-<v
 
 ## Updates
 
-[`update/muse_update.py`](update/) prüft höchstens einmal am Tag `release/STAND.json`. Installiert wird nur ein Release mit gültiger SSH-Signatur des Projektschlüssels, passenden Prüfsummen und bestandenen Offline-Tests, nach Rückfrage oder auf Wunsch automatisch. Vorher wird gesichert, bei Fehlern sofort zurückgesetzt. Details: [`update/BETRIEB.md`](update/BETRIEB.md).
+[`update/muse_update.py`](update/) prüft höchstens einmal am Tag `release/v2/STAND.json`. Installiert wird nur ein Release mit zwei gültigen Signaturen, ML-DSA-87 (quantensicher, FIPS 204) und ECDSA P-521, passenden Prüfsummen und bestandenen Offline-Tests, nach Rückfrage oder auf Wunsch automatisch. Vorher wird gesichert, bei Fehlern sofort zurückgesetzt. Details: [`update/BETRIEB.md`](update/BETRIEB.md).
 
 ## Sicherheit in Kürze
 

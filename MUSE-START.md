@@ -47,7 +47,7 @@ Schlägt ein Test fehl, stoppst du und berichtest.
 
 - **Mail:** `icloud_mail.py`, `bestand.py`, `header_fixtures.json`, `test_icloud_mail.py`, `test_icloud_realistisch.py`, `BETRIEB.md`, `MUSE-PROMPT.txt` und `einstellungen.example.json` nach `~/workspace/icloud-mail/` kopieren.
 - **Kalender:** `icloud_kalender.py`, `test_icloud_kalender.py`, `BETRIEB.md`, `MUSE-PROMPT.txt`, `einstellungen.example.json` und `zugang.example.json` nach `~/workspace/icloud-kalender/` kopieren.
-- **Update:** Fehlt `~/workspace/icloud-update/muse_update.py`, jetzt `update/muse_update.py`, `update/test_muse_update.py` und `update/BETRIEB.md` nach `~/workspace/icloud-update/` kopieren. Eingerichtet wird es erst in Schritt 8.
+- **Update:** Fehlt `~/workspace/icloud-update/muse_update.py`, jetzt aus `update/` die Dateien `muse_update.py`, `mldsa87.py`, `mldsa87_vektoren.json`, `test_muse_update.py`, `test_mldsa87.py` und `BETRIEB.md` nach `~/workspace/icloud-update/` kopieren. Eingerichtet wird es erst in Schritt 8.
 - Je einen Ordner `zustand/` mit Rechten 700 anlegen, falls er fehlt. Für das Update nicht, den legt es selbst an.
 - Nach dem Kopieren die Tests im Installationsordner noch einmal laufen lassen.
 - Erst danach den temporären Ordner löschen.
@@ -113,7 +113,7 @@ Erst nach dem ausdrücklichen Ja: `move-test --ausfuehren`. Wird später ein and
 
 ## Schritt 8: Updates
 
-War das Update schon eingerichtet (Schritt 1), entfällt dieser Schritt. Sonst liegen die drei Dateien seit Schritt 3 in `~/workspace/icloud-update/`. Folge dort der kopierten `BETRIEB.md`: Tests, `einrichten` mit den installierten Teilen, dann `pruefen --jetzt`. Erkläre dem Nutzer in zwei Sätzen: Neue Versionen werden nur installiert, wenn sie vom Projekt signiert sind und alle Tests bestehen. Standard ist, dass du vorher fragst. Er kann jederzeit „automatisch“ wählen.
+War das Update schon eingerichtet (Schritt 1), entfällt dieser Schritt. Sonst liegen die sechs Dateien seit Schritt 3 in `~/workspace/icloud-update/`. Folge dort der kopierten `BETRIEB.md`: Tests, `einrichten` mit den installierten Teilen, dann `pruefen --jetzt`. Erkläre dem Nutzer in zwei Sätzen: Neue Versionen werden nur installiert, wenn sie vom Projekt signiert sind und alle Tests bestehen. Standard ist, dass du vorher fragst. Er kann jederzeit „automatisch“ wählen.
 
 ## Schritt 9: Abschluss
 

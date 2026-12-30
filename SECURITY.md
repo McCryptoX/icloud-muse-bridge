@@ -19,11 +19,13 @@ Die Programme prüfen im Verfahren `/2` Nonce, Adresse und Geheimtext vor dem En
 
 ## Signierte Releases
 
-- `release/STAND.json` nennt für jedes Release den Commit, die Versionen und die SHA-256 jeder Datei. `release/STAND.json.sig` ist eine SSH-Signatur (ECDSA P-521, Namensraum `icloud-muse-bridge-release`).
-- Der öffentliche Release-Schlüssel steht fest in `update/muse_update.py`. Das Update-Programm prüft die Signatur selbst, ohne Zusatzpakete, und lädt die Dateien danach aus genau diesem Commit. Jede Abweichung bricht ab, bevor etwas ersetzt wird.
-- Ein übernommenes GitHub-Konto reicht damit nicht, um installierte Programme zu ersetzen. Dafür wäre zusätzlich der private Release-Schlüssel nötig. Ältere Releases als das installierte werden nicht angenommen.
-- Grenze: Wer den privaten Schlüssel besitzt, kann Releases signieren. Wer die Installation selbst beschreiben kann, kann auch den eingetragenen Schlüssel ändern.
-- Die CI prüft bei jedem Push Signatur und Prüfsummen gegen den Commit (`build_release.py --release-pruefen`).
+- `release/v2/STAND.json` enthält das Manifest und zwei Signaturen darüber. Das Manifest nennt den Commit, die Versionen und die SHA-512 jeder Datei. Gelten müssen beide Signaturen: ML-DSA-87 (FIPS 204, ohne Vorab-Hash) und eine SSH-Signatur mit ECDSA P-521, jeweils mit der Zweckangabe `icloud-muse-bridge-release-v2`.
+- ML-DSA-87 schützt auch gegen Angriffe mit Quantencomputern. P-521 bleibt daneben Pflicht, falls die noch junge eigene ML-DSA-Prüfung einen Fehler hat. Ein Angreifer müsste beide überwinden.
+- Beide öffentlichen Schlüssel stehen fest in `update/muse_update.py`. Das Update-Programm prüft selbst, ohne Zusatzpakete (`update/mldsa87.py`), und lädt die Dateien danach aus genau diesem Commit. Jede Abweichung bricht ab, bevor etwas ersetzt wird.
+- Ein übernommenes GitHub-Konto reicht damit nicht, um installierte Programme zu ersetzen. Dafür wären zusätzlich beide privaten Release-Schlüssel nötig. Ältere Releases als das installierte werden nicht angenommen.
+- Unter `release/STAND.json` bleibt Release 13 liegen, das letzte mit dem früheren Schlüssel. Updater bis 1.3.x kommen darüber zu den neuen Schlüsseln. Bis dahin schützt sie nur die frühere ECDSA-Signatur.
+- Grenze: Wer beide privaten Schlüssel besitzt, kann Releases signieren. Wer die Installation selbst beschreiben kann, kann auch die eingetragenen Schlüssel ändern.
+- Die CI prüft bei jedem Push die Signaturen und Prüfsummen gegen den Commit (`build_release.py --release-pruefen`).
 
 ## Fehler melden
 

@@ -1,10 +1,10 @@
-# Updatebetrieb · 1.3.1
+# Updatebetrieb · 1.4.0
 
-Diese Anleitung ist für dich, Muse. `muse_update.py` hält Mail und Kalender aktuell. Es installiert nur Releases, die mit dem Release-Schlüssel des Projekts signiert sind. Vorher prüft es jede Datei gegen ihre signierte Prüfsumme und lässt alle Offline-Tests laufen. Python ab 3.9, nur Standardbibliothek.
+Diese Anleitung ist für dich, Muse. `muse_update.py` hält Mail und Kalender aktuell. Es installiert nur Releases mit zwei gültigen Signaturen des Projekts: ML-DSA-87 (quantensicher) und ECDSA P-521. Vorher prüft es jede Datei gegen ihre signierte Prüfsumme und lässt alle Offline-Tests laufen. Python ab 3.9, nur Standardbibliothek.
 
 ## Installation
 
-Die Dateien `muse_update.py`, `test_muse_update.py` und `BETRIEB.md` nach `~/workspace/icloud-update/` kopieren. Dort einmal prüfen:
+Die Dateien `muse_update.py`, `mldsa87.py`, `mldsa87_vektoren.json`, `test_muse_update.py`, `test_mldsa87.py` und `BETRIEB.md` nach `~/workspace/icloud-update/` kopieren. Dort einmal prüfen:
 
 ```
 python3 -B muse_update.py --version
@@ -47,7 +47,7 @@ Danach die Mail- und Kalenderläufe wie gewohnt fortsetzen.
 
 ## Was beim Installieren passiert
 
-1. Manifest und Signatur laden und prüfen. Passt die Signatur nicht, wird nichts geladen und nichts installiert.
+1. `release/v2/STAND.json` laden. Die Datei enthält Manifest und beide Signaturen. Fehlt eine Signatur oder passt sie nicht, wird nichts weiter geladen und nichts installiert.
 2. Nur die geänderten Teile laden. Jede Datei muss genau die signierte Prüfsumme haben.
 3. Offline-Tests der neuen Version in einem leeren Arbeitsordner, mit leerem Ersatz-Profil und ohne Zugangsdaten.
 4. Mail: Ein Lauf darf nicht aktiv sein, und `update-bereit` darf keinen Vorgang mitten in einer Aktion melden. Sonst Abbruch, nichts geändert. `update-bereit` läuft aus einer frischen Kopie genau der eben geprüften Dateien, mit leerem Ersatz-Profil und ohne `ICLOUD_`-Variablen.
@@ -66,14 +66,17 @@ Kein Paket wird auf eine ältere Version gesetzt, auch nicht nach einer Teilinst
 
 `zurueck` setzt die Programmdateien der letzten Installation zurück und überspringt dieses Release künftig. Nur nach dem Ja des Nutzers. Vor der ersten Änderung prüft es alles: Die Sicherung muss unversehrt und ihre Dateiliste widerspruchsfrei sein, jedes Paket noch im selben Ordner eingerichtet sein, aus dem gesichert wurde, und Mail darf keinen aktiven Lauf haben. `update-bereit` fragt das installierte Mailprogramm nur, wenn es genau zum installierten Manifest passt. Nach einem gemischten Stand fragt es das gesicherte alte Mailprogramm, aus einer frischen Kopie. Dann legt es alle Rückgabedateien in allen Zielordnern bereit, bevor es die erste ersetzt. Ist ein Ordner nicht beschreibbar, stoppt es und ändert nichts. Bricht es trotzdem mittendrin ab, bleibt der Rückweg gespeichert und `zurueck` lässt sich wiederholen. Einen Rückweg ohne Pfadangabe aus 1.0.0 ordnet `einrichten` vor einem Ordnerwechsel dem bisherigen Ordner zu. Der Zustand bleibt, wie er ist. Eine ältere Version liest neuere Zustandsformate unter Umständen nicht. Sie stoppt dann, statt etwas falsch zu machen. Release 12 und älter kennen die Sperre für nicht lesbare Mails (`nicht_lesbar`) nicht: Solche Mails nach einem Zurücksetzen nicht mit `vormerken` einem Themenordner zuweisen. Danach `verbindung` von Mail und Kalender prüfen und das Ergebnis berichten.
 
+**Release 13 zurückgesetzt:** Der Updater davor sucht nur unter der alten Adresse, und dort bleibt Release 13 für immer das letzte. Weil es übersprungen ist, meldet er nie wieder etwas Neues. Sag das dem Nutzer. Weiter geht es erst mit seinem Ja und `installieren --release 13`.
+
 ## Weitere Befehle
 
 - `ueberspringen --release N` und `installieren --release N`: N ist mindestens 1. `update.json` wird vor jedem Speichern vollständig geprüft.
-- `status`: Modus, installiertes Release, Versionen, Übersprungenes, letzte Prüfung.
+- `status`: Modus, installiertes Release, Versionen, Übersprungenes, Signaturprüfung, letzte Prüfung. Steht dort `NICHT BEREIT`, nimmt der Updater kein Release an: dem Nutzer berichten.
 - `pruefen --jetzt`: sofort prüfen, auch wenn heute schon geprüft wurde.
 
 ## Grenzen
 
 - Nie Dateien von Hand aus GitHub kopieren, um eine Prüfung zu umgehen. Nie `zustand/` des Updaters bearbeiten.
+- `mldsa87.py fehlt oder ist beschädigt` heißt: Der Updater ist nach einem abgebrochenen Update unvollständig. Dem Nutzer berichten und mit seinem Ja `zurueck` ausführen. Die Datei nicht von Hand nachlegen.
 - `SIGNATUR UNGÜLTIG` heißt: Dieses Release stammt nicht nachweislich vom Projekt. Dem Nutzer sofort sagen, nichts wiederholen, nichts installieren.
-- Der Release-Schlüssel steht fest in `muse_update.py`. Ein neuer Schlüssel kommt nur über ein Release, das noch mit dem bisherigen signiert ist.
+- Beide Release-Schlüssel stehen fest in `muse_update.py`. Neue Schlüssel kommen nur über ein Release, das noch mit den bisherigen signiert ist.

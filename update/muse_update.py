@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Update für icloud-muse-bridge: signierte Releases prüfen, testen, installieren und zurücksetzen.
 
-Nur Standardbibliothek, Python ab 3.9. Liest einmal am Tag das signierte Release-Manifest
-release/STAND.json aus dem Repository. Installiert wird nur, wenn
+Nur Standardbibliothek, Python ab 3.9. Liest einmal am Tag die signierte Release-Datei
+release/v2/STAND.json aus dem Repository. Installiert wird nur, wenn
 
-  * die SSH-Signatur zum hier fest eingetragenen Release-Schlüssel passt,
-  * jede Datei genau die im Manifest signierte SHA-256-Prüfsumme hat,
+  * beide Signaturen zu den hier fest eingetragenen Release-Schlüsseln passen: ML-DSA-87 (FIPS 204,
+    quantensicher, geprüft in mldsa87.py) und ECDSA P-521 (SSH-Signatur),
+  * jede Datei genau die im Manifest signierte SHA-512-Prüfsumme hat,
   * alle Offline-Tests der neuen Version in einem leeren Prüfordner bestehen,
   * beim Mailprogramm kein Vorgang mitten in einer Aktion steht (update-bereit) und kein Lauf aktiv ist.
 
@@ -23,6 +24,7 @@ import datetime as dt
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -35,8 +37,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.3.1"
-AENDERUNGEN = """1.3.1
+VERSION = "1.4.0"
+AENDERUNGEN = """1.4.0
+  Jedes Release braucht zwei gültige Signaturen: ML-DSA-87 (quantensicher) und ECDSA P-521, beide mit
+  neuen, nur dafür erzeugten Schlüsseln. Der bisherige Schlüssel gilt nicht mehr. Manifest und Signaturen
+  kommen in einer Datei (release/v2/STAND.json), die Prüfsummen sind SHA-512.
+1.3.1
   Eine volle Platte wird als Grund genannt und sperrt das Release nicht mehr für die Automatik. Die Dateien
   für das Zurücksetzen liegen vor dem ersten Austausch bereit, auch bei voller Platte bleibt so eine
   vollständige Version. Der Prüftag wird vor einer automatischen Installation gespeichert.
@@ -67,19 +73,19 @@ AENDERUNGEN = """1.3.1
   Modus fragen oder automatisch, Überspringen einzelner Releases."""
 
 REPO = "McCryptoX/icloud-muse-bridge"
-MANIFEST_URL = f"https://raw.githubusercontent.com/{REPO}/main/release/STAND.json"
-SIGNATUR_URL = MANIFEST_URL + ".sig"
+STAND_URL = f"https://raw.githubusercontent.com/{REPO}/main/release/v2/STAND.json"
 DATEI_URL = "https://raw.githubusercontent.com/{repo}/{commit}/{ordner}/{name}"
-NAMENSRAUM = b"icloud-muse-bridge-release"
+# Zweckangabe beider Signaturen: Namensraum der SSH-Signatur und Kontext von ML-DSA-87.
+NAMENSRAUM = b"icloud-muse-bridge-release-v2"
 
-# Öffentlicher Release-Schlüssel. Nur ein Release, das mit dem passenden privaten Schlüssel signiert
-# ist, wird installiert. Ein neuer Schlüssel kommt nur über ein Release, das der bisherige signiert hat.
-RELEASE_SCHLUESSEL = (
-    "ecdsa-sha2-nistp521 "
-    "AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAHfMDzvwsFxUS4txQYdACgYEs+moR4yIEM3S5ArWZuq"
-    "T5qn4sLnMYmet83FNd/HQz5R2cXrHKhXwdMTTum3BihPYwAZMgO12lFnuXqhw9eFmRJKXZlYEdQZsKup0Z2OcHhTyWdmM35E"
-    "rqqF5FgpCI01KMMJ/pmRGidItjB6WvbU/56Zgg=="
-)
+# Öffentliche Release-Schlüssel. Installiert wird nur, was mit BEIDEN passenden privaten Schlüsseln
+# signiert ist. Neue Schlüssel kommen nur über ein Release, das die bisherigen signiert haben.
+# Leer heißt: noch nicht eingetragen. Dann wird kein Release angenommen und keines gebaut.
+RELEASE_SCHLUESSEL_P521 = ""     # "ecdsa-sha2-nistp521 AAAA…", ohne Kommentar
+RELEASE_SCHLUESSEL_MLDSA87 = ""  # 2592 Byte nach FIPS 204, Base64
+# Das letzte Release, das auch noch unter der alten Adresse mit dem alten Schlüssel liegt. Ein älterer
+# Updater kommt nur darüber zu allen späteren.
+UEBERGANG_RELEASE = 13
 
 # Paket: Ordner im Repository, Hauptprogramm, Standard-Python, Prüfbefehle.
 PAKETE = {
@@ -88,7 +94,7 @@ PAKETE = {
     "update": ("update", "muse_update.py", "python3"),
 }
 REIHENFOLGE = ("mail", "kalender", "update")
-GRENZE_MANIFEST = 64 * 1024
+GRENZE_STAND = 128 * 1024
 GRENZE_SIGNATUR = 8 * 1024
 GRENZE_DATEI = 4 * 1024 * 1024
 TEST_ZEIT = 900
@@ -97,6 +103,7 @@ NAME_MUSTER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 VERSION_MUSTER = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,31}")
 TMP_NAME = re.compile(r"\.tmp-update-(?:rueck-)?[a-z0-9_]{8}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
+HEX128 = re.compile(r"[0-9a-f]{128}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 
 
@@ -114,6 +121,24 @@ class MailAbsturz(UpdateFehler):
 
 class Spaeter(UpdateFehler):
     """Vorübergehend nicht möglich (Netz, aktiver Lauf, offener Mailvorgang, volle Platte). Kein Fehlschlag des Releases."""
+
+
+def _mldsa87_laden():
+    """Lädt mldsa87.py aus dem Ordner dieses Programms. None, wenn das nicht gelingt.
+
+    Nach einem harten Abbruch kann die Datei fehlen. Das Programm muss dann noch starten, damit zurueck
+    einen vollständigen Stand herstellen kann. Ein Release nimmt es ohne sie nicht an."""
+    try:
+        pfad = Path(__file__).resolve().with_name("mldsa87.py")
+        spec = importlib.util.spec_from_file_location("mldsa87", str(pfad))
+        modul = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(modul)
+        return modul if callable(modul.gueltig) else None
+    except Exception:
+        return None
+
+
+mldsa87 = _mldsa87_laden()
 
 
 PLATTE_VOLL = "Kein freier Speicherplatz. Platz schaffen, dann erneut versuchen."
@@ -254,13 +279,13 @@ def _armor_lesen(text):
         raise SignaturFehler("Signaturdatei ist kein gültiges Base64.") from None
 
 
-def signatur_pruefen(nachricht, signatur, schluessel=None):
-    """Prüft eine mit `ssh-keygen -Y sign -n icloud-muse-bridge-release` erstellte Signatur.
+def signatur_pruefen(nachricht, signatur, schluessel, zweck=NAMENSRAUM):
+    """Prüft eine mit `ssh-keygen -Y sign -n icloud-muse-bridge-release-v2` erstellte Signatur.
 
-    Erlaubt sind nur Version 1, genau der eingetragene Schlüssel, der Namensraum der Releases,
+    Erlaubt sind nur Version 1, genau der angegebene Schlüssel, der Namensraum der Releases,
     leeres Reserviertfeld, SHA-512 und eine ECDSA-P-521-Signatur. Alles andere wird abgelehnt.
     """
-    blob_soll, q = schluessel_lesen(schluessel or RELEASE_SCHLUESSEL)
+    blob_soll, q = schluessel_lesen(schluessel)
     leser = _Leser(_armor_lesen(signatur))
     if leser.roh(6) != b"SSHSIG" or leser.u32() != 1:
         raise SignaturFehler("Unbekanntes Signaturformat.")
@@ -268,7 +293,7 @@ def signatur_pruefen(nachricht, signatur, schluessel=None):
         raise SignaturFehler("Signatur stammt nicht vom Release-Schlüssel.")
     namensraum, reserviert, hashname, sig = leser.string(), leser.string(), leser.string(), leser.string()
     leser.ende()
-    if namensraum != NAMENSRAUM:
+    if namensraum != zweck:
         raise SignaturFehler("Signatur gilt für einen anderen Zweck.")
     if reserviert != b"" or hashname != b"sha512":
         raise SignaturFehler("Signatur verwendet unerwartete Parameter.")
@@ -279,24 +304,79 @@ def signatur_pruefen(nachricht, signatur, schluessel=None):
     innen.ende()
     r, s = werte.mpint(), werte.mpint()
     werte.ende()
-    signiert = (b"SSHSIG" + _s(NAMENSRAUM) + _s(b"") + _s(b"sha512")
+    signiert = (b"SSHSIG" + _s(zweck) + _s(b"") + _s(b"sha512")
                 + _s(hashlib.sha512(nachricht).digest()))
     e = int.from_bytes(hashlib.sha512(signiert).digest(), "big")
     if not _ecdsa_gueltig(P521, q, e, r, s):
         raise SignaturFehler("Signatur ungültig.")
 
 
+# ---------- ML-DSA-87 und die Release-Datei mit beiden Signaturen ----------
+
+def _base64_genau(text, laenge, was):
+    """Base64 ohne Leerraum, mit genau einer zulässigen Schreibweise und genau dieser Länge."""
+    try:
+        daten = base64.b64decode(text.encode("ascii"), validate=True)
+    except ValueError:  # auch binascii.Error und UnicodeEncodeError
+        raise SignaturFehler(f"{was} ist kein gültiges Base64.") from None
+    if len(daten) != laenge or base64.b64encode(daten).decode("ascii") != text:
+        raise SignaturFehler(f"{was} hat ein unerwartetes Format.")
+    return daten
+
+
+def mldsa87_pruefen(nachricht, signatur, schluessel):
+    """Prüft eine ML-DSA-87-Signatur (FIPS 204, ohne Vorab-Hash, Kontext NAMENSRAUM). Beides als Base64."""
+    if mldsa87 is None:
+        raise UpdateFehler("mldsa87.py fehlt oder ist beschädigt, Signaturen sind nicht prüfbar. Nichts installiert. "
+                           "Nach einem abgebrochenen Update mit Ja des Nutzers zurueck ausführen.")
+    pk = _base64_genau(schluessel, mldsa87.PK_LAENGE, "ML-DSA-87-Schlüssel")
+    sig = _base64_genau(signatur, mldsa87.SIG_LAENGE, "ML-DSA-87-Signatur")
+    if mldsa87.gueltig(pk, nachricht, sig, NAMENSRAUM) is not True:
+        raise SignaturFehler("ML-DSA-87-Signatur ungültig.")
+
+
+def stand_pruefen(daten, p521=None, mldsa=None):
+    """Prüft release/v2/STAND.json. Rückgabe: die signierten Bytes des Manifests.
+
+    Die Datei enthält das Manifest als Text und beide Signaturen über genau diesen Text. Alles in einer
+    Datei, damit ein Zwischenspeicher nie Manifest und Signatur verschiedener Releases mischt. Vor der
+    Prüfung beider Signaturen wird nur diese Hülle gelesen, nie der Inhalt des Manifests."""
+    p521 = RELEASE_SCHLUESSEL_P521 if p521 is None else p521
+    mldsa = RELEASE_SCHLUESSEL_MLDSA87 if mldsa is None else mldsa
+    if not p521 or not mldsa:
+        raise UpdateFehler("In diesem Updater sind noch keine Release-Schlüssel eingetragen. Nichts installiert.")
+    try:
+        h = json.loads(daten.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise SignaturFehler("Release-Datei ist kein gültiges JSON.") from None
+    if (not isinstance(h, dict) or set(h) != {"manifest", "signatur_p521", "signatur_mldsa87"}
+            or not all(isinstance(w, str) for w in h.values())):
+        raise SignaturFehler("Release-Datei hat unerwartete Felder.")
+    try:
+        manifest, sig = h["manifest"].encode("utf-8"), h["signatur_p521"].encode("ascii")
+    except UnicodeEncodeError:
+        raise SignaturFehler("Release-Datei enthält unzulässige Zeichen.") from None
+    # Beide müssen gelten. Jede Prüfung endet bei einer Abweichung mit einer Ausnahme.
+    signatur_pruefen(manifest, sig, p521)
+    mldsa87_pruefen(manifest, h["signatur_mldsa87"], mldsa)
+    return manifest
+
+
 # ---------- Manifest ----------
 
-def manifest_pruefen(daten):
-    """Strenges Lesen von release/STAND.json. Rückgabe: das geprüfte Objekt."""
+def manifest_pruefen(daten, format=2):
+    """Strenges Lesen des Manifests. Rückgabe: das geprüfte Objekt.
+
+    Der Updater nimmt nur Format 2 an (SHA-512). Format 1 (SHA-256) braucht nur der Release-Bau, für das
+    letzte Release unter der alten Adresse."""
+    summe_muster = {1: HEX64, 2: HEX128}[format]
     try:
         m = json.loads(daten.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (ValueError, RecursionError):
         raise UpdateFehler("Manifest ist kein gültiges JSON.") from None
     if not isinstance(m, dict) or set(m) != {"format", "release", "datum", "commit", "pakete", "aenderungen"}:
         raise UpdateFehler("Manifest hat unerwartete Felder.")
-    if m["format"] != 1 or type(m["release"]) is not int or not 1 <= m["release"] < 10 ** 6:
+    if type(m["format"]) is not int or m["format"] != format or type(m["release"]) is not int or not 1 <= m["release"] < 10 ** 6:
         raise UpdateFehler("Manifest: Format oder Releasenummer ungültig.")
     if not isinstance(m["datum"], str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", m["datum"]):
         raise UpdateFehler("Manifest: Datum ungültig.")
@@ -319,7 +399,7 @@ def manifest_pruefen(daten):
             raise UpdateFehler(f"Manifest: Dateiliste von {name} ungültig.")
         for datei, summe in dateien.items():
             if (not NAME_MUSTER.fullmatch(datei) or datei in (".", "..") or datei == "zustand"
-                    or not isinstance(summe, str) or not HEX64.fullmatch(summe)):
+                    or not isinstance(summe, str) or not summe_muster.fullmatch(summe)):
                 raise UpdateFehler(f"Manifest: Datei in {name} ungültig.")
     return m
 
@@ -348,7 +428,13 @@ HOLEN = _holen  # Tests ersetzen diese Funktion, es gibt dort keine Verbindung.
 
 
 def sha256(daten):
+    """Nur für örtliche Vergleiche: Arbeitskopie, Sicherung und update.json."""
     return hashlib.sha256(daten).hexdigest()
+
+
+def sha512(daten):
+    """Prüfsumme im signierten Manifest."""
+    return hashlib.sha512(daten).hexdigest()
 
 
 def _zeitmarke():
@@ -570,10 +656,7 @@ class Updater:
 
     # Manifest
     def manifest_holen(self):
-        roh = HOLEN(MANIFEST_URL, GRENZE_MANIFEST)
-        sig = HOLEN(SIGNATUR_URL, GRENZE_SIGNATUR)
-        signatur_pruefen(roh, sig)
-        return manifest_pruefen(roh)
+        return manifest_pruefen(stand_pruefen(HOLEN(STAND_URL, GRENZE_STAND)))
 
     # Installation
     @staticmethod
@@ -595,7 +678,7 @@ class Updater:
                 continue
             for name, summe in m["pakete"][paket]["dateien"].items():
                 vorhanden = _lies_regulaer(inst[0] / name)
-                if vorhanden is None or sha256(vorhanden) != summe:
+                if vorhanden is None or sha512(vorhanden) != summe:
                     erg.append(paket)
                     break
             else:
@@ -732,13 +815,19 @@ class Updater:
             yield
 
     def _laden_und_pruefen(self, staging, m, paket):
+        """Lädt ein Paket und prüft jede Datei gegen das signierte Manifest. Rückgabe: SHA-256 genau der
+        geprüften Bytes, für alle weiteren Vergleiche und für update.json. Deren Format bleibt so auch
+        für ältere Updater lesbar."""
         ordner, _, _ = PAKETE[paket]
         staging.mkdir(mode=0o700)
+        geprueft = {}
         for name, summe in m["pakete"][paket]["dateien"].items():
             daten = HOLEN(DATEI_URL.format(repo=REPO, commit=m["commit"], ordner=ordner, name=name), GRENZE_DATEI)
-            if sha256(daten) != summe:
+            if sha512(daten) != summe:
                 raise UpdateFehler(f"{paket}: Prüfsumme von {name} passt nicht zum signierten Manifest. Nichts installiert.")
             _schreibe_atomar(staging / name, daten)
+            geprueft[name] = sha256(daten)
+        return geprueft
 
     @staticmethod
     def _sichern(ziel, sicherung, dateien):
@@ -960,14 +1049,15 @@ class Updater:
                   "pakete": [], "zeit": jetzt(), "pfade": {}, "sicherungen": {}}
         try:
             # 1. Alles laden und offline prüfen, bevor irgendetwas ersetzt wird.
+            geprueft = {}
             for paket in pakete:
                 ziel, python = self._install(d, paket)
-                self._laden_und_pruefen(arbeit / paket, m, paket)
+                geprueft[paket] = self._laden_und_pruefen(arbeit / paket, m, paket)
                 self.tests(paket, arbeit / paket, python, m["pakete"][paket]["version"])
             # 2. Einsetzen, Paket für Paket, mit Sicherung und Prüfung am Zielort.
             for paket in pakete:
                 ziel, python = self._install(d, paket)
-                summen = m["pakete"][paket]["dateien"]
+                summen = geprueft[paket]
                 dateien = list(summen)
                 sperre = self.mail_sperre(ziel) if paket == "mail" else contextlib.nullcontext()
                 with sperre:
@@ -1129,6 +1219,9 @@ def cmd_status(a, upd):
     if d.get("letzte_installation"):
         li = d["letzte_installation"]
         print(f"Zurücksetzbar: Release {li['release']} -> {li['vorher_release']} ({', '.join(li['pakete'])})")
+    bereit = mldsa87 is not None and RELEASE_SCHLUESSEL_P521 and RELEASE_SCHLUESSEL_MLDSA87
+    print("Signaturprüfung: " + ("ML-DSA-87 und ECDSA P-521" if bereit else
+                                 "NICHT BEREIT, es wird kein Release angenommen"))
     print(f"Letzte Prüfung: {d.get('letzte_pruefung') or 'nie'}")
 
 
@@ -1153,7 +1246,7 @@ def cmd_pruefen(a, upd):
             d["release"] = m["release"]
             d.pop("angebot", None)
             upd.speichern(d)
-            print(f"AKTUELL: Release {m['release']} ist installiert.")
+            print(f"AKTUELL: Release {m['release']} ist installiert. Beide Signaturen gültig.")
             return 0
         if m["release"] in d.get("uebersprungen", []):
             upd.speichern(d)
@@ -1272,6 +1365,9 @@ def cmd_zurueck(a, upd):
         upd.speichern(d)
         print(f"FERTIG: Release {li['release']} zurückgesetzt und übersprungen. Danach verbindung von Mail und "
               "Kalender prüfen: Eine ältere Version liest neuere Zustandsformate unter Umständen nicht.")
+        if li["release"] == UEBERGANG_RELEASE and "update" in li["pakete"]:
+            print(f"WICHTIG: Der alte Updater kennt nur Release {UEBERGANG_RELEASE} und meldet spätere Releases nie. "
+                  f"Dem Nutzer sagen: Neue Updates gibt es erst wieder nach installieren --release {UEBERGANG_RELEASE}.")
 
 
 def gelesen_mail(plan):
