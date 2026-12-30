@@ -63,6 +63,7 @@ AENDERUNGEN = """2026-12-30.28
   Junk auf. Meldungen zu defekten Zustandsdateien nennen Datei und nächsten Schritt, UidIndex.json wird
   neu aufgebaut. Verwaiste .tmp-Dateien werden entfernt. entscheiden lehnt falsche Datentypen einzeln ab.
   suchen und abmeldungen überspringen Mails über den Grenzen und melden das Ergebnis als unvollständig.
+  Jeder IMAP-Befehl hat eine Gesamtfrist von 1.200 Sekunden, die laufende Bewegungen und Transferklärungen nicht unterbricht.
   Eine nicht lesbare Mail bleibt auch nach „behalten“ liegen: kein zielordner, kein Einsortieren.
   suchen blendet Anmeldecodes auch im Absender aus. Eine volle Platte wird als solche gemeldet.
 2026-12-23.27
@@ -217,6 +218,7 @@ MAX_TIEFE = 16
 MAX_ANHAENGE = 100
 MAX_HTML = 1048576
 MAX_LESEZEIT = 15.0
+MAX_LAUFZEIT = 1200.0
 _DEKODIERTE_KOEPFE = frozenset({
     "from", "to", "cc", "subject", "date", "message-id",
     "list-id", "list-unsubscribe", "list-unsubscribe-post",
@@ -316,6 +318,13 @@ class MailUnlesbar(Stopp):
 
 class ZielErsetzt(Stopp):
     """Zielordner zwischen Prüfung und MOVE ersetzt. Beendet den ganzen Lauf."""
+
+
+class LaufzeitAbgelaufen(Stopp):
+    """Gesamtfrist eines IMAP-Laufs ist abgelaufen."""
+
+
+_FRIST_MELDUNG = "Gesamtfrist für diesen Lauf abgelaufen. Verbindung getrennt, später erneut versuchen."
 
 
 # ---------- Dateien ----------
@@ -1027,11 +1036,12 @@ def _connect_ziel(host, port):
     return f"{host}:{port}"
 
 
-def _tunnel(host, port, timeout):
+def _tunnel(host, port, timeout, frist=None):
     """In Muse ist IMAP nur über den HTTP-CONNECT-Tunnel des Egress-Proxys erreichbar, sonst direkt."""
+    eff = frist.rest() if frist is not None else timeout
     proxy_raw = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or ""
     if not proxy_raw:
-        return socket.create_connection((host, port), timeout=timeout)
+        return socket.create_connection((host, port), timeout=eff)
     proxy = urllib.parse.urlparse(proxy_raw)
     if not proxy.hostname:
         raise Stopp("Proxy-Adresse ist ungültig.")
@@ -1039,9 +1049,11 @@ def _tunnel(host, port, timeout):
     if scheme not in ("http", "https"):
         raise Stopp(f"Nicht unterstütztes Proxy-Schema: {scheme}")
     default_port = 443 if scheme == "https" else 3128
-    s = socket.create_connection((proxy.hostname, proxy.port or default_port), timeout=timeout)
+    s = socket.create_connection((proxy.hostname, proxy.port or default_port), timeout=eff)
     if scheme == "https":
         s = ssl.create_default_context().wrap_socket(s, server_hostname=proxy.hostname)
+    if frist is not None:
+        s = _FristSocket(s, frist)
     auth = ""
     if proxy.username:
         roh = f"{urllib.parse.unquote(proxy.username)}:{urllib.parse.unquote(proxy.password or '')}"
@@ -1124,23 +1136,142 @@ class _TLSImTunnel:
         self.transport.close()
 
 
-class TunnelIMAP(imaplib.IMAP4_SSL):
+class _LaufFrist:
+    """Gesamtfrist eines IMAP-Befehls. Kann für ununterbrechbare Transfers pausiert werden."""
+    def __init__(self, sekunden, basis_timeout):
+        self.basis_timeout = basis_timeout
+        self.ende = monotonic() + sekunden if sekunden is not None else None
+        self.pausiert = 0
+
+    def abgelaufen(self):
+        return self.ende is not None and not self.pausiert and monotonic() >= self.ende
+
+    def rest(self):
+        if self.ende is None or self.pausiert:
+            return self.basis_timeout
+        verbleibend = self.ende - monotonic()
+        if verbleibend <= 0:
+            raise LaufzeitAbgelaufen(_FRIST_MELDUNG)
+        return min(self.basis_timeout, verbleibend)
+
+
+def _frist_abgelaufen(c):
+    f = getattr(c, "_lauffrist", None)
+    return bool(f and f.abgelaufen())
+
+
+def _pruefe_frist(c):
+    if _frist_abgelaufen(c):
+        raise LaufzeitAbgelaufen(_FRIST_MELDUNG)
+
+
+@contextlib.contextmanager
+def _ohne_frist(c):
+    """Pausiert die Gesamtfrist für begonnene Bewegungen und Transferklärungen."""
+    f = getattr(c, "_lauffrist", None)
+    if f is None:
+        yield
+        return
+    f.pausiert += 1
+    try:
+        yield
+    finally:
+        f.pausiert -= 1
+
+
+class _FristSocket:
+    """Begrenzt jeden Socket-Lese-/Schreibvorgang auf die verbleibende Gesamtfrist."""
+    def __init__(self, sock, frist):
+        self._sock = sock
+        self._frist = frist
+
+    def _schritt(self, fn, *args):
+        while True:
+            timeout = self._frist.rest()
+            self._sock.settimeout(timeout)
+            try:
+                return fn(*args)
+            except TimeoutError:
+                if self._frist.ende is not None and not self._frist.pausiert and timeout < self._frist.basis_timeout:
+                    if self._frist.abgelaufen():
+                        raise LaufzeitAbgelaufen(_FRIST_MELDUNG) from None
+                    continue
+                raise
+
+    def recv(self, n):
+        return self._schritt(self._sock.recv, n)
+
+    def recv_into(self, buf):
+        return self._schritt(self._sock.recv_into, buf)
+
+    def readinto(self, buf):
+        fn = self._sock.recv_into if hasattr(self._sock, "recv_into") else self._sock.readinto
+        return self._schritt(fn, buf)
+
+    def sendall(self, daten):
+        return self._schritt(self._sock.sendall, daten)
+
+    def makefile(self, mode="rb", buffering=-1):
+        if mode != "rb":
+            raise ValueError(mode)
+        wrap = self
+
+        class Leser(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, buf):
+                return wrap.readinto(buf)
+        return io.BufferedReader(Leser())
+
+    def settimeout(self, timeout):
+        self._sock.settimeout(timeout)
+
+    def shutdown(self, how):
+        self._sock.shutdown(how)
+
+    def close(self):
+        self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class _FristIMAP(imaplib.IMAP4):
+    def __init__(self, host, port, timeout=None, frist=None):
+        self._lauffrist = frist
+        super().__init__(host, port, timeout=timeout)
+
     def _create_socket(self, timeout):
-        sock = _tunnel(self.host, self.port, timeout)
+        eff = self._lauffrist.rest() if self._lauffrist is not None else timeout
+        sock = super()._create_socket(eff)
+        return _FristSocket(sock, self._lauffrist) if self._lauffrist is not None else sock
+
+
+class TunnelIMAP(imaplib.IMAP4_SSL):
+    def __init__(self, host, port, ssl_context=None, timeout=None, frist=None):
+        self._lauffrist = frist
+        super().__init__(host, port, ssl_context=ssl_context, timeout=timeout)
+
+    def _create_socket(self, timeout):
+        sock = _tunnel(self.host, self.port, timeout, frist=self._lauffrist)
         try:
-            if isinstance(sock, ssl.SSLSocket):
+            innen = sock._sock if isinstance(sock, _FristSocket) else sock
+            if isinstance(innen, ssl.SSLSocket):
                 return _TLSImTunnel(sock, self.ssl_context, self.host)
-            return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            wrapped = self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            return _FristSocket(wrapped, self._lauffrist) if self._lauffrist is not None else wrapped
         except BaseException:
             sock.close()
             raise
 
 
-def verbinde(zustand):
+def verbinde(zustand, *, frist=None):
     imaplib.Debug = 0
     test = os.environ.get("ICLOUD_MAIL_TESTSERVER")
     if not test and os.environ.get("ICLOUD_MAIL_TESTMODUS") == "1":
         raise Stopp("Im Testmodus ist keine externe Anmeldung erlaubt.")
+    lauffrist = frist if frist is not None else _LaufFrist(MAX_LAUFZEIT, 30 if test else 180)
     if test:
         if os.environ.get("ICLOUD_MAIL_TESTMODUS") != "1":
             raise Stopp("Testserver im Normalbetrieb gesperrt (ICLOUD_MAIL_TESTMODUS=1 erforderlich).")
@@ -1150,16 +1281,24 @@ def verbinde(zustand):
         if _TEST_TRANSPORT is None:
             raise Stopp("Testserver nur innerhalb der Offline-Tests zulässig.")
         geheim = passwort(zustand)
-        c = _TEST_TRANSPORT(h, int(p), timeout=30)
+        if _TEST_TRANSPORT is imaplib.IMAP4:
+            c = _FristIMAP(h, int(p), timeout=lauffrist.rest(), frist=lauffrist)
+        else:
+            c = _TEST_TRANSPORT(h, int(p), timeout=lauffrist.rest())
+            c._lauffrist = lauffrist
     else:
         if not KONTO or KONTO == "name@example.invalid":
             raise Stopp("Kein Konto eingerichtet: ICLOUD_KONTO setzen oder zustand/einstellungen.json "
                         "mit \"konto\" anlegen (siehe einstellungen.example.json).")
         geheim = passwort(zustand)
-        c = TunnelIMAP(HOST, PORT, ssl_context=ssl.create_default_context(), timeout=180)
+        c = TunnelIMAP(HOST, PORT, ssl_context=ssl.create_default_context(), timeout=lauffrist.rest(), frist=lauffrist)
     c.debug = 0
     try:
         c.login(KONTO, geheim)
+    except LaufzeitAbgelaufen:
+        with contextlib.suppress(Exception):
+            c.shutdown()
+        raise
     except imaplib.IMAP4.abort:
         with contextlib.suppress(Exception):
             c.shutdown()
@@ -1509,7 +1648,7 @@ def cmd_move_test(a, z):
                for v in (*lade(z / "Verlauf.json", {}).values(), *_freigaben(z).values())):
             raise Stopp("Offener Transfer oder laufende Freigabe. MOVE-Test gesperrt.")
         pfad = z / "MoveNachweis.json"
-        with sitzung(z) as c:
+        with sitzung(z, frist=False) as c:
             if not c.move_endpoint_ok:
                 raise Stopp("Unerwarteter Server. Keine Testmail erstellt.")
             d = _move_protokoll(c, fortsetzen=a.fortsetzen)
@@ -1568,14 +1707,17 @@ def cmd_move_test(a, z):
 
 
 @contextlib.contextmanager
-def sitzung(zustand):
-    c = verbinde(zustand)
+def sitzung(zustand, *, frist=True):
+    basis = 30 if os.environ.get("ICLOUD_MAIL_TESTSERVER") else 180
+    lauffrist = _LaufFrist(MAX_LAUFZEIT if frist else None, basis)
+    c = verbinde(zustand, frist=lauffrist)
     try:
         yield c
     finally:
         # iCloud beendet die Abmeldung gelegentlich mit einem Abbruch. Das darf das Ergebnis nicht verwerfen.
-        with contextlib.suppress(Exception):
-            c.logout()
+        if not _frist_abgelaufen(c):
+            with contextlib.suppress(Exception):
+                c.logout()
         with contextlib.suppress(Exception):
             c.shutdown()
 
@@ -3221,20 +3363,32 @@ def cmd_pruefen(a, z):
             return not ist_junk_offen
 
         def fuelle_ordner(plan, ziel_gesamt):
+            nonlocal frist_erreicht
             # Hälftig älteste/neueste; bei ungerader Zahl geht der zusätzliche Platz an die neuesten.
             ziel_alt = ziel_gesamt // 2
             ziel_neu = ziel_gesamt - ziel_alt
             # Die Hälfte der erlaubten Fehlversuche bleibt für die neuesten Mails, sonst könnten dauerhaft
             # defekte alte Mails sie aussperren.
             while plan["alt"] < ziel_alt and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT // 2:
+                if _frist_abgelaufen(c):
+                    frist_erreicht = True
+                    return
                 if verarbeite_uid(plan, plan["kandidaten"].popleft()):
                     plan["alt"] += 1
             while plan["neu"] < ziel_neu and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
+                if _frist_abgelaufen(c):
+                    frist_erreicht = True
+                    return
                 if verarbeite_uid(plan, plan["kandidaten"].pop()):
                     plan["neu"] += 1
 
+        frist_erreicht = False
         for plan in plaene:
             for uid in plan["junk_offen_uids"]:
+                if _frist_abgelaufen(c):
+                    frist_erreicht = True
+                    offen += 1
+                    continue
                 if len(nicht_geliefert) >= MAX_NICHT_GELIEFERT:
                     offen += 1
                     continue
@@ -3242,18 +3396,20 @@ def cmd_pruefen(a, z):
 
         limit = max(0, a.max)
         aktive = [p for p in plaene if p["kandidaten"]]
-        if len(aktive) == 1:
-            fuelle_ordner(aktive[0], limit)
-        elif len(aktive) >= 2:
-            # INBOX und Junk verdrängen sich nicht gegenseitig; ungenutzte Plätze gehen an den anderen Ordner.
-            erst = (limit + 1) // 2
-            fuelle_ordner(aktive[0], erst)
-            belegt_0 = aktive[0]["alt"] + aktive[0]["neu"]
-            fuelle_ordner(aktive[1], limit - belegt_0)
-            belegt_1 = aktive[1]["alt"] + aktive[1]["neu"]
-            rest = limit - belegt_0 - belegt_1
-            if rest > 0 and aktive[0]["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
-                fuelle_ordner(aktive[0], limit - belegt_1)
+        if not frist_erreicht:
+            if len(aktive) == 1:
+                fuelle_ordner(aktive[0], limit)
+            elif len(aktive) >= 2:
+                # INBOX und Junk verdrängen sich nicht gegenseitig; ungenutzte Plätze gehen an den anderen Ordner.
+                erst = (limit + 1) // 2
+                fuelle_ordner(aktive[0], erst)
+                belegt_0 = aktive[0]["alt"] + aktive[0]["neu"]
+                if not frist_erreicht:
+                    fuelle_ordner(aktive[1], limit - belegt_0)
+                belegt_1 = aktive[1]["alt"] + aktive[1]["neu"]
+                rest = limit - belegt_0 - belegt_1
+                if not frist_erreicht and rest > 0 and aktive[0]["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
+                    fuelle_ordner(aktive[0], limit - belegt_1)
 
         for plan in plaene:
             plan["eintraege"].sort(key=lambda e: e["uid"])
@@ -3273,7 +3429,7 @@ def cmd_pruefen(a, z):
         })
         schreibe(z / "Lauf.json", {"bewegt": 0})  # neuer Lauf, die Höchstgrenze beginnt neu
     print(f"{gesamt} Mails in INBOX und Junk, {len(liste)} neu/offen"
-          + (f", {offen} weitere im nächsten Lauf" if offen else "")
+          + (f", {offen} weitere im nächsten Lauf" + (" (Gesamtfrist erreicht)" if frist_erreicht else "") if offen else "")
           + (f", {len(junk_hinweise)} ungeklärte/behaltene in Junk (30-Tage-Löschung beachten)" if junk_hinweise else "") + ".")
     for e in liste:
         print(f"  {e['ordner']} UID {e['uid']} | {e['von'][:60]} | {e['betreff'][:80]}"
@@ -3410,12 +3566,19 @@ def imap_datum(iso):
 def cmd_suchen(a, z):
     """Vorauswahl über das Datum auf dem Server, Textvergleich hier (Umlaute sicher, unabhängig vom Server)."""
     uebersprungen = []
+    frist_erreicht = False
     with sitzung(z) as c:
         o, treffer, stop = ordnerliste(c), 0, False
         namen = [a.ordner] if a.ordner else [n for n in o if b"\\noselect" not in o[n][1]]
         for name in namen:
+            if _frist_abgelaufen(c):
+                frist_erreicht = True
+                break
             oeffne(c, o, name)
             for uid in reversed(uids(c, "SINCE", imap_datum(a.seit)) if a.seit else uids(c, "ALL")):
+                if _frist_abgelaufen(c):
+                    frist_erreicht = True
+                    break
                 roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]" if a.text else "BODY.PEEK[HEADER]")
                 if roh is None:
                     continue
@@ -3447,14 +3610,17 @@ def cmd_suchen(a, z):
                 if a.max > 0 and treffer >= a.max:
                     stop = True
                     break
-            if stop:
+            if stop or frist_erreicht:
                 break
-    if stop and uebersprungen:
-        print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: Trefferlimit erreicht – mit --max 0 vollständig suchen; {len(uebersprungen)} Mail(s) über Eingabegrenze übersprungen.")
-    elif stop:
-        print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: Trefferlimit erreicht – mit --max 0 vollständig suchen.")
-    elif uebersprungen:
-        print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: {len(uebersprungen)} Mail(s) über Eingabegrenze übersprungen.")
+    gruende = []
+    if stop:
+        gruende.append("Trefferlimit erreicht – mit --max 0 vollständig suchen")
+    if frist_erreicht:
+        gruende.append("Gesamtfrist erreicht")
+    if uebersprungen:
+        gruende.append(f"{len(uebersprungen)} Mail(s) über Eingabegrenze übersprungen")
+    if gruende:
+        print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: " + "; ".join(gruende) + ".")
     else:
         print(f"{treffer} Treffer (vollständig durchsucht).")
 
@@ -4177,6 +4343,8 @@ _SUCHFEHLER = "Suche fehlgeschlagen:"
 def _pruefe_keine_deleted(c, ordner):
     try:
         geloescht = _uid_suche(c, f"Prüfung auf \\Deleted in {ordner}", "DELETED")
+    except LaufzeitAbgelaufen:
+        raise
     except (Stopp, imaplib.IMAP4.error, OSError) as ex:
         # Technischer Fehler, kein Befund über gelöschte Mails.
         return False, (f"{_SUCHFEHLER} Prüfung auf gelöscht markierte Mails im Ordner {ordner} "
@@ -4307,6 +4475,8 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
         return ("suchfehler" if grund_del.startswith(_SUCHFEHLER) else "uebersprungen"), grund_del, None
     try:
         uids_vorher = set(_uid_suche(c, f"Quellbestand vor MOVE in {quelle}", "ALL"))
+    except LaufzeitAbgelaufen:
+        raise
     except (Stopp, imaplib.IMAP4.error, OSError) as ex:
         return "suchfehler", f"{_SUCHFEHLER} Quellbestand vor MOVE in {quelle} nicht lesbar ({ex}). Nichts verschoben.", None
     if uid not in uids_vorher:
@@ -4314,29 +4484,31 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
     if ziel_val_soll is not None and status_uidvalidity(c, o, ziel) != ziel_val_soll:
         # Letzte Prüfung unmittelbar vor dem MOVE. Ein Restfenster bis zur Ausführung beim Server bleibt.
         raise ZielErsetzt(f"Zielordner „{ziel}“ wurde während des Laufs ersetzt. Nichts verschoben.")
-    _speichere_transfer(zustand, verlauf, h_key, phase="vor_move", sha256=soll_sha, **bindung)
-    if status_info is not None:
-        status_info["move_gesendet"] = True
-    c.response("COPYUID")
-    ok(c.uid("MOVE", str(uid), zitat(o[ziel][0])), "Verschieben nach " + ziel)
-    cu = _parse_copyuid(c)
-    if not cu or cu[1] != uid:
-        return "fehler", "COPYUID fehlt oder passt nicht. MOVE nicht wiederholen, beide Ordner prüfen.", None
-    if ziel_val_soll is not None and cu[0] != ziel_val_soll:
-        return "fehler", (f"Zielordner „{ziel}“ wurde während des Laufs ersetzt (andere Kennung). "
-                          "MOVE nicht wiederholen, beide Ordner prüfen."), None
-    _speichere_transfer(zustand, verlauf, h_key, phase="move_bestaetigt", ziel_val=cu[0], ziel_uid=cu[2])
-    status, grund, z_info = _bestaetige_move(
-        c, o, quelle, ziel, soll_sha, cu[0], cu[2], zustand=zustand, verlauf=verlauf, h_key=h_key, quell_val=val,
-    )
-    if status in ("verschoben", "zurueckgelegt"):
-        quell_fehler, fehlend = _pruefe_quellbestand_nach_move(c, o, quelle, val, uid, uids_vorher)
-        if quell_fehler:
-            alarm = {"ordner": quelle, "fehlende_uids": fehlend, "meldung": quell_fehler, "zeit_utc": jetzt()}
-            if status_info is not None:
-                status_info["quellalarm"] = alarm
-            grund = f"{grund}; {quell_fehler}" if grund else quell_fehler
-    return status, grund, z_info
+    _pruefe_frist(c)
+    with _ohne_frist(c):
+        _speichere_transfer(zustand, verlauf, h_key, phase="vor_move", sha256=soll_sha, **bindung)
+        if status_info is not None:
+            status_info["move_gesendet"] = True
+        c.response("COPYUID")
+        ok(c.uid("MOVE", str(uid), zitat(o[ziel][0])), "Verschieben nach " + ziel)
+        cu = _parse_copyuid(c)
+        if not cu or cu[1] != uid:
+            return "fehler", "COPYUID fehlt oder passt nicht. MOVE nicht wiederholen, beide Ordner prüfen.", None
+        if ziel_val_soll is not None and cu[0] != ziel_val_soll:
+            return "fehler", (f"Zielordner „{ziel}“ wurde während des Laufs ersetzt (andere Kennung). "
+                              "MOVE nicht wiederholen, beide Ordner prüfen."), None
+        _speichere_transfer(zustand, verlauf, h_key, phase="move_bestaetigt", ziel_val=cu[0], ziel_uid=cu[2])
+        status, grund, z_info = _bestaetige_move(
+            c, o, quelle, ziel, soll_sha, cu[0], cu[2], zustand=zustand, verlauf=verlauf, h_key=h_key, quell_val=val,
+        )
+        if status in ("verschoben", "zurueckgelegt"):
+            quell_fehler, fehlend = _pruefe_quellbestand_nach_move(c, o, quelle, val, uid, uids_vorher)
+            if quell_fehler:
+                alarm = {"ordner": quelle, "fehlende_uids": fehlend, "meldung": quell_fehler, "zeit_utc": jetzt()}
+                if status_info is not None:
+                    status_info["quellalarm"] = alarm
+                grund = f"{grund}; {quell_fehler}" if grund else quell_fehler
+        return status, grund, z_info
 
 
 def ziel_bestaetigen(c, o, z, *, merken=False):
@@ -4627,7 +4799,7 @@ def cmd_zielordner(a, z):
     Es wird keine echte Mail bewegt.
     """
     zielname_pruefen(ZIEL)
-    with sperre(z), sitzung(z) as c:
+    with sperre(z), sitzung(z, frist=False) as c:
         o = ordnerliste(c)
         pruefe_ziel(o)
         if a.umziehen:
@@ -4779,19 +4951,27 @@ def cmd_verschieben(a, z):
                 raise Stopp("Zielordner nach Transfer nicht gefunden. Beide Ordner prüfen.")
             o = ziel_bestaetigen(c, o, z)
             ziel_soll = lade(z / "Zielordner.json", {})["uidvalidity"]
+            frist_erreicht = False
+            bearbeitet = 0
             for h_key, v in offen[:frei]:
+                ist_klaerung = v.get("transfer") is not None
+                if not ist_klaerung and _frist_abgelaufen(c):
+                    frist_erreicht = True
+                    break
+                bearbeitet += 1
                 soll_sha = verlauf_hash(h_key, v)
                 info_move = {}
-                # Vor jedem MOVE: derselbe Zielordner wie gemerkt (nicht zwischendurch ersetzt).
-                if oeffne(c, o, ZIEL) != ziel_soll:
-                    raise Stopp(f"Zielordner „{ZIEL}“ wurde während des Laufs ersetzt. Keine weiteren Mails verschoben.")
                 try:
-                    status, grund, z_info = verschiebe(
-                        c, o, v["ordner"], ZIEL, v["uid"], v["uidvalidity"], soll_sha,
-                        zustand=z, verlauf=verlauf, h_key=h_key, status_info=info_move,
-                        ziel_val_soll=ziel_soll,
-                    )
-                except ZielErsetzt:
+                    with (_ohne_frist(c) if ist_klaerung else contextlib.nullcontext()):
+                        # Vor jedem MOVE: derselbe Zielordner wie gemerkt (nicht zwischendurch ersetzt).
+                        if oeffne(c, o, ZIEL) != ziel_soll:
+                            raise Stopp(f"Zielordner „{ZIEL}“ wurde während des Laufs ersetzt. Keine weiteren Mails verschoben.")
+                        status, grund, z_info = verschiebe(
+                            c, o, v["ordner"], ZIEL, v["uid"], v["uidvalidity"], soll_sha,
+                            zustand=z, verlauf=verlauf, h_key=h_key, status_info=info_move,
+                            ziel_val_soll=ziel_soll,
+                        )
+                except (ZielErsetzt, LaufzeitAbgelaufen):
                     raise
                 except (Stopp, imaplib.IMAP4.error, OSError) as ex:
                     status = "in_arbeit" if v.get("transfer") else "fehler"
@@ -4836,9 +5016,14 @@ def cmd_verschieben(a, z):
             gesamt_del = sum(deleted_uebersprungen.values())
             wort = "1 Mail" if gesamt_del == 1 else f"{gesamt_del} Mails"
             print(f"Wegen markierter \\Deleted-Mails übersprungen: {wort} ({teile}).")
-        rest = len(offen) - frei
-        if rest > 0:
-            print(f"{rest} weitere folgen im nächsten Lauf (höchstens {MAX_VERSCHIEBEN} je Lauf).")
+        if frist_erreicht:
+            rest = len(offen) - bearbeitet
+            if rest > 0:
+                print(f"Gesamtfrist erreicht. {rest} weitere folgen im nächsten Lauf.")
+        else:
+            rest = len(offen) - frei
+            if rest > 0:
+                print(f"{rest} weitere folgen im nächsten Lauf (höchstens {MAX_VERSCHIEBEN} je Lauf).")
     return 1 if fehler else 0
 
 
@@ -5042,43 +5227,53 @@ def cmd_sortieren(a, z):
                     print("Quellordner nach MOVE unerwartet verändert. Keine weiteren Mails in diesem Lauf verschoben.")
                 return status == "in_arbeit" or bool(alarm)
 
-            for k, v in begonnen:
-                if verbuche(k, v, *_klaere_einsortierung(c, o, z, verlauf, k, v)):
-                    return 1
+            with _ohne_frist(c):
+                for k, v in begonnen:
+                    if verbuche(k, v, *_klaere_einsortierung(c, o, z, verlauf, k, v)):
+                        return 1
             frei = _freie_bewegungen(z)
             if offen and not frei:
                 print(f"{_GRENZE_ERREICHT} {len(offen)} offen.")
                 return 1 if fehler else 0
+            frist_erreicht = False
             # Alle Zielordner prüfen, bevor die erste Mail bewegt wird.
             for name in dict.fromkeys(v["zielordner"] for _, v in offen[:frei]):
+                if _frist_abgelaufen(c):
+                    frist_erreicht = True
+                    break
                 o, _, _ = _thema_bereit(c, o, z, name)
             rest = len(offen)
-            for k, v in offen:
-                if not _freie_bewegungen(z):
-                    break
-                rest -= 1
-                o, real, val = _thema_bereit(c, o, z, v["zielordner"])
-                info = {}
-                try:
-                    # Stand im Ziel vor dem MOVE. verschiebe speichert ihn mit dem Transfer.
-                    v["ziel_stand_val"], v["ziel_stand_uid"] = val, max(
-                        _uid_suche(c, f"Ordnerbestand {real}", "ALL"), default=0)
-                    _testmail_sperre(z, v["ordner"], v["uidvalidity"], v["uid"], verlauf_hash(k, v))
-                    status, grund, z_info = verschiebe(
-                        c, o, v["ordner"], real, v["uid"], v["uidvalidity"], verlauf_hash(k, v),
-                        zustand=z, verlauf=verlauf, h_key=k, status_info=info, ziel_val_soll=val)
-                except ZielErsetzt:
-                    raise
-                except (Stopp, imaplib.IMAP4.error, OSError) as ex:
-                    status, z_info = "fehler", None
-                    grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
-                if info.get("move_gesendet"):
-                    _zaehle_bewegung(z)
-                if verbuche(k, v, status, grund, z_info, info.get("quellalarm")):
-                    return 1
+            if not frist_erreicht:
+                for k, v in offen:
+                    if not _freie_bewegungen(z):
+                        break
+                    if _frist_abgelaufen(c):
+                        frist_erreicht = True
+                        break
+                    rest -= 1
+                    o, real, val = _thema_bereit(c, o, z, v["zielordner"])
+                    info = {}
+                    try:
+                        # Stand im Ziel vor dem MOVE. verschiebe speichert ihn mit dem Transfer.
+                        v["ziel_stand_val"], v["ziel_stand_uid"] = val, max(
+                            _uid_suche(c, f"Ordnerbestand {real}", "ALL"), default=0)
+                        _testmail_sperre(z, v["ordner"], v["uidvalidity"], v["uid"], verlauf_hash(k, v))
+                        status, grund, z_info = verschiebe(
+                            c, o, v["ordner"], real, v["uid"], v["uidvalidity"], verlauf_hash(k, v),
+                            zustand=z, verlauf=verlauf, h_key=k, status_info=info, ziel_val_soll=val)
+                    except (ZielErsetzt, LaufzeitAbgelaufen):
+                        raise
+                    except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+                        status, z_info = "fehler", None
+                        grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
+                    if info.get("move_gesendet"):
+                        _zaehle_bewegung(z)
+                    if verbuche(k, v, status, grund, z_info, info.get("quellalarm")):
+                        return 1
         print(f"{bewegt} Mail(s) einsortiert.")
         if rest:
-            print(f"{rest} weitere folgen im nächsten Lauf (höchstens {MAX_VERSCHIEBEN} Bewegungen je Lauf).")
+            print(f"Gesamtfrist erreicht. {rest} weitere folgen im nächsten Lauf." if frist_erreicht
+                  else f"{rest} weitere folgen im nächsten Lauf (höchstens {MAX_VERSCHIEBEN} Bewegungen je Lauf).")
     return 1 if fehler else 0
 
 
@@ -5266,7 +5461,7 @@ def _verbrauche_freigabe(z, fid):
 
 
 def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, grund_text, quell_attr=None):
-    with sperre(z), sitzung(z) as c:
+    with sperre(z), sitzung(z, frist=False) as c:
         o = ordnerliste(c)
         quell_real = finde_ordner(o, quell_ordner, quell_attr) or quell_ordner
         if aktion == "zurueckholen":
@@ -5683,6 +5878,7 @@ def cmd_abmeldungen(a, z):
             art_sha[h] = v.get("art") if h not in art_sha or art_sha[h] == v.get("art") else None
         aktiv = [e for e in reg if e["status"] in ("abgemeldet", "angenommen")]
         funde, gesehen_sha, geprueft, fehlende_ordner, ohne_zeit, uebersprungen = {e["id"]: [] for e in reg}, set(), {}, [], [], []
+        frist_erreicht = False
         attr_map = {"Junk": b"\\junk", "Deleted Messages": b"\\trash"}
         if aktiv:
             ab_tag = dt.date.fromisoformat(min(e["datum"] for e in aktiv)) - dt.timedelta(days=1)
@@ -5690,6 +5886,9 @@ def cmd_abmeldungen(a, z):
             with sitzung(z) as c:
                 o = ordnerliste(c)
                 for soll_name in UEBERWACHT:
+                    if _frist_abgelaufen(c):
+                        frist_erreicht = True
+                        break
                     name = finde_ordner(o, soll_name, attr_map.get(soll_name))
                     if not name:
                         if soll_name not in FRUEHERE_ZIEL:
@@ -5699,6 +5898,9 @@ def cmd_abmeldungen(a, z):
                     nummern = uids(c, "SINCE", imap_datum(ab))
                     geprueft[name] = len(nummern)
                     for uid in nummern:
+                        if _frist_abgelaufen(c):
+                            frist_erreicht = True
+                            break
                         # Zuordnung braucht nur Kopfzeilen. Die ganze Mail wird nur bei einem
                         # Kandidaten geladen (Prüfsumme, Verlauf, Empfangszeit).
                         kopf_roh, _, _ = hole(c, uid, "BODY.PEEK[HEADER]")
@@ -5714,6 +5916,9 @@ def cmd_abmeldungen(a, z):
                         except Eingabegrenze as ex:
                             uebersprungen.append({"ordner": name, "uid": uid, "grund": str(ex)})
                             continue
+                        if _frist_abgelaufen(c):
+                            frist_erreicht = True
+                            break
                         roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]")
                         if roh is None:
                             continue
@@ -5833,11 +6038,13 @@ def cmd_abmeldungen(a, z):
         if uebersprungen:
             md += ["", "WARNUNG UNVOLLSTÄNDIG – übersprungene Mails: " + ", ".join(
                 f"{u['ordner']} UID {u['uid']} ({u['grund']})" for u in uebersprungen)]
+        if frist_erreicht:
+            md += ["", "WARNUNG UNVOLLSTÄNDIG: Gesamtfrist erreicht."]
         md += ["", "Durchsucht: " + (", ".join(f"{k} {v}" for k, v in geprueft.items()) or "nichts") + " Mails seit der ersten Abmeldung."]
         schreibe(z / "Abmeldebericht.json", {
             "erstellt_utc": jetzt(),
             "frist_tage": a.frist,
-            "vollstaendig": not uebersprungen and not fehlende_ordner,
+            "vollstaendig": not uebersprungen and not fehlende_ordner and not frist_erreicht,
             "durchsucht": geprueft,
             "fehlende_ordner": fehlende_ordner,
             "uebersprungen": uebersprungen,

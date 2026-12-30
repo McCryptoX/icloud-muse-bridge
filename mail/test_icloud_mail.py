@@ -5545,5 +5545,166 @@ class TestRunde2Entscheiden(MailTestBasis):
                 self.assertNotIn("technischer Fehler", self.aus)
 
 
+class TestGesamtfrist(MailTestBasis):
+    def test_pruefen_frist_nach_drei_von_sechs_mails(self):
+        self.start()
+        for i in range(6):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Mail {i + 1}", mid=f"gf-p-{i}"))
+        uhr = {"t": 100.0}
+        gelesen = {"n": 0}
+        echt_hole = m.hole_detail
+
+        def zaehl_hole(*args, **kwargs):
+            erg = echt_hole(*args, **kwargs)
+            gelesen["n"] += 1
+            if gelesen["n"] == 3:
+                uhr["t"] += m.MAX_LAUFZEIT + 1.0
+            return erg
+
+        with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]), \
+                mock.patch.object(m, "hole_detail", side_effect=zaehl_hole):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        pl = json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(pl["eintraege"]), 3)
+        self.assertEqual(pl["noch_offen"], 3)
+        self.assertIn("Gesamtfrist", self.aus)
+        self.assertEqual(self.entscheide(*[(e, "behalten", "rechnung") for e in pl["eintraege"]]), 0, self.aus)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        pl2 = json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(pl2["eintraege"]), 3)
+        self.assertEqual(pl2["noch_offen"], 0)
+
+    def test_troepfelndes_fetch_stoppt_sperre_frei_alte_pruefliste_unveraendert(self):
+        import time
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Erste", mid="gf-t-1"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        alt_bytes = (self.z / "Pruefliste.json").read_bytes()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Zweite", mid="gf-t-2"))
+
+        setup = Sitzung.setup
+
+        def troepfelnd(sitzung):
+            setup(sitzung)
+            schreiben = sitzung.wfile.write
+
+            def write(d):
+                if b"FETCH (UID 2 " in d:
+                    try:
+                        for i in range(len(d)):
+                            schreiben(d[i:i + 1])
+                            sitzung.wfile.flush()
+                            time.sleep(0.03)
+                    except OSError:
+                        return 0
+                    return len(d)
+                try:
+                    return schreiben(d)
+                except OSError:
+                    return 0
+
+            sitzung.wfile = mock.Mock(write=write, flush=lambda: None, closed=False)
+
+        start = time.monotonic()
+        with mock.patch.object(m, "MAX_LAUFZEIT", 0.25), mock.patch.object(Sitzung, "setup", troepfelnd):
+            rc = self.lauf("pruefen")
+        dauer = time.monotonic() - start
+        self.assertEqual(rc, 1, self.aus)
+        self.assertIn("Gesamtfrist", self.aus)
+        self.assertLess(dauer, 2.0)
+        with m.sperre(self.z):
+            pass
+        self.assertEqual((self.z / "Pruefliste.json").read_bytes(), alt_bytes)
+
+    def test_verschieben_frist_nach_move_beendet_bewegung_und_laesst_rest_vorgemerkt(self):
+        uhr = {"t": 100.0}
+
+        def hook(bef, rest, srv, name, box):
+            if bef == "UID" and rest.startswith("UID MOVE "):
+                uhr["t"] += m.MAX_LAUFZEIT + 1.0
+
+        self.start(hook=hook)
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Werbung 1", mid="gf-v-1"))
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Werbung 2", mid="gf-v-2"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.entscheide(*[(e, "aussortieren", "werbung") for e in self.liste()]), 0, self.aus)
+        with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]):
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        verlauf = list(m.lade(self.z / "Verlauf.json", {}).values())
+        stati = sorted(v["status"] for v in verlauf)
+        self.assertEqual(stati, ["offen", "verschoben"])
+        self.assertTrue(all("transfer" not in v for v in verlauf))
+        self.assertIn("Gesamtfrist", self.aus)
+
+    def test_sortieren_zwei_mails_erste_einsortiert_zweite_vorgemerkt(self):
+        uhr = {"t": 100.0}
+
+        def hook(bef, rest, srv, name, box):
+            if bef == "UID" and rest.startswith("UID MOVE "):
+                uhr["t"] += m.MAX_LAUFZEIT + 1.0
+
+        self.start(hook=hook)
+        self.s.ordner["Haus"] = {"val": 42, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren"], "mails": {}}
+        vorher_themen = m.THEMENORDNER
+        self.addCleanup(lambda: setattr(m, "THEMENORDNER", vorher_themen))
+        m.einstellungen_anwenden({"themenordner": ["Haus"]})
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Haus 1", mid="gf-s-1"))
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Haus 2", mid="gf-s-2"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e1, e2 = self.liste()
+        (self.z / "e.json").write_text(json.dumps([
+            {"instanz_id": e["instanz_id"], "sha256": e["sha256"],
+             "entscheidung": "behalten", "art": "rechnung", "grund": "Test", "zielordner": "Haus"}
+            for e in (e1, e2)
+        ]), encoding="utf-8")
+        self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "e.json"), 0, self.aus)
+        with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]):
+            self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.s.ordner["Haus"]["mails"]), 1)
+        self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        verlauf = list(m.lade(self.z / "Verlauf.json", {}).values())
+        self.assertEqual(sorted((v["status"], v.get("sortierung")) for v in verlauf),
+                         [("bleibt", "offen"), ("einsortiert", "einsortiert")])
+        self.assertTrue(all("transfer" not in v for v in verlauf))
+        self.assertIn("Gesamtfrist", self.aus)
+
+    def test_suchen_und_abmeldungen_melden_unvollstaendig_bei_frist(self):
+        self.start()
+        for i in range(3):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Treffer {i + 1}", mid=f"gf-sa-{i}"))
+        uhr = {"t": 100.0}
+        gelesen = {"n": 0}
+        echt_hole = m.hole
+
+        def zaehl_hole(*args, **kwargs):
+            erg = echt_hole(*args, **kwargs)
+            gelesen["n"] += 1
+            if gelesen["n"] == 1:
+                uhr["t"] += m.MAX_LAUFZEIT + 1.0
+            return erg
+
+        with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]), \
+                mock.patch.object(m, "hole", side_effect=zaehl_hole):
+            self.assertEqual(self.lauf("suchen", "--von", "shop.test"), 0, self.aus)
+        self.assertIn("UNVOLLSTÄNDIG", self.aus)
+        self.assertIn("Gesamtfrist", self.aus)
+
+        ab = (HEUTE - dt.timedelta(days=10)).isoformat()
+        (self.z / "abm.json").write_text(json.dumps([
+            {"name": "Shop", "domains": ["shop.test"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"},
+        ]), encoding="utf-8")
+        self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "abm.json"), 0, self.aus)
+        uhr["t"], gelesen["n"] = 200.0, 0
+        with mock.patch.object(m, "monotonic", side_effect=lambda: uhr["t"]), \
+                mock.patch.object(m, "hole", side_effect=zaehl_hole):
+            self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+        self.assertIn("UNVOLLSTÄNDIG", self.aus)
+        self.assertIn("Gesamtfrist", self.aus)
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))
+        self.assertFalse(rep["vollstaendig"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
