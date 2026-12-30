@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline-Tests für icloud_mail.py gegen einen nachgebauten IMAP-Server auf 127.0.0.1.
 Kein Zugriff auf iCloud, keine echten Mails. Aufruf: python3 test_icloud_mail.py"""
-import atexit, contextlib, datetime as dt, email, email.policy, hashlib, io, json, os, re, shutil, socket, socketserver, sys, tempfile, threading, unicodedata, unittest
+import atexit, contextlib, datetime as dt, email, email.policy, hashlib, io, json, os, random, re, shutil, signal, socket, socketserver, sys, tempfile, threading, unicodedata, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -4586,6 +4586,175 @@ class TestThemenordner(MailTestBasis):
         self.assertEqual(self.vormerken((iid, "Haus")), 0, self.aus)
         self.ausfuehren()
         self.assertEqual(len(self.s.ordner["Haus"]["mails"]), 1)
+
+
+class TestFehlerfall(MailTestBasis):
+    """Eine einzelne ungewöhnliche Mail darf weder den Lauf aufhalten noch andere Mails verdecken."""
+
+    def setUp(self):
+        # Statt endlos zu hängen, scheitert der Test.
+        def zu_lange(*_):
+            raise AssertionError("Laufzeit wächst zu stark")
+        vorher = signal.signal(signal.SIGALRM, zu_lange)
+        self.addCleanup(signal.signal, signal.SIGALRM, vorher)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(20)
+
+    @staticmethod
+    def roh(text="x", betreff="Test", typ="text/plain; charset=utf-8"):
+        return (f"From: Fremd <a@fremd.test>\r\nTo: u@example.test\r\nSubject: {betreff}\r\nMessage-ID: <gift@fremd.test>\r\n"
+                f"MIME-Version: 1.0\r\nContent-Type: {typ}\r\n\r\n{text}\r\n").encode()
+
+    def verschachtelt(self, tiefe=2000):
+        teile = [f'--b{i}\r\nContent-Type: multipart/mixed; boundary="b{i + 1}"\r\n\r\n' for i in range(tiefe)]
+        return self.roh("".join(teile) + f"--b{tiefe}\r\n\r\nx", typ='multipart/mixed; boundary="b0"')
+
+    @contextlib.contextmanager
+    def server_stoert(self, art, betroffen):
+        """Der Server beantwortet FETCH für die genannten UIDs mit NO oder nennt eine falsche Größe."""
+        setup = Sitzung.setup
+
+        def gestoert(sitzung):
+            setup(sitzung)
+            schreiben, stand = sitzung.wfile.write, {"nein": False}
+
+            def write(d):
+                uid = re.search(rb"FETCH \(UID (\d+) ", d)
+                if uid and int(uid[1]) in betroffen:
+                    if art == "nein":
+                        stand["nein"] = True
+                        return len(d)
+                    d = re.sub(rb"RFC822\.SIZE (\d+)", lambda x: b"RFC822.SIZE %d" % (int(x[1]) + 2), d)
+                if stand["nein"] and d.rstrip().endswith(b"OK fertig"):
+                    stand["nein"], d = False, d.replace(b"OK fertig", b"NO [SERVERBUG] nicht lesbar")
+                return schreiben(d)
+            sitzung.wfile = mock.Mock(write=write, closed=False)
+        with mock.patch.object(Sitzung, "setup", gestoert):
+            yield
+
+    def pruefliste(self):
+        return json.loads((self.z / "Pruefliste.json").read_text())
+
+    def test_maskierung_blendet_dasselbe_aus_wie_bisher(self):
+        # Die Fassung bis .27 als Vergleich. Nur für kurze Texte geeignet.
+        kontext = re.compile(
+            r"(?i)(\b[a-zäöüß-]*?(?:code|passcode|otp|2fa|tan|pin|token)\b"
+            r"(?:\s+(?:ist|lautet|wäre|waere|is))?\s*[:=\-]?\s*)"
+            r"(?!20\d\d[-.]\d\d[-.]\d\d\b)"
+            r"((?:\d{2,4}(?:[\s-]\d{2,4})+)|(?:(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]{4,12}(?:-[A-Za-z0-9]{2,6})*))\b")
+        betreff_code = re.compile(r"(?i)\b(?:[a-zäöüß-]*code|otp|tan|pin|anmeld|bestätig|verifizier|sicherheit|login)\b")
+        teile = ["code", "Code", "passcode", "otp", "2fa", "tan", "PIN", "token", "ist", "is", "lautet", "wäre", " ", "  ",
+                 "\n", "\u00a0", ":", "=", "-", "_", ".", "a", "x", "ß", "é", "ſ", "İ", "1", "12", "123", "1234", "123456",
+                 "ab12", "AB3-9K", "2026-12-30", "\u0663", "anmelde", "login", "ist12", "t123", "G-"]
+        zufall, ausgeblendet = random.Random(28), 0
+        for _ in range(20000):
+            stuecke = [zufall.choice(teile) for _ in range(zufall.randint(1, 12))]
+            stuecke.insert(zufall.randint(0, len(stuecke)), zufall.choice(teile[:8]) + zufall.choice((" ", ": ", " ist ", "-")))
+            text = "".join(stuecke)
+            erwartet = kontext.sub(r"\1[CODE AUSGEBLENDET]", text)
+            ausgeblendet += erwartet != text
+            self.assertEqual(m._maskiere_kontext(text), erwartet, repr(text))
+            self.assertEqual(m._nennt_code(text), bool(betreff_code.search(text)), repr(text))
+        self.assertGreater(ausgeblendet, 1000)
+
+    def test_maskierung_bleibt_bei_langen_texten_schnell(self):
+        for stueck in ("code-", "a-", "code", "code ", "code:", "pin 2", "code ist ", "otp-x", "code" + " " * 5000):
+            with self.subTest(stueck=stueck[:10]):
+                text = (stueck * (200_000 // len(stueck) + 1)) + " Ihr Code lautet: 4711-0815"
+                self.assertNotIn("0815", m.maskiere_codes(text, text))
+
+    def test_pruefen_ueberspringt_keine_mail_wegen_langem_text(self):
+        self.start()
+        self.s.neu("INBOX", self.roh("code-" * 4000))
+        self.s.neu("INBOX", self.roh(betreff="code-" * 1000))
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Gute Mail"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste()], [1, 2, 3])
+        self.assertFalse(any(e.get("nicht_lesbar") for e in self.liste()))
+
+    def test_nicht_lesbare_mail_bleibt_sichtbar_und_gesperrt(self):
+        self.start()
+        self.s.neu("INBOX", self.verschachtelt())
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Gute Mail"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertIn("NICHT LESBAR | AUFFÄLLIG", self.aus)
+        gift, gut = self.liste()
+        self.assertTrue(gift["nicht_lesbar"])
+        self.assertIn("a@fremd.test", gift["von"])
+        self.assertEqual((gift["betreff"], gift["echtheit"]["urteil"]), ("Test", "auffaellig"))
+        self.assertEqual(gut["betreff"], "Gute Mail")
+        # Alle Felder einer gewöhnlichen Mail sind vorhanden.
+        self.assertLessEqual(set(gut), set(gift))
+        self.assertEqual(self.entscheide((gift, "aussortieren", "werbung")), 1)
+        self.assertIn("Echtheit auffällig", self.aus)
+        self.assertEqual(self.entscheide((gift, "behalten", "sonstiges")), 0, self.aus)
+        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        self.assertEqual(verlauf[gift["instanz_id"]]["anhaenge_status"], "gesperrt")
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste()], [2])
+
+    def test_codes_bleiben_auch_im_betreff_nicht_lesbarer_mails_ausgeblendet(self):
+        self.start()
+        roh = self.verschachtelt().replace(b"Subject: Test", b"Subject: Ihr Code lautet: 471108")
+        self.s.neu("INBOX", roh)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertNotIn("471108", self.aus + (self.z / "Pruefliste.json").read_text())
+
+    def test_vom_server_nicht_gelieferte_mail_verdeckt_die_anderen_nicht(self):
+        for art in ("nein", "groesse"):
+            with self.subTest(art=art):
+                self.start()
+                for i in range(3):
+                    self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Mail {i + 1}", mid=str(i)))
+                with self.server_stoert(art, {2}):
+                    self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                self.assertEqual([e["uid"] for e in self.liste()], [1, 3])
+                self.assertEqual([n["uid"] for n in self.pruefliste()["nicht_geliefert"]], [2])
+                self.assertIn("NICHT GELIEFERT", self.aus)
+                # Der nächste Lauf liest sie ohne weiteres Zutun.
+                self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                self.assertEqual([e["uid"] for e in self.liste()], [1, 2, 3])
+                self.assertEqual(self.pruefliste()["nicht_geliefert"], [])
+
+    def test_allgemeine_serverstoerung_flutet_die_pruefliste_nicht(self):
+        self.start()
+        for i in range(25):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Mail {i + 1}", mid=str(i)))
+        with self.server_stoert("nein", set(range(1, 26))):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        stand = self.pruefliste()
+        self.assertEqual((len(stand["nicht_geliefert"]), stand["noch_offen"], stand["eintraege"]), (20, 5, []))
+
+    def test_verbindungsfehler_stoppt_weiterhin(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Mail"))
+        with mock.patch.object(m, "hole_detail", side_effect=m.imaplib.IMAP4.abort("weg")):
+            self.assertEqual(self.lauf("pruefen"), 1)
+        self.assertFalse((self.z / "Pruefliste.json").exists())
+
+    def test_retten_liest_vor_dem_verschieben(self):
+        for roh, status in ((self.roh("code-" * 4000), None), (self.verschachtelt(), "gesperrt")):
+            with self.subTest(status=status):
+                self.start()
+                self.s.neu("Junk", roh)
+                self.assertEqual(self.lauf("retten", "--uid", 1), 0, self.aus)
+                self.assertEqual("Mail nicht lesbar" in self.aus, status == "gesperrt")
+                fid = self.freigabe_id()
+                verschiebe, ablauf = m.verschiebe, []
+
+                def beobachtet(*a, **k):
+                    ablauf.append("move")
+                    return verschiebe(*a, **k)
+
+                def verboten(roh, echt=m.zerlege):
+                    self.assertNotIn("move", ablauf, "Inhalt erst nach dem MOVE gelesen")
+                    return echt(roh)
+                with mock.patch.object(m, "verschiebe", beobachtet), mock.patch.object(m, "zerlege", verboten):
+                    self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+                self.assertEqual((len(self.s.ordner["INBOX"]["mails"]), len(self.s.ordner["Junk"]["mails"])), (1, 0))
+                self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+                eintrag, = json.loads((self.z / "Verlauf.json").read_text()).values()
+                self.assertEqual((eintrag["status"], eintrag.get("anhaenge_status")), ("gerettet", status))
 
 
 if __name__ == "__main__":

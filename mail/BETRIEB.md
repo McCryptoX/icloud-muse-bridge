@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-23.27
+# Mailbetrieb · 2026-12-30.28
 
 ## Persönliche Einstellungen
 
@@ -163,6 +163,9 @@ Meldet `verbindung`, `verschieben`, `retten` oder `zurueckholen`, dass in einem 
 - `korrigieren` ändert nur eine Mail, die schon entschieden ist, und nur im selben Konto. `--sha256` aus der Prüfliste ist Pflicht und bindet die Korrektur an genau diese Mail. Liegt unter der UID eine andere Mail, etwa nach einem Wechsel der Ordnerkennung (UIDVALIDITY), stoppt der Befehl. Dann neu `pruefen`. Ändert sich bei „behalten“ nur die Art, bleibt der Stand der Anhänge.
 - Wird dieselbe Entscheidungsdatei mehrfach eingelesen, bleiben Verlauf, Lernregeln und Anhangsstand unverändert. `entscheiden` meldet „schon genauso entschieden“. Abgeschlossene Mails (verschoben, zurückgelegt, gerettet, zurückgeholt) entscheidet es nicht neu. Ändert sich bei „behalten“ nur die Art, bleibt der Stand der Anhänge. Einträge eines anderen Kontos gelten nicht als frühere Entscheidung, offene Transfers werden aber nie überschrieben. Gerettete und zurückgeholte Mails liegen danach unter einer neuen UID. Ihre alte Stelle aus einer früheren Prüfliste entscheidet `entscheiden` nicht neu. `zurueckholen` findet die Entscheidung einer verschobenen Mail über ihren Zielort und ersetzt sie in den Lernregeln. Scheitert das Speichern der Lernregeln, holt der nächste Lauf es über `LernAuftrag.json` genau einmal nach.
 - `pruefen --max N` begrenzt neue Mails. Wiederkehrende Hinweise auf behaltene Mails in Junk zählen nicht mit und verdrängen keine neue Mail.
+- Eine Mail, deren Aufbau sich nicht lesen lässt, hält `pruefen` nicht auf. Sie steht mit `nicht_lesbar: true` als auffälliger Eintrag in der Prüfliste. Inhalt und Anhänge sind dann unbekannt: dem Nutzer mit Ordner, Absender und Betreff melden, damit er sie selbst in Mail ansieht. Nie als harmlos zusammenfassen. Aussortieren und Anhänge sind gesperrt, „behalten“ nimmt sie aus den nächsten Läufen.
+- Liefert der Server eine einzelne Mail nicht oder unvollständig, steht sie unter `nicht_geliefert` in `Pruefliste.json` und in der Ausgabe. Sie lässt sich nicht entscheiden, der nächste Lauf versucht sie erneut. Bleibt sie über mehrere Läufe dort stehen, dem Nutzer melden. Nach 20 solchen Mails liest `pruefen` in diesem Lauf keine weiteren. Fehler der Verbindung oder des Ordners stoppen den Lauf weiterhin.
+- `retten` und `zurueckholen` lesen den Inhalt vor der Verschiebung. Eine nicht lesbare Mail lässt sich retten, ihre Anhänge bleiben gesperrt.
 - `abmeldung-eintragen` verlangt `domains` als Liste, etwa `["example.test"]`. Ein einzelner Text wird abgelehnt.
 
 Bei `anhang-fertig` für `nicht_noetig` oder `unklar` einen nicht leeren Text als Grund angeben. Erst nach dem Schreiben von Anhangjournal und Verlauf wird die eigene unveränderte Arbeitskopie bei endgültigem Status entfernt. Nach einem Abbruch Belege und Arbeitskopie prüfen, keinen Upload blind wiederholen.

@@ -39,7 +39,7 @@ Sicherheit:
 - Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
   Es wird nie ausgegeben oder protokolliert.
 Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
-import argparse, base64, binascii, contextlib, datetime as dt, email, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
+import argparse, base64, binascii, contextlib, datetime as dt, email, email.parser, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
 import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, unicodedata, urllib.parse, zipfile, zlib
 from html.parser import HTMLParser
 from time import sleep as _schlafen
@@ -48,8 +48,15 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-23.27"
-AENDERUNGEN = """2026-12-23.27
+VERSION = "2026-12-30.28"
+AENDERUNGEN = """2026-12-30.28
+  Robuster im Fehlerfall. Das Ausblenden von Anmeldecodes braucht auch bei ungewöhnlichem Text nur noch
+  Zeit im Verhältnis zur Länge, vorher konnte eine kleine Mail den Lauf aufhalten. pruefen sichert jede
+  Mail einzeln ab: Eine nicht lesbare Mail steht als auffälliger Eintrag mit nicht_lesbar in der
+  Prüfliste, ihre Anhänge sind gesperrt. Liefert der Server eine Mail nicht sauber, steht sie unter
+  nicht_geliefert und wird beim nächsten Lauf erneut gelesen. retten und zurueckholen lesen den Inhalt
+  vor der Verschiebung, danach wird nur noch gespeichert.
+2026-12-23.27
   Behaltene Mails in Themenordner einsortieren. Neue Einstellung themenordner (erlaubte Ordner, Standard
   leer), zielordner in entscheiden, neue Befehle sortieren, vormerken und themenordner. Den Ordner wählt
   der Assistent je Mail, das Programm prüft nur die Liste. Mails mit offenen Anhängen, \\Flagged oder
@@ -193,6 +200,7 @@ ZIEL = ZIEL_STANDARD
 QUELLEN = ("INBOX", "Junk")
 UEBERWACHT = ("INBOX", "Junk", ZIEL, "Deleted Messages")
 MAX_VERSCHIEBEN = 20
+MAX_NICHT_GELIEFERT = 20  # danach liest pruefen in diesem Lauf keine weiteren Mails
 TEXT_LIMIT = 6000
 BERLIN = ZoneInfo("Europe/Berlin")
 WERBUNG = {"werbung", "newsletter", "umfrage", "gewinnspiel", "social"}
@@ -281,6 +289,10 @@ imaplib._MAXLINE = max(imaplib._MAXLINE, 10_000_000)
 
 class Stopp(Exception):
     pass
+
+
+class MailUnlesbar(Stopp):
+    """Der Server liefert genau diese eine Mail nicht sauber. Die Verbindung selbst ist in Ordnung."""
 
 
 class ZielErsetzt(Stopp):
@@ -1628,7 +1640,10 @@ def hole_detail(c, uid, teil="BODY.PEEK[]"):
     """Liefert dict {roh, flags, flags_ok, internal_utc, modseq} oder None. Prüft alle FETCH-Teile der UID."""
     want_modseq = "CONDSTORE" in getattr(c, "capabilities", ())
     felder = f"(UID FLAGS {'MODSEQ ' if want_modseq else ''}INTERNALDATE RFC822.SIZE {teil})"
-    daten = ok(c.uid("FETCH", str(uid), felder), "Mail lesen")
+    antwort = c.uid("FETCH", str(uid), felder)
+    if antwort[0] == "NO":
+        raise MailUnlesbar("Mail lesen fehlgeschlagen (NO).")
+    daten = ok(antwort, "Mail lesen")
     bodies = []
     metas = []
     idx = 0
@@ -1650,15 +1665,15 @@ def hole_detail(c, uid, teil="BODY.PEEK[]"):
         idx += 1
     if not bodies:
         if metas or any(isinstance(i, tuple) for i in daten):
-            raise Stopp("Unvollständige FETCH-Antwort. Mail nicht eindeutig lesbar.")
+            raise MailUnlesbar("Unvollständige FETCH-Antwort. Mail nicht eindeutig lesbar.")
         return None
     if len(bodies) != 1:
-        raise Stopp("Die Mail wurde nicht eindeutig geliefert.")
+        raise MailUnlesbar("Die Mail wurde nicht eindeutig geliefert.")
     body_meta, roh = bodies[0]
     if teil == "BODY.PEEK[]":
         gr = re.search(rb"RFC822\.SIZE\s+(\d+)", body_meta)
         if not gr or int(gr[1]) != len(roh):
-            raise Stopp("Die Mail wurde nicht vollständig geliefert (Größe weicht ab).")
+            raise MailUnlesbar("Die Mail wurde nicht vollständig geliefert (Größe weicht ab).")
     flags = set()
     flag_staende = set()
     modseq = None
@@ -1739,23 +1754,76 @@ def mid_hash(mail):
 
 
 # ---------- Einmalcodes maskieren (Fund 8, #15) ----------
-_CODE_KONTEXT = re.compile(
-    r"(?i)(\b[a-zäöüß-]*?(?:code|passcode|otp|2fa|tan|pin|token)\b"
-    r"(?:\s+(?:ist|lautet|wäre|waere|is))?\s*[:=\-]?\s*)"
-    r"(?!20\d\d[-.]\d\d[-.]\d\d\b)"
-    r"((?:\d{2,4}(?:[\s-]\d{2,4})+)|(?:(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]{4,12}(?:-[A-Za-z0-9]{2,6})*))\b"
-)
+# Bewusst mehrere kleine Muster statt eines großen: Ein gemeinsames Muster lief bei Text wie
+# "code-code-…" exzessiv zurück und hielt den ganzen Lauf auf. Jeder Schritt hier ist linear.
+_CODE_WORT = re.compile(r"(?i)(?:code|passcode|otp|2fa|tan|pin|token)\b")
+_CODE_VERBEN = (re.compile(r"(?i)\s+(?:ist|lautet|wäre|waere)"), re.compile(r"(?i)\s+is"))
+_CODE_TRENNER = re.compile(r"\s*(?:[:=\-]\s*)?")
+_CODE_DATUM = re.compile(r"20\d\d[-.]\d\d[-.]\d\d\b")
+_CODE_ZIFFERN = re.compile(r"\d{2,4}(?:[\s-]\d{2,4})+\b")
+_CODE_ZEICHEN = re.compile(r"(?i)[a-z0-9]{4,12}(?:-[a-z0-9]{2,6})*\b")
+_CODE_LAUF = re.compile(r"(?i)[a-z0-9-]*")
+# Alles, was (?i)[a-zäöüß] trifft, auch die Sonderfälle İ, ı, ſ und das Kelvinzeichen.
+_CODE_BUCHSTABEN = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZäöüßÄÖÜ\u1e9e\u0130\u0131\u017f\u212a")
 _URL_TOKEN = re.compile(r"(?i)([?&](?:token|code|otp|auth|magic|session|ticket|key)=)([^&\s\"'<>]+)")
-_BETREFF_CODE = re.compile(r"(?i)\b(?:[a-zäöüß-]*code|otp|tan|pin|anmeld|bestätig|verifizier|sicherheit|login)\b")
+_BETREFF_CODE = re.compile(r"(?i)\b(?:otp|tan|pin|anmeld|bestätig|verifizier|sicherheit|login)\b")
+_BETREFF_CODE_ENDE = re.compile(r"(?i)code\b")
 _GRUPPIERTE_ZIFFERN = re.compile(r"\b(?:\d{3}[\s-]?\d{3}|\d{4}[\s-]\d{4}|\d{2}[\s-]\d{2}[\s-]\d{2})\b")
+
+
+def _wortanfang(text, i):
+    """Steht vor Position i nur noch der Anfang desselben Wortes? „Anmeldecode“ ja, „x9code“ nein."""
+    while i and text[i - 1] in _CODE_BUCHSTABEN:
+        i -= 1
+    return not i or not (text[i - 1].isalnum() or text[i - 1] == "_")
+
+
+def _maskiere_kontext(text):
+    """Blendet Werte hinter einem Codewort aus („Ihr Code lautet: 1234“). Laufzeit linear zur Textlänge."""
+    teile, kopiert, suche = [], 0, 0
+    lauf = (0, 0, -1)  # Anfang, Ende und letzte Ziffer der zuletzt untersuchten Zeichenkette
+
+    def ziffer_folgt(p):
+        nonlocal lauf
+        if not lauf[0] <= p < lauf[1]:
+            ende = _CODE_LAUF.match(text, p).end()
+            letzte = max(text.rfind(z, p, ende) for z in "0123456789")
+            lauf = (p, ende, ende if text[ende:ende + 1].isdecimal() else letzte)
+        return lauf[2] >= p
+
+    def wert(ende):
+        for verb in (*_CODE_VERBEN, None):
+            m = verb.match(text, ende) if verb else None
+            if verb and not m:
+                continue
+            p = _CODE_TRENNER.match(text, m.end() if m else ende).end()
+            if _CODE_DATUM.match(text, p):
+                continue
+            w = _CODE_ZIFFERN.match(text, p) or (_CODE_ZEICHEN.match(text, p) if ziffer_folgt(p) else None)
+            if w:
+                return w
+        return None
+
+    while wort := _CODE_WORT.search(text, suche):
+        w = wert(wort.end()) if _wortanfang(text, wort.start()) else None
+        if w is None:
+            suche = wort.start() + 1
+            continue
+        teile += (text[kopiert:w.start()], "[CODE AUSGEBLENDET]")
+        kopiert = suche = w.end()
+    return "".join(teile) + text[kopiert:]
+
+
+def _nennt_code(text):
+    return bool(_BETREFF_CODE.search(text)) or any(
+        _wortanfang(text, m.start()) for m in _BETREFF_CODE_ENDE.finditer(text))
 
 
 def maskiere_codes(text, betreff_hinweis=""):
     if not text:
         return text
-    out = _CODE_KONTEXT.sub(r"\1[CODE AUSGEBLENDET]", text)
-    out = _URL_TOKEN.sub(r"\1[CODE AUSGEBLENDET]", out)
-    if _BETREFF_CODE.search(text) or _BETREFF_CODE.search(betreff_hinweis or ""):
+    out = _URL_TOKEN.sub(r"\1[CODE AUSGEBLENDET]", _maskiere_kontext(text))
+    if _nennt_code(text) or _nennt_code(betreff_hinweis or ""):
         out = _GRUPPIERTE_ZIFFERN.sub("[CODE AUSGEBLENDET]", out)
     return out
 
@@ -2629,6 +2697,69 @@ def cmd_verbindung(a, z):
               + " Nur lesend geprüft. Schreibrechte bleiben ungetestet.")
 
 
+def _kopfzeilen(roh):
+    """Nur die Kopfzeilen, ohne den Inhalt zu zerlegen. Für Mails, deren Aufbau sich nicht lesen lässt."""
+    return email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(roh)
+
+
+def _unlesbar_echtheit(grund):
+    """Echtheit einer nicht lesbaren Mail: nichts belegt. Sperrt Aussortieren, Anhänge und Lernregeln."""
+    return {"absenderdomain": "", "originaldomain": "", "ueber_apple_relay": False, "spf": None, "dmarc": None,
+            "dkim": None, "dkim_pass_domains": [], "dkim_eintraege": [], "urteil": "auffaellig", "beleg": "keiner",
+            "warnungen": [grund]}
+
+
+def _mailangaben(roh, ordner_name, uid, abm):
+    """Der Teil eines Prüflisten-Eintrags, der aus dem Inhalt der Mail stammt."""
+    mail, inhalt = zerlege(roh)
+    inhalt.pop("html_roh", None)
+    for feld in ("text", "html_als_text"):
+        if len(inhalt[feld]) > TEXT_LIMIT:
+            inhalt[feld] = inhalt[feld][:TEXT_LIMIT] + " […]"
+            inhalt["gekuerzt"] = f"Ganze Mail: lesen --ordner {ordner_name} --uid {uid}"
+    return {
+        "message_id_sha256": mid_hash(mail),
+        "datum_utc": zeitpunkt(mail),
+        "von": kopf(mail, "From"),
+        "an": kopf(mail, "To"),
+        "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")),
+        "echtheit": header_pruefung(mail),
+        "one_click_abmeldung": bool(oneclick(mail)),
+        "bereits_abgemeldet": [e["id"] for e in abm if e["status"] in ("abgemeldet", "angenommen") and zuordnung(e, mail)],
+        **inhalt,
+    }
+
+
+def _mailangaben_unlesbar(roh, fehlertyp):
+    """Ersatz für _mailangaben, wenn das Zerlegen scheitert. Die Mail bleibt sichtbar und gilt als auffällig."""
+    grund = f"Mail nicht lesbar ({fehlertyp}). Nicht beurteilt, selbst in Mail ansehen."
+    try:
+        mail = _kopfzeilen(roh)
+        von, an = kopf(mail, "From")[:200], kopf(mail, "To")[:200]
+        betreff = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))[:200]
+        mid, datum = mid_hash(mail), zeitpunkt(mail)
+    except Exception:
+        von, an, betreff, mid, datum = "(nicht lesbar)", "", "(nicht lesbar)", None, None
+    return {
+        "nicht_lesbar": True,
+        "message_id_sha256": mid,
+        "datum_utc": datum,
+        "von": von,
+        "an": an,
+        "betreff": betreff,
+        "echtheit": _unlesbar_echtheit(grund),
+        "one_click_abmeldung": False,
+        "bereits_abgemeldet": [],
+        "text": "",
+        "html_als_text": "",
+        # Ein Platzhalter, damit „behalten“ die unbekannten Anhänge sperrt, statt sie zu übergehen.
+        "anhaenge": [{"name": "(unbekannt, Mail nicht lesbar)", "typ": "application/octet-stream", "bytes": 0, "defekt": True}],
+        "alle_links": [],
+        "abmeldelinks": [],
+        "lesehinweise": [grund],
+    }
+
+
 def cmd_pruefen(a, z):
     with sperre(z), sitzung(z) as c:
         verlauf, index = lade(z / "Verlauf.json", {}), _lade_uid_index(z)
@@ -2637,6 +2768,7 @@ def cmd_pruefen(a, z):
         abm = lade(z / "Abmeldungen.json", {"eintraege": []})["eintraege"]
         o, liste, junk_hinweise, neuer_index, offen, gesamt = ordnerliste(c), [], [], {}, 0, 0
         neue = 0  # Wiederkehrende Junk-Hinweise zählen nicht gegen --max.
+        nicht_geliefert = []  # Ohne Inhalt keine instanz_id: nicht entscheidbar, nächster Lauf versucht es erneut.
         for name in QUELLEN:
             ordner_name = finde_ordner(o, name, b"\\junk" if name == "Junk" else None)
             if not ordner_name:
@@ -2665,7 +2797,16 @@ def cmd_pruefen(a, z):
                 if neue >= a.max and not ist_junk_offen:
                     offen += 1
                     continue
-                hd = hole_detail(c, uid)
+                if len(nicht_geliefert) >= MAX_NICHT_GELIEFERT:
+                    offen += 1  # Der Server hat ein allgemeines Problem. Nicht weiter anfragen.
+                    continue
+                try:
+                    hd = hole_detail(c, uid)
+                except MailUnlesbar as ex:
+                    nicht_geliefert.append({"ordner": ordner_name, "uid": uid, "uidvalidity": val, "grund": str(ex)})
+                    if h:
+                        neuer_index[key] = h
+                    continue
                 if hd is None:
                     continue
                 roh, flags, internal_utc = hd["roh"], hd["flags"], hd["internal_utc"]
@@ -2687,32 +2828,22 @@ def cmd_pruefen(a, z):
                 if neue >= a.max and not ist_junk_offen:
                     offen += 1
                     continue
-                mail, inhalt = zerlege(roh)
-                inhalt.pop("html_roh", None)
-                for feld in ("text", "html_als_text"):
-                    if len(inhalt[feld]) > TEXT_LIMIT:
-                        inhalt[feld] = inhalt[feld][:TEXT_LIMIT] + " […]"
-                        inhalt["gekuerzt"] = f"Ganze Mail: lesen --ordner {ordner_name} --uid {uid}"
-                treffer = [e["id"] for e in abm if e["status"] in ("abgemeldet", "angenommen") and zuordnung(e, mail)]
-                betreff_maskiert = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+                try:
+                    angaben = _mailangaben(roh, ordner_name, uid, abm)
+                except Exception as ex:
+                    # Eine einzelne Mail darf die übrigen nicht verdecken. Hier läuft kein Netzzugriff.
+                    angaben = _mailangaben_unlesbar(roh, type(ex).__name__)
                 eintrag = {
                     "instanz_id": instanz_id(ordner_name, val, uid, h),
                     "sha256": h,
                     "ordner": ordner_name,
                     "uid": uid,
                     "uidvalidity": val,
-                    "message_id_sha256": mid_hash(mail),
-                    "datum_utc": internal_utc or zeitpunkt(mail),
                     "empfang_utc": internal_utc,
-                    "von": kopf(mail, "From"),
-                    "an": kopf(mail, "To"),
-                    "betreff": betreff_maskiert,
                     "markiert": b"\\flagged" in flags,
-                    "echtheit": header_pruefung(mail),
-                    "one_click_abmeldung": bool(oneclick(mail)),
-                    "bereits_abgemeldet": treffer,
-                    **inhalt,
+                    **angaben,
                 }
+                eintrag["datum_utc"] = internal_utc or eintrag["datum_utc"]
                 if hat_klaerung:
                     eintrag["klaerungsfall"] = True
                     eintrag["klaerungsgrund"] = ve.get("status_grund") or f"Status={ve.get('status')} (ggf. Ordnerkennung geändert)"
@@ -2731,6 +2862,7 @@ def cmd_pruefen(a, z):
             "neu": len(liste),
             "noch_offen": offen,
             "junk_offen": len(junk_hinweise),
+            "nicht_geliefert": nicht_geliefert,
             "eintraege": liste,
         })
         schreibe(z / "Lauf.json", {"bewegt": 0})  # neuer Lauf, die Höchstgrenze beginnt neu
@@ -2739,10 +2871,13 @@ def cmd_pruefen(a, z):
           + (f", {len(junk_hinweise)} ungeklärte/behaltene in Junk (30-Tage-Löschung beachten)" if junk_hinweise else "") + ".")
     for e in liste:
         print(f"  {e['ordner']} UID {e['uid']} | {e['von'][:60]} | {e['betreff'][:80]}"
+              + (" | NICHT LESBAR" if e.get("nicht_lesbar") else "")
               + (" | AUFFÄLLIG" if e["echtheit"]["urteil"] != "ok" else "")
               + (" | JUNK-OFFEN (retten?)" if e.get("junk_offen") else "")
               + (" | KLÄRUNG" if e.get("klaerungsfall") else "")
               + (" | trotz Abmeldung?" if e["bereits_abgemeldet"] else ""))
+    for n in nicht_geliefert:
+        print(f"  {n['ordner']} UID {n['uid']} | NICHT GELIEFERT: {n['grund']} Nächster Lauf versucht es erneut.")
 
 
 # ---------- Sichere lokale Dateiablage (Fund 9) ----------
@@ -4668,12 +4803,24 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
         roh, _, _ = hole(c, a.uid)
         if roh is None:
             raise Stopp(f"UID {a.uid} gibt es in „{quell_real}“ nicht.")
-        mail, h = email.message_from_bytes(roh, policy=email.policy.default), sha(roh)
+        h = sha(roh)
+        # Alles, was am Inhalt scheitern kann, vor der Freigabe. Nach dem MOVE wird nur noch gespeichert.
+        try:
+            mail, inhalt_ret = zerlege(roh)
+            echt_ret, hat_anhaenge = header_pruefung(mail), bool(inhalt_ret["anhaenge"])
+            unlesbar = ""
+        except Exception as ex:
+            mail, hat_anhaenge = _kopfzeilen(roh), True
+            unlesbar = f"Mail nicht lesbar ({type(ex).__name__}). Anhänge bleiben gesperrt."
+            echt_ret = _unlesbar_echtheit(unlesbar)
+        von_ret, betreff_ret = kopf(mail, "From"), maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
         _testmail_sperre(z, quell_real, val, a.uid, h)  # auch nach einer Verschiebung in Junk
         if _offene_mailfreigabe(z) or any(v.get("transfer") is not None or v.get("status") == "in_arbeit"
                                          for v in lade(z / "Verlauf.json", {}).values()):
             raise Stopp("Transfer ungeklärt (in_arbeit). Beide Ordner prüfen.")
-        print(f"{kopf(mail, 'From')} | {maskiere_codes(kopf(mail, 'Subject'), kopf(mail, 'Subject'))}")
+        print(f"{von_ret} | {betreff_ret}")
+        if unlesbar:
+            print("Hinweis: " + unlesbar)
         if not a.ausfuehren:
             fid = _erstelle_freigabe(z, aktion, quell_real, val, a.uid, h, "INBOX")
             print(f"Probelauf, nichts verschoben. Freigabe-ID: {fid} (Konto {KONTO}, {quell_real} UIDVALIDITY={val} UID={a.uid}, Ziel INBOX)")
@@ -4703,12 +4850,10 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
                                    if isinstance(v, dict) and _eigener_eintrag(v) and v.get("status") == "verschoben"
                                    and (v.get("ziel_ordner"), v.get("ziel_uidvalidity"), v.get("ziel_uid")) == (quell_real, val, a.uid)
                                    and verlauf_hash(k, v) == h), (alt_k, alt))
-            alt = _eigener_eintrag(alt) or {"sha256": h, "von": kopf(mail, "From"), "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")), "art": "sonstiges"}
+            alt = _eigener_eintrag(alt) or {"sha256": h, "von": von_ret, "betreff": betreff_ret, "art": "sonstiges"}
             neu_val = z_info[0] if z_info else val
             neu_uid = z_info[1] if z_info else a.uid
             neu_iid = instanz_id("INBOX", neu_val, neu_uid, h)
-            echt_ret = header_pruefung(mail)
-            inhalt_ret = zerlege(roh)[1]
             alarm = info_move.get("quellalarm")
             quelle_iid = instanz_id(quell_real, val, a.uid, h)
             neu_e = {**alt, "konto_hash": _konto_hash(), "sha256": h, "ordner": "INBOX", "uidvalidity": neu_val, "uid": neu_uid,
@@ -4724,7 +4869,7 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
             if alarm:
                 neu_e["quellalarm"] = alarm
                 neu_e["status_grund"] = alarm["meldung"]
-            if inhalt_ret["anhaenge"]:
+            if hat_anhaenge:
                 neu_e["anhaenge_status"] = "offen" if anhaenge_erlaubt(echt_ret) else "gesperrt"
             if alt_k and alt_k != neu_iid and alt_k in verlauf:
                 del verlauf[alt_k]
