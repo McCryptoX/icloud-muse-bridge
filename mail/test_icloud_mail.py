@@ -1086,14 +1086,15 @@ class Test(MailTestBasis):
     def test_kontowechsel_blendet_neue_mails_nicht_aus(self):
         # Prüfbericht 09: gleicher Zustandsordner, anderes Konto, gleiche UIDVALIDITY und UID.
         self.start()
-        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Rechnung A"))
+        mail_a = mail("Shop <a@shop.test>", "Rechnung A")  # einmal bauen, sonst weicht Date je nach Sekunde ab
+        self.s.neu("INBOX", mail_a)
         self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
         self.s.ordner["INBOX"]["mails"][1][0] = mail("Bank <b@bank.test>", "Mail B")
         with mock.patch.object(m, "KONTO", "anderes@example.invalid"):
             self.assertEqual(self.lauf("pruefen"), 0, self.aus)
             self.assertEqual([e["betreff"] for e in self.liste()], ["Mail B"])
         # Zurück im ersten Konto: Index des anderen Kontos gilt nicht, A ist über den Verlauf bekannt.
-        self.s.ordner["INBOX"]["mails"][1][0] = mail("Shop <a@shop.test>", "Rechnung A")
+        self.s.ordner["INBOX"]["mails"][1][0] = mail_a
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
         self.assertEqual(self.liste(), [])
 
@@ -4742,6 +4743,25 @@ class TestFehlerfall(MailTestBasis):
             self.assertEqual(self.lauf("pruefen"), 0, self.aus)
         stand = self.pruefliste()
         self.assertEqual((len(stand["nicht_geliefert"]), stand["noch_offen"], stand["eintraege"]), (20, 5, []))
+
+    def test_dauerhaft_defekte_alte_mails_sperren_neue_nicht_aus(self):
+        self.start()
+        for i in range(25):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Mail {i + 1}", mid=str(i)))
+        with self.server_stoert("nein", set(range(1, 21))):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste()], [21, 22, 23, 24, 25])
+
+    def test_schluessel_weitergeleiteter_mails_bleibt_ueber_updates_gleich(self):
+        # Der Wert stammt aus Release 12. Ändert er sich, gelten schon abgelegte .eml-Anhänge als neu.
+        innen = (b"Received: from mail-lange-adresse.provider.example ([192.0.2.10]) by empfang.provider.example with ESMTPS id abc123\r\n"
+                 b"DKIM-Signature: v=1; a=rsa-sha256; d=firma.test; s=s1; b=" + b"A" * 200 + b"\r\n"
+                 b"From: Firma <a@firma.test>\r\nTo: u@example.test\r\nSubject: Vertrag\r\n\r\nInhalt\r\n")
+        roh = (b"From: a@firma.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n"
+               b"--B\r\nContent-Type: message/rfc822\r\n\r\n" + innen + b"--B--\r\n")
+        (_, _, _, daten, defekt), = m._durchlaufe_mime(m._parse_mail(roh))
+        self.assertFalse(defekt)
+        self.assertEqual(hashlib.sha256(daten).hexdigest(), "2f173d5f6819e0e0a28e053a7cc5d87884d6fe8f8c34e71272ce6cc9b09a8215")
 
     def test_verbindungsfehler_stoppt_weiterhin(self):
         self.start()

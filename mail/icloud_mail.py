@@ -58,6 +58,11 @@ AENDERUNGEN = """2026-12-30.28
   Prüfliste, ihre Anhänge sind gesperrt. Liefert der Server eine Mail nicht sauber, steht sie unter
   nicht_geliefert und wird beim nächsten Lauf erneut gelesen. retten und zurueckholen lesen den Inhalt
   vor der Verschiebung, danach wird nur noch gespeichert.
+  Grenzen für Teile, Tiefe, HTML, Kopfzeilen und Anhangsliste, dazu 15 Sekunden Lesezeit je Mail. Jede
+  Kürzung steht in lesehinweise. pruefen teilt --max auf älteste und neueste Mails sowie auf INBOX und
+  Junk auf. Meldungen zu defekten Zustandsdateien nennen Datei und nächsten Schritt, UidIndex.json wird
+  neu aufgebaut. Verwaiste .tmp-Dateien werden entfernt. entscheiden lehnt falsche Datentypen einzeln ab.
+  suchen und abmeldungen überspringen Mails über den Grenzen und melden das Ergebnis als unvollständig.
 2026-12-23.27
   Behaltene Mails in Themenordner einsortieren. Neue Einstellung themenordner (erlaubte Ordner, Standard
   leer), zielordner in entscheiden, neue Befehle sortieren, vormerken und themenordner. Den Ordner wählt
@@ -214,7 +219,6 @@ _DEKODIERTE_KOEPFE = frozenset({
     "from", "to", "cc", "subject", "date", "message-id",
     "list-id", "list-unsubscribe", "list-unsubscribe-post",
 })
-_ROH_POLICY = email.policy.compat32.clone(max_line_length=0)
 BERLIN = ZoneInfo("Europe/Berlin")
 WERBUNG = {"werbung", "newsletter", "umfrage", "gewinnspiel", "social"}
 BEHALTEN_ARTEN = {"persoenlich", "rechnung", "beleg", "bestellung", "vertrag", "frist",
@@ -2161,14 +2165,16 @@ def _teil_bytes(teil):
     """Gibt (daten_bytes, defekt_bool) zurück; erkennt Base64- und MIME-Dekodierfehler."""
     defekt = bool(getattr(teil, "defects", None))
     if teil.get_content_type() == "message/rfc822":
+        # Form nie ändern: Der SHA-256 dieser Bytes ist der Schlüssel im Anhangjournal. Eine andere
+        # Serialisierung ließe schon abgelegte weitergeleitete Mails nach einem Update als neu gelten.
         pl = teil.get_payload()
         if isinstance(pl, list) and pl:
             try:
-                return pl[0].as_bytes(policy=_ROH_POLICY), defekt
+                return pl[0].as_bytes(), defekt
             except Exception:
                 return b"", True
         try:
-            return teil.as_bytes(policy=_ROH_POLICY), defekt
+            return teil.as_bytes(), defekt
         except Exception:
             return b"", True
     cte = str(teil.get("Content-Transfer-Encoding") or "").strip().lower()
@@ -3216,7 +3222,9 @@ def cmd_pruefen(a, z):
             # Hälftig älteste/neueste; bei ungerader Zahl geht der zusätzliche Platz an die neuesten.
             ziel_alt = ziel_gesamt // 2
             ziel_neu = ziel_gesamt - ziel_alt
-            while plan["alt"] < ziel_alt and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
+            # Die Hälfte der erlaubten Fehlversuche bleibt für die neuesten Mails, sonst könnten dauerhaft
+            # defekte alte Mails sie aussperren.
+            while plan["alt"] < ziel_alt and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT // 2:
                 if verarbeite_uid(plan, plan["kandidaten"].popleft()):
                     plan["alt"] += 1
             while plan["neu"] < ziel_neu and plan["kandidaten"] and len(nicht_geliefert) < MAX_NICHT_GELIEFERT:
