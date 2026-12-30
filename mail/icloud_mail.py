@@ -69,7 +69,8 @@ AENDERUNGEN = """2026-12-30.28
   der nächste Lauf macht weiter. Bei Zeitnot wechseln sich neue und bereits bekannte offene Junk-Mails ab.
   Nach einem Zeitablauf wird die Verbindung nicht weiterverwendet. Bricht die Verbindung beim Verschieben
   ab, klärt der nächste verschieben-Lauf den Verbleib nur lesend, statt dauerhaft gesperrt zu bleiben.
-  Führt der Server den MOVE erst danach aus, wird auch das erkannt. Neuer Befehl klaeren: schließt jede
+  Führt der Server den MOVE erst danach aus, wird auch das erkannt, bei retten und zurueckholen schon in
+  pruefen, bevor die Mail als neu gilt. Neuer Befehl klaeren: schließt jede
   abgebrochene Bewegung ab, auch bei retten und zurueckholen, liest dabei nur und fragt bei unklarem Stand.
   Eine nicht lesbare Mail bleibt auch nach „behalten“ liegen: kein zielordner, kein Einsortieren, auch
   nicht über eine Vormerkung aus einer früheren Version.
@@ -3281,11 +3282,13 @@ def _mailangaben_unlesbar(roh, fehler):
 
 def cmd_pruefen(a, z):
     with sperre(z), sitzung(z) as c:
+        o = ordnerliste(c)
+        _verspaetete_rettungen(c, o, z)
         verlauf, index = lade(z / "Verlauf.json", {}), _lade_uid_index(z)
         bekannt_alt = set(lade(z / "Altbestand.json", {}).get("sha256", []))
         bekannt_legacy = bekannt_alt | verlauf_altbestand_hashes(verlauf)
         abm = lade(z / "Abmeldungen.json", {"eintraege": []})["eintraege"]
-        o, liste, junk_hinweise, neuer_index, offen, gesamt = ordnerliste(c), [], [], {}, 0, 0
+        liste, junk_hinweise, neuer_index, offen, gesamt = [], [], {}, 0, 0
         nicht_geliefert = []  # Ohne Inhalt keine instanz_id: nicht entscheidbar, nächster Lauf versucht es erneut.
         plaene = []
         aktuell_offen = None
@@ -5292,13 +5295,13 @@ def _klaere_transfer(c, o, z, verlauf, k, v):
     return unklar
 
 
-def _merke_versuch(v, stelle):
+def _merke_versuch(v, stelle, ziel=None):
     """Nach nicht_bewegt: Der Server kann den alten MOVE noch verspätet ausführen. Dafür den frühesten Stand merken."""
-    neu = {"ziel": v["transfer"]["ziel"], "stand_val": stelle[0], "stand_uid": stelle[1]}
+    neu = {"ziel": ziel or v["transfer"]["ziel"], "stand_val": stelle[0], "stand_uid": stelle[1]}
     alt = v.get("move_versucht")
     if isinstance(alt, dict) and (alt.get("ziel"), alt.get("stand_val")) == (neu["ziel"], neu["stand_val"]):
         neu["stand_uid"] = min(neu["stand_uid"], alt["stand_uid"])
-    v["move_versucht"] = neu
+    v["move_versucht"] = {**neu, "zeit_utc": jetzt()}
 
 
 def _verspaetet_angekommen(c, o, v, soll, ziel):
@@ -5592,6 +5595,42 @@ def _lage_zeigen(quelle, ziel, lage):
     print(f"   {ziel}: " + ("keine gleiche Mail" if not n else "1 gleiche Mail" if n == 1 else f"{n} gleiche Mails") + zusatz)
 
 
+RETTUNG_NACHSEHEN = dt.timedelta(days=7)
+
+
+def _versuchte_rettungen(z):
+    """Freigaben, deren MOVE als nicht ausgeführt gilt, den der Server aber noch verspätet ausführen könnte."""
+    grenze = (dt.datetime.now(dt.timezone.utc) - RETTUNG_NACHSEHEN).isoformat()
+    return [(k, f) for k, f in _freigaben(z).items() if _klaerbare_freigabe({**f, "status": "in_arbeit"})
+            and f.get("status") in ("offen", "abgebrochen") and f["konto"] == KONTO
+            and isinstance(f.get("move_versucht"), dict) and str(f["move_versucht"].get("zeit_utc", "")) >= grenze]
+
+
+def _verspaetete_rettungen(c, o, z):
+    """Verspätet ausgeführte Rettungen und Rückholungen verbuchen, bevor die Mail in der INBOX als neu gilt.
+
+    Liest auf dem Server nur. Liefert die Zahl der verbuchten Vorgänge."""
+    zahl = 0
+    for k, f in _versuchte_rettungen(z):
+        quelle, val, uid, soll = f["ordner"], f["uidvalidity"], f["uid"], f["mail_sha256"]
+        try:
+            # Liegt die Mail noch in der Quelle, muss die INBOX nicht gelesen werden.
+            if quelle not in o or oeffne(c, o, quelle) != val or hole_detail(c, uid, teil="BODY.PEEK[HEADER]") is not None:
+                continue
+            m = f["move_versucht"]
+            lage = _bewegungslage(c, o, quelle, val, uid, soll, "INBOX", m.get("stand_val"), m.get("stand_uid"))
+        except MailUnlesbar:
+            continue
+        if lage["urteil"] != "angekommen":
+            continue
+        neu_uid, hd = lage["kopien"][0]
+        _rettung_verbuchen(z, f["aktion"], k, quelle, val, uid, soll, _rettung_angaben(hd["roh"]), (lage["ziel_val"], neu_uid))
+        print(f"Frühere {'Rettung' if f['aktion'] == 'retten' else 'Rückholung'} aus „{quelle}“ (UID {uid}) wurde verspätet "
+              f"ausgeführt und ist jetzt verbucht (INBOX UID {neu_uid}).")
+        zahl += 1
+    return zahl
+
+
 def cmd_klaeren(a, z):
     """Abgebrochene Bewegungen abschließen. Liest nur, bewegt nichts und sendet nichts.
 
@@ -5609,12 +5648,17 @@ def cmd_klaeren(a, z):
             freigaben = [x for x in freigaben if x[0] == a.vorgang]
             if not transfers and not freigaben:
                 raise Stopp("Diesen ungeklärten Vorgang gibt es nicht. Nichts geändert.")
-        if not transfers and not freigaben:
+        if not transfers and not freigaben and not _versuchte_rettungen(z):
             print("Nichts zu klären.")
             return 0
         offen = 0
         with sitzung(z, frist=False) as c:
             o = ordnerliste(c)
+            if a.vorgang is None and not _verspaetete_rettungen(c, o, z) and not transfers and not freigaben:
+                print("Nichts zu klären.")
+                return 0
+            verlauf = lade(z / "Verlauf.json", {})
+            transfers = [(k, verlauf[k]) for k, _ in transfers if k in verlauf]
             for art, k, v in [("t", k, v) for k, v in transfers] + [("f", k, v) for k, v in freigaben]:
                 transfer = art == "t"
                 eigen = bool(_eigener_eintrag(v)) if transfer else v.get("konto") == KONTO
@@ -5644,6 +5688,9 @@ def cmd_klaeren(a, z):
                         status = {"angekommen": "verschoben", "nicht_bewegt": "nicht_bewegt"}.get(lage["urteil"], "fehler")
                         if status == "verschoben":
                             stelle = lage["ziel_val"], lage["kopien"][0][0]
+                        elif status == "nicht_bewegt":
+                            stand = v.get("ziel_stand_uid")
+                            stelle = lage["ziel_val"], stand if isinstance(stand, int) else lage["hoechste_uid"]
                 if status == "fehler":
                     moeglich = ["erledigt"]
                     if klaerbar and ziel in o:
@@ -5667,7 +5714,8 @@ def cmd_klaeren(a, z):
                     grund = f"geklärt durch {NUTZER} als {a.als}"
                     if status == "verschoben":
                         stelle = lage["ziel_val"], lage["kopien"][-1][0]
-                    elif status == "nicht_bewegt" and lage["vollstaendig"]:
+                    elif status == "nicht_bewegt":
+                        # Was jetzt im Ziel liegt, zählt nicht. Nur Neueres belegt einen verspäteten MOVE.
                         stelle = lage["ziel_val"], lage["hoechste_uid"]
                     v["klaerung"] = {"als": a.als, "durch": NUTZER, "zeit_utc": jetzt()}
                 elif a.als is not None:
@@ -5681,9 +5729,11 @@ def cmd_klaeren(a, z):
                                        _rettung_angaben(hd["roh"]), stelle)
                     verlauf = lade(z / "Verlauf.json", {})
                 else:
+                    if status == "nicht_bewegt":
+                        _merke_versuch(v, stelle, ziel)
                     _setze_freigabe_status(z, k, "abgebrochen" if status == "nicht_bewegt" else "erledigt",
                                            grund=grund or "MOVE hat nicht stattgefunden",
-                                           **({"klaerung": v["klaerung"]} if "klaerung" in v else {}))
+                                           **{n: v[n] for n in ("klaerung", "move_versucht") if n in v})
                 print("   Geklärt: " + {"verschoben": f"Mail ist in „{ziel}“ angekommen.",
                                         "nicht_bewegt": f"Mail wurde nicht bewegt und liegt in „{quelle}“.",
                                         "zurueckgelegt": f"Mail wurde nach „{quelle}“ zurückgelegt.",
@@ -5730,7 +5780,10 @@ def cmd_freigabe_verwerfen(a, z):
         if f.get("status", "offen") != "offen":
             raise Stopp(f"Nur ungenutzte Freigaben (status offen) lassen sich verwerfen. Diese hat status "
                         f"{f.get('status')}. Nichts geändert.")
-        del reg[a.freigabe]
+        if f.get("move_versucht"):
+            f.update(status="abgebrochen", grund="verworfen")  # Ein früherer MOVE derselben Mail kann noch ankommen.
+        else:
+            del reg[a.freigabe]
         schreibe(z / "Freigaben.json", reg)
     print(f"Freigabe {a.freigabe} verworfen. Nichts verschoben und nichts gesendet.")
     return 0
@@ -5739,6 +5792,7 @@ def cmd_freigabe_verwerfen(a, z):
 def _erstelle_freigabe(z, aktion, ordner, val, uid, mail_sha, ziel):
     reg = lade(z / "Freigaben.json", {})
     erledigt = set(reg) - set(_freigaben(z))
+    versucht = None
     for key in erledigt:
         del reg[key]  # Rettung oder Rückholung abgeschlossen, Freigabe nur nicht entfernt.
     for key, alt in list(reg.items()):
@@ -5751,6 +5805,7 @@ def _erstelle_freigabe(z, aktion, ordner, val, uid, mail_sha, ziel):
             raise Stopp(f"Letzter Versuch ungeklärt (status=unklar, Freigabe-ID {key}). "
                         f"Erst Ergebnis prüfen und mit 'abmelden --klaeren --freigabe {key} "
                         "--als nicht_gesendet|angenommen' klären.")
+        versucht = alt.get("move_versucht") or versucht
         del reg[key]
     fid = secrets.token_hex(16)
     reg[fid] = {
@@ -5764,6 +5819,8 @@ def _erstelle_freigabe(z, aktion, ordner, val, uid, mail_sha, ziel):
         "status": "offen",
         "erstellt_utc": jetzt(),
     }
+    if versucht:
+        reg[fid]["move_versucht"] = versucht  # Der frühere MOVE derselben Mail kann noch ankommen.
     schreibe(z / "Freigaben.json", reg)
     return fid
 
@@ -5878,6 +5935,7 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, quell_attr=No
                                          for v in lade(z / "Verlauf.json", {}).values()):
             raise Stopp("Eine frühere Bewegung ist ungeklärt (in_arbeit). Erst klaeren ausführen. Nichts verschoben.")
         o = ordnerliste(c)
+        _verspaetete_rettungen(c, o, z)
         quell_real = finde_ordner(o, quell_ordner, quell_attr) or quell_ordner
         if aktion == "zurueckholen":
             pruefe_ordner(o, quell_real)  # kein Systemordner, keine abweichende Schreibweise

@@ -1140,6 +1140,80 @@ class Test(MailTestBasis):
                         self.assertEqual(self.lauf(aktion, "--uid", 1, "--ausfuehren", "--freigabe", self.freigabe_id()), 0, self.aus)
                     self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 2)
 
+    def verspaetete_rettung(self, aktion, quelle):
+        """Abbruch, klaeren sagt nicht bewegt."""
+        self.start()
+        self.s.neu("INBOX", mail("Fremd <f@x.test>", "Bleibt da"))
+        self.s.neu(quelle, mail("Amt <a@amt.test>", "Wichtig"))
+        self.lauf(aktion, "--uid", 1)
+        self.s.abbruch_bei = "move_vor"
+        self.lauf(aktion, "--uid", 1, "--ausfuehren", "--freigabe", self.freigabe_id())
+        self.klaeren(0)
+        self.assertIn("nicht bewegt", self.aus)
+
+    def test_verspaetete_rettung_und_rueckholung_wird_verbucht(self):
+        for aktion, quelle, status in (("retten", "Junk", "gerettet"), ("zurueckholen", "Gefiltert", "zurueckgeholt")):
+            for weg in ("pruefen", "klaeren", "nochmal", "neuer_probelauf", "verworfen"):
+                with self.subTest(aktion=aktion, weg=weg):
+                    self.verspaetete_rettung(aktion, quelle)
+                    self.assertIn("Nichts zu klären", self.klaeren(0))
+                    if weg in ("neuer_probelauf", "verworfen"):
+                        self.assertEqual(self.lauf(aktion, "--uid", 1), 0, self.aus)
+                        if weg == "verworfen":
+                            self.assertEqual(self.lauf("freigabe-verwerfen", "--freigabe", self.freigabe_id()), 0, self.aus)
+                    # Der Server führt den MOVE erst jetzt aus.
+                    self.s.neu("INBOX", self.s.ordner[quelle]["mails"].pop(1)[0])
+                    if weg == "nochmal":
+                        self.assertEqual(self.lauf(aktion, "--uid", 1), 1)
+                    elif weg == "klaeren":
+                        self.klaeren(0)
+                    else:
+                        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                        self.assertEqual([e["betreff"] for e in self.liste()], ["Bleibt da"])
+                    self.assertIn("verspätet", self.aus)
+                    v, = (v for v in json.loads((self.z / "Verlauf.json").read_text()).values() if v.get("betreff") == "Wichtig")
+                    self.assertEqual((v["status"], v["ordner"], v["uid"], v["entscheidung"]), (status, "INBOX", 2, "behalten"))
+                    self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+                    self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), 1)
+
+    def test_verspaetete_rettung_nur_mit_beleg_und_frist(self):
+        # Vom Nutzer gelöscht, nur eine andere neue Mail in der INBOX: nichts verbuchen.
+        self.verspaetete_rettung("retten", "Junk")
+        roh = self.s.ordner["Junk"]["mails"].pop(1)[0]
+        self.s.neu("INBOX", mail("Neu <n@x.test>", "Andere"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertNotIn("verspätet", self.aus)
+        # Zwei gleiche neue Mails sind nicht eindeutig.
+        doppelt = self.s.neu("INBOX", roh), self.s.neu("INBOX", roh)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertNotIn("verspätet", self.aus)
+        del self.s.ordner["INBOX"]["mails"][doppelt[1]]
+        # Nach sieben Tagen wird nicht mehr nachgesehen.
+        reg = json.loads((self.z / "Freigaben.json").read_text())
+        for f in reg.values():
+            f["move_versucht"]["zeit_utc"] = "2020-01-01T00:00:00+00:00"
+        m.schreibe(self.z / "Freigaben.json", reg)
+        self.assertIn("Nichts zu klären", self.klaeren(0))
+
+    def test_verspaeteter_move_nach_unvollstaendigem_vergleich(self):
+        with mock.patch.object(m, "MAX_KLAER_LESEN", 5):
+            self.vorbereitet(abbruch_bei="move_vor")
+            roh = self.s.ordner["INBOX"]["mails"][1][0]
+            self.s.neu("Gefiltert", roh)  # ältere gleiche Mail
+            for i in range(8):
+                self.s.neu("Gefiltert", mail("x@x.test", f"Füllung {i}"))
+            self.lauf("verschieben", "--ausfuehren")
+            k, v = self.verlauf_eins()
+            del v["ziel_stand_uid"], v["ziel_stand_val"]  # Abbruch unter Release 12
+            m.schreibe(self.z / "Verlauf.json", {k: v})
+            self.assertIn("neuesten 5", self.klaeren(1))
+            self.klaeren(0, "--vorgang", k, "--als", "nicht_bewegt")
+            self.s.ordner["INBOX"]["mails"].clear()
+            self.s.neu("Gefiltert", roh)
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+            v = self.verlauf_eins()[1]
+            self.assertEqual((v["status"], v["ziel_uid"]), ("verschoben", 10))
+
     def test_klaeren_rettung_nach_angabe_des_nutzers(self):
         for als, status in (("angekommen", None), ("erledigt", "erledigt")):
             with self.subTest(als):
