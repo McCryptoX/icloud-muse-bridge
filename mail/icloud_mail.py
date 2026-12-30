@@ -2802,12 +2802,13 @@ def cmd_pruefen(a, z):
                     continue
                 try:
                     hd = hole_detail(c, uid)
+                    if hd is None:
+                        # SEARCH hat die UID gemeldet. Auch ein leeres FETCH OK kenntlich machen.
+                        raise MailUnlesbar("Keine Daten für diese UID erhalten.")
                 except MailUnlesbar as ex:
                     nicht_geliefert.append({"ordner": ordner_name, "uid": uid, "uidvalidity": val, "grund": str(ex)})
                     if h:
                         neuer_index[key] = h
-                    continue
-                if hd is None:
                     continue
                 roh, flags, internal_utc = hd["roh"], hd["flags"], hd["internal_utc"]
                 h = sha(roh)

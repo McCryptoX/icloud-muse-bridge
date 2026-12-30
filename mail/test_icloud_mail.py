@@ -4716,6 +4716,24 @@ class TestFehlerfall(MailTestBasis):
                 self.assertEqual([e["uid"] for e in self.liste()], [1, 2, 3])
                 self.assertEqual(self.pruefliste()["nicht_geliefert"], [])
 
+    def test_fetch_ok_ohne_daten_bleibt_sichtbar(self):
+        self.start()
+        for i in range(3):
+            self.s.neu("INBOX", mail("a@example.test", str(i)))
+        uid = m.imaplib.IMAP4.uid
+
+        def ohne_daten(c, befehl, *args):
+            if befehl == "FETCH" and args[0] == "2":
+                return "OK", [None]
+            return uid(c, befehl, *args)
+
+        with mock.patch.object(m.imaplib.IMAP4, "uid", ohne_daten):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste()], [1, 3])
+        self.assertEqual([e["uid"] for e in self.pruefliste()["nicht_geliefert"]], [2])
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual([e["uid"] for e in self.liste()], [1, 2, 3])
+
     def test_allgemeine_serverstoerung_flutet_die_pruefliste_nicht(self):
         self.start()
         for i in range(25):
