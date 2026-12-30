@@ -380,6 +380,16 @@ def mldsa87_pruefen(nachricht, signatur, schluessel):
         raise SignaturFehler("ML-DSA-87-Signatur ungültig.")
 
 
+def _json_eindeutig(daten):
+    """JSON lesen und doppelte Felder ablehnen. json.loads nähme sonst still den letzten Wert."""
+    def objekt(paare):
+        d = dict(paare)
+        if len(d) != len(paare):
+            raise ValueError("doppeltes Feld")
+        return d
+    return json.loads(daten.decode("utf-8"), object_pairs_hook=objekt)
+
+
 def stand_pruefen(daten, p521=None, mldsa=None):
     """Prüft release/v2/STAND.json. Rückgabe: die signierten Bytes des Manifests.
 
@@ -391,7 +401,7 @@ def stand_pruefen(daten, p521=None, mldsa=None):
     if not p521 or not mldsa:
         raise UpdateFehler("In diesem Updater sind noch keine Release-Schlüssel eingetragen. Nichts installiert.")
     try:
-        h = json.loads(daten.decode("utf-8"))
+        h = _json_eindeutig(daten)
     except (ValueError, RecursionError):
         raise SignaturFehler("Release-Datei ist kein gültiges JSON.") from None
     if (not isinstance(h, dict) or set(h) != {"manifest", "signatur_p521", "signatur_mldsa87"}
@@ -416,7 +426,7 @@ def manifest_pruefen(daten, format=2):
     letzte Release unter der alten Adresse."""
     summe_muster = {1: HEX64, 2: HEX128}[format]
     try:
-        m = json.loads(daten.decode("utf-8"))
+        m = _json_eindeutig(daten)
     except (ValueError, RecursionError):
         raise UpdateFehler("Manifest ist kein gültiges JSON.") from None
     if not isinstance(m, dict) or set(m) != {"format", "release", "datum", "commit", "pakete", "aenderungen"}:

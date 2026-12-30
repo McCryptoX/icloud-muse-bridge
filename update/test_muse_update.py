@@ -363,6 +363,16 @@ class Doppelsignatur(unittest.TestCase):
         with mock.patch.object(u, "NAMENSRAUM", b"anderer-zweck"), self.assertRaises(u.SignaturFehler):
             u.mldsa87_pruefen(ECHT_STAND["manifest"].encode(), ECHT_STAND["signatur_mldsa87"], ECHT_MLDSA87)
 
+    def test_doppelte_felder_werden_abgelehnt(self):
+        teile = [f"{json.dumps(k)}: {json.dumps(v)}" for k, v in ECHT_STAND.items()]
+        self.assertTrue(self.pruefen(("{" + ", ".join(teile) + "}").encode()))
+        for feld in ECHT_STAND:
+            with self.subTest(feld), self.assertRaisesRegex(u.SignaturFehler, "kein gültiges JSON"):
+                self.pruefen(("{" + ", ".join([f'"{feld}": ""'] + teile) + "}").encode())
+        doppelt = ECHT_STAND["manifest"].replace('"release": 2', '"release": 3, "release": 2').encode()
+        with self.assertRaisesRegex(u.UpdateFehler, "kein gültiges JSON"):
+            u.manifest_pruefen(doppelt)
+
     def test_kaputte_huellen(self):
         sig = ECHT_STAND["signatur_mldsa87"]
         faelle = [b"", b"\xff", b"[]", b"[" * 100000, b'{"a":' * 20000, {}, dict(ECHT_STAND, mehr="x"),
