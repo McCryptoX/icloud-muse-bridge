@@ -39,10 +39,11 @@ Sicherheit:
 - Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
   Es wird nie ausgegeben oder protokolliert.
 Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
-import argparse, base64, binascii, contextlib, datetime as dt, email, email.parser, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
+import argparse, base64, binascii, contextlib, datetime as dt, email, email.feedparser, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
 import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, unicodedata, urllib.parse, zipfile, zlib
 from html.parser import HTMLParser
-from time import sleep as _schlafen
+import signal, threading
+from time import monotonic, sleep as _schlafen
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -202,6 +203,11 @@ UEBERWACHT = ("INBOX", "Junk", ZIEL, "Deleted Messages")
 MAX_VERSCHIEBEN = 20
 MAX_NICHT_GELIEFERT = 20  # danach liest pruefen in diesem Lauf keine weiteren Mails
 TEXT_LIMIT = 6000
+KOPF_LIMIT = 512
+MAX_TEILE = 128
+MAX_TIEFE = 16
+MAX_ANHAENGE = 24
+MAX_HTML = 131072
 BERLIN = ZoneInfo("Europe/Berlin")
 WERBUNG = {"werbung", "newsletter", "umfrage", "gewinnspiel", "social"}
 BEHALTEN_ARTEN = {"persoenlich", "rechnung", "beleg", "bestellung", "vertrag", "frist",
@@ -1829,6 +1835,173 @@ def maskiere_codes(text, betreff_hinweis=""):
 
 
 # ---------- Mail lesen ----------
+class Eingabegrenze(Stopp):
+    """Nur feste Feldnamen und Zahlen, keine fremden Kopfzeilen in Fehlermeldungen."""
+
+
+class _LesezeitAbgelaufen(BaseException):
+    """Auch durch die lokalen except-Exception-Fallbacks des Parsers hindurch abbrechen."""
+
+
+@contextlib.contextmanager
+def _lesezeit():
+    """Nur für die lokale Auswertung im CLI-Hauptthread. Kein IMAP, MOVE oder Schreiben."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    rest, intervall = signal.getitimer(signal.ITIMER_REAL)
+    if 0 < rest <= 1.5:  # Schon durch den Aufrufer begrenzt.
+        yield
+        return
+
+    def abbruch(*_):
+        raise _LesezeitAbgelaufen
+
+    start = monotonic()
+    vorher = signal.signal(signal.SIGALRM, abbruch)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 1.5)
+        yield
+    except _LesezeitAbgelaufen:
+        raise Eingabegrenze("Zeitlimit beim Lesen") from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, vorher)
+        if rest:
+            signal.setitimer(signal.ITIMER_REAL, max(0.000001, rest - (monotonic() - start)), intervall)
+
+
+def _kuerzung(feld, n, einheit=""):
+    return f"{feld} gekürzt, insgesamt {n}{einheit}"
+
+
+def _mime_umfang(roh):
+    """Nur für den Hinweis nach einem Parserstopp. Trennzeilen iterativ zählen, ohne MIME-Objekte.
+    Die äußere Mail zählt nicht mit. Die Sperre hängt nie von dieser Zählung ab.
+    """
+    grenzen = {}
+    anzahl = tiefe = maximum = 0
+    im_kopf, typ, fortsetzung = True, b"", False
+    statusblock = False
+    for zeile in roh.splitlines():
+        if zeile.startswith(b"--"):
+            marke = zeile.rstrip(b" \t")
+            ende = marke not in grenzen and marke.endswith(b"--")
+            if ende:
+                marke = marke[:-2]
+            if marke in grenzen:
+                while next(reversed(grenzen)) != marke:
+                    grenzen.popitem()
+                tiefe, digest = grenzen[marke]
+                statusblock = False
+                if ende:
+                    grenzen.popitem()
+                    im_kopf = False
+                else:
+                    tiefe += 1
+                    anzahl += 1
+                    maximum = max(maximum, tiefe)
+                    im_kopf, typ, fortsetzung = True, b"message/rfc822" if digest else b"", False
+                continue
+        if statusblock:
+            # Bei message/delivery-status beginnt nach jeder Leerzeile ein neuer Teil.
+            if zeile and not im_kopf:
+                anzahl += 1
+            im_kopf = bool(zeile)
+            continue
+        if not im_kopf:
+            continue
+        if zeile:
+            if zeile.startswith((b" ", b"\t")):
+                if fortsetzung and len(typ) < 8192:
+                    typ += zeile
+            else:
+                fortsetzung = zeile[:13].lower() == b"content-type:"
+                if fortsetzung:
+                    typ = zeile[13:].lstrip()
+            continue
+        im_kopf = False
+        medientyp = typ.partition(b";")[0].strip().lower()
+        if medientyp.startswith(b"multipart/"):
+            m = re.search(rb'(?i);\s*boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))', typ)
+            if m:
+                grenzen[b"--" + (m[1] or m[2])] = tiefe, medientyp == b"multipart/digest"
+        elif medientyp == b"message/delivery-status":
+            statusblock = True
+            maximum = max(maximum, tiefe + 1)
+        elif medientyp.startswith(b"message/"):
+            tiefe += 1
+            anzahl += 1
+            maximum = max(maximum, tiefe)
+            im_kopf, typ, fortsetzung = True, b"", False
+    return anzahl, maximum
+
+
+class _MailParser(email.feedparser.BytesFeedParser):
+    """Am Eintritt in jeden Teil prüfen, bevor email strukturierte Felder dekodiert.
+    Die beiden Hooks des FeedParser erfassen auch weitergeleitete Nachrichten.
+    """
+    def __init__(self, roh):
+        super().__init__(policy=email.policy.default)
+        self.roh = roh
+        self.teile = -1  # ohne die äußere Mail
+
+    def _new_message(self):
+        self.teile += 1
+        if self.teile > MAX_TEILE or len(self._msgstack) > MAX_TIEFE:
+            teile, tiefe = _mime_umfang(self.roh)
+            hinweise = []
+            if teile > MAX_TEILE:
+                hinweise.append(_kuerzung("MIME-Teile", teile))
+            if tiefe > MAX_TIEFE:
+                hinweise.append(_kuerzung("MIME-Tiefe", tiefe))
+            # Bei uneindeutiger MIME-Struktur keine vermeintlich exakte Teilezahl behaupten.
+            raise Eingabegrenze(", ".join(hinweise) or _kuerzung("MIME-Aufbau", len(self.roh), " Bytes"))
+        super()._new_message()
+
+    def _parse_headers(self, lines):
+        umfang = sum(map(len, lines))
+        if umfang > 65536:
+            raise Eingabegrenze(_kuerzung("Kopfzeilen", umfang, " Bytes"))
+        super()._parse_headers(lines)
+        for name, wert in self._cur.raw_items():
+            limit = 2048 if name.lower().startswith("content-") else 8192
+            if len(wert) > limit:
+                raise Eingabegrenze(_kuerzung("Kopffeld", len(wert), " Bytes"))
+
+
+def _parse_mail(roh, nur_kopf=False):
+    parser = _MailParser(roh)
+    if nur_kopf:
+        parser._set_headersonly()
+        trenner = re.search(rb"\r\n\r\n|\n\n|\r\r", roh)
+        if trenner:
+            roh = roh[:trenner.end()]
+    parser.feed(roh)
+    return parser.close()
+
+
+def _vorschau(wert, feld, limit, hinweise, betreff=""):
+    # Erst vollständig maskieren. Auch ein Code an der Schnittkante muss verschwinden.
+    text = maskiere_codes(wert, betreff)
+    if len(text) > limit:
+        hinweise.append(_kuerzung(feld, len(wert), " Zeichen"))
+        ende = limit - 2
+        maske = "[CODE AUSGEBLENDET]"
+        pos = text.find(maske, ende - len(maske) + 1, ende + len(maske) - 1)
+        if pos != -1:
+            ende = pos
+        return text[:ende].rstrip() + " …"
+    return text
+
+
+def _anzeigekopf(mail, hinweise, limit=KOPF_LIMIT):
+    betreff = kopf(mail, "Subject")
+    return (_vorschau(kopf(mail, "From"), "Von", limit, hinweise, betreff),
+            _vorschau(kopf(mail, "To"), "An", limit, hinweise, betreff),
+            _vorschau(betreff, "Betreff", limit, hinweise, betreff))
+
+
 class _Text(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -1943,10 +2116,12 @@ def _durchlaufe_mime(mail):
     return ergebnis
 
 
-def zerlege(roh):
-    """Vollständiger Inhalt: Klartext, HTML als Text, alle Links, Anhänge, Abmeldelinks."""
-    mail = email.message_from_bytes(roh, policy=email.policy.default)
-    klar, htmltext, htmlroh, links, anhaenge, fehler = [], [], [], [], [], []
+@_lesezeit()
+def zerlege(roh, *, vorschau=False):
+    """Erst vollständig dekodieren und maskieren, dann die Anzeige begrenzen."""
+    mail = _parse_mail(roh)
+    klar, htmltext, htmlroh, links, anhaenge, hinweise = [], [], [], [], [], []
+    betreff = kopf(mail, "Subject")
     for art, teil, name, daten, defekt in _durchlaufe_mime(mail):
         typ = teil.get_content_type()
         if art == "anhang":
@@ -1956,32 +2131,65 @@ def zerlege(roh):
             inhalt = teil.get_content()
         except Exception:
             inhalt = (teil.get_payload(decode=True) or b"").decode("utf-8", "replace")
-            fehler.append(f"{typ}: Zeichensatz unklar, ersatzweise gelesen")
+            hinweise.append(f"{typ}: Zeichensatz unklar, ersatzweise gelesen")
         if typ == "text/plain":
             klar.append(inhalt)
         else:
             htmlroh.append(inhalt)
-            p = _Text()
-            p.feed(inhalt)
-            p.close()
-            htmltext.append("".join(p.text))
-            links += p.links
+
+    umfang = sum(map(len, htmlroh))
+    if umfang > MAX_HTML:
+        # Kein Präfix parsen: HTML kann das Codewort vom Wert trennen.
+        raise Eingabegrenze(_kuerzung("HTML", umfang, " Zeichen"))
+    for inhalt in htmlroh:
+        p = _Text()
+        p.feed(inhalt)
+        p.close()
+        htmltext.append("".join(p.text))
+        links += p.links
 
     def sauber(t):
         return re.sub(r"\n{3,}", "\n\n", "\n".join(" ".join(z.split()) for z in "\n".join(t).splitlines())).strip()
 
-    betreff = kopf(mail, "Subject")
-    alle_links = [{"text": maskiere_codes(t[:120], betreff), "ziel": maskiere_codes(z, betreff)} for t, z in links]
-    abm = [x for x in alle_links if ABMELDEWORT.search(x["text"]) or ABMELDEWORT.search(x["ziel"])]
-    return mail, {
-        "text": maskiere_codes(sauber(klar), betreff),
-        "html_als_text": maskiere_codes(sauber(htmltext), betreff),
-        "html_roh": maskiere_codes("\n".join(htmlroh), betreff) if htmlroh else "",
-        "anhaenge": anhaenge,
-        "alle_links": alle_links[:30],
-        "abmeldelinks": abm[:5],
-        "lesehinweise": fehler,
+    abm = [(t, z) for t, z in links if ABMELDEWORT.search(t) or ABMELDEWORT.search(z)]
+    for feld, liste, limit in (("Links", links, 30), ("Abmeldelinks", abm, 5), ("Anhänge", anhaenge, MAX_ANHAENGE)):
+        if len(liste) > limit:
+            hinweise.append(_kuerzung(feld, len(liste)))
+
+    def linkliste(liste, art):
+        return [{"text": _vorschau(t, f"{art} {nr} – Linktext", 120, hinweise, betreff),
+                 "ziel": _vorschau(z, f"{art} {nr} – Linkziel", 512, hinweise, betreff)}
+                for nr, (t, z) in enumerate(liste, 1)]
+
+    for nr, a in enumerate(anhaenge[:MAX_ANHAENGE], 1):
+        a["name"] = _vorschau(a["name"], f"Anhang {nr} – Anhangname", 180, hinweise, betreff)
+        a["typ"] = _vorschau(a["typ"], f"Anhang {nr} – Anhangtyp", 100, hinweise)
+    text, html_klar = sauber(klar), sauber(htmltext)
+    inhalt = {
+        "anhaenge": anhaenge[:MAX_ANHAENGE],
+        "alle_links": linkliste(links[:30], "Link"),
+        "abmeldelinks": linkliste(abm[:5], "Abmeldelink"),
+        "lesehinweise": hinweise,
     }
+    if len(anhaenge) > MAX_ANHAENGE:
+        inhalt["anhaenge_gekuerzt"] = True
+    if vorschau:
+        vorher = len(hinweise)
+        inhalt["text"] = _vorschau(text, "Text", TEXT_LIMIT, hinweise, betreff)
+        inhalt["html_als_text"] = _vorschau(html_klar, "HTML-Text", TEXT_LIMIT, hinweise, betreff)
+        if len(hinweise) > vorher:
+            inhalt["gekuerzt"] = True
+    else:
+        inhalt["text"] = maskiere_codes(text, betreff)
+        inhalt["html_als_text"] = maskiere_codes(html_klar, betreff)
+        inhalt["html_roh"] = maskiere_codes("\n".join(htmlroh), betreff)
+    return mail, inhalt
+
+
+def _inhalt_echtheit(mail, inhalt):
+    if inhalt.get("anhaenge_gekuerzt"):
+        return _unlesbar_echtheit("Anhangsliste unvollständig. Anhänge bleiben gesperrt.")
+    return header_pruefung(mail)
 
 
 def domain(adresse):
@@ -2485,6 +2693,10 @@ def _relay_hinweis(echt):
 
 def header_pruefung(mail):
     """Echtheit nach den vertrauenswürdigen von iCloud eingetragenen Authentication-Results."""
+    hinweise = []
+    _anzeigekopf(mail, hinweise)
+    if hinweise:
+        return _unlesbar_echtheit("Kopfzeilen in der Anzeige gekürzt. Echtheit nicht bestätigt.")
     von = email.utils.parseaddr(kopf(mail, "From"))[1].lower()
     vd = domain(von)
     auth_list = _vertrauenswuerdige_auth_header(mail)
@@ -2699,7 +2911,7 @@ def cmd_verbindung(a, z):
 
 def _kopfzeilen(roh):
     """Nur die Kopfzeilen, ohne den Inhalt zu zerlegen. Für Mails, deren Aufbau sich nicht lesen lässt."""
-    return email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(roh)
+    return _parse_mail(roh, nur_kopf=True)
 
 
 def _unlesbar_echtheit(grund):
@@ -2711,35 +2923,36 @@ def _unlesbar_echtheit(grund):
 
 def _mailangaben(roh, ordner_name, uid, abm):
     """Der Teil eines Prüflisten-Eintrags, der aus dem Inhalt der Mail stammt."""
-    mail, inhalt = zerlege(roh)
-    inhalt.pop("html_roh", None)
-    for feld in ("text", "html_als_text"):
-        if len(inhalt[feld]) > TEXT_LIMIT:
-            inhalt[feld] = inhalt[feld][:TEXT_LIMIT] + " […]"
-            inhalt["gekuerzt"] = f"Ganze Mail: lesen --ordner {ordner_name} --uid {uid}"
+    mail, inhalt = zerlege(roh, vorschau=True)
+    if inhalt.get("gekuerzt"):
+        inhalt["gekuerzt"] = f"Ganze Mail: lesen --ordner {ordner_name} --uid {uid}"
+    von, an, betreff = _anzeigekopf(mail, inhalt["lesehinweise"])
     return {
         "message_id_sha256": mid_hash(mail),
         "datum_utc": zeitpunkt(mail),
-        "von": kopf(mail, "From"),
-        "an": kopf(mail, "To"),
-        "betreff": maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject")),
-        "echtheit": header_pruefung(mail),
+        "von": von,
+        "an": an,
+        "betreff": betreff,
+        "echtheit": _inhalt_echtheit(mail, inhalt),
         "one_click_abmeldung": bool(oneclick(mail)),
         "bereits_abgemeldet": [e["id"] for e in abm if e["status"] in ("abgemeldet", "angenommen") and zuordnung(e, mail)],
         **inhalt,
     }
 
 
-def _mailangaben_unlesbar(roh, fehlertyp):
+def _mailangaben_unlesbar(roh, fehler):
     """Ersatz für _mailangaben, wenn das Zerlegen scheitert. Die Mail bleibt sichtbar und gilt als auffällig."""
+    fehlertyp = str(fehler) if isinstance(fehler, Eingabegrenze) else type(fehler).__name__
     grund = f"Mail nicht lesbar ({fehlertyp}). Nicht beurteilt, selbst in Mail ansehen."
-    try:
-        mail = _kopfzeilen(roh)
-        von, an = kopf(mail, "From")[:200], kopf(mail, "To")[:200]
-        betreff = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))[:200]
-        mid, datum = mid_hash(mail), zeitpunkt(mail)
-    except Exception:
-        von, an, betreff, mid, datum = "(nicht lesbar)", "", "(nicht lesbar)", None, None
+    hinweise = [grund]
+    von, an, betreff, mid, datum = "(nicht lesbar)", "", "(nicht lesbar)", None, None
+    if roh is not None:
+        try:
+            mail = _kopfzeilen(roh)
+            von, an, betreff = _anzeigekopf(mail, hinweise, 200)
+            mid, datum = mid_hash(mail), zeitpunkt(mail)
+        except Exception:
+            pass
     return {
         "nicht_lesbar": True,
         "message_id_sha256": mid,
@@ -2756,7 +2969,7 @@ def _mailangaben_unlesbar(roh, fehlertyp):
         "anhaenge": [{"name": "(unbekannt, Mail nicht lesbar)", "typ": "application/octet-stream", "bytes": 0, "defekt": True}],
         "alle_links": [],
         "abmeldelinks": [],
-        "lesehinweise": [grund],
+        "lesehinweise": hinweise,
     }
 
 
@@ -2830,10 +3043,14 @@ def cmd_pruefen(a, z):
                     offen += 1
                     continue
                 try:
-                    angaben = _mailangaben(roh, ordner_name, uid, abm)
-                except Exception as ex:
-                    # Eine einzelne Mail darf die übrigen nicht verdecken. Hier läuft kein Netzzugriff.
-                    angaben = _mailangaben_unlesbar(roh, type(ex).__name__)
+                    with _lesezeit():
+                        try:
+                            angaben = _mailangaben(roh, ordner_name, uid, abm)
+                        except Exception as ex:
+                            angaben = _mailangaben_unlesbar(roh, ex)
+                except Eingabegrenze as ex:
+                    # Nach Zeitablauf auch die Kopfzeilen nicht erneut lesen.
+                    angaben = _mailangaben_unlesbar(None, ex)
                 eintrag = {
                     "instanz_id": instanz_id(ordner_name, val, uid, h),
                     "sha256": h,
@@ -2958,20 +3175,20 @@ def cmd_lesen(a, z):
     if roh is None:
         raise Stopp("Diese UID gibt es in dem Ordner nicht.")
     mail, inhalt = zerlege(roh)
-    betreff = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+    von, an, betreff = _anzeigekopf(mail, inhalt["lesehinweise"])
+    echt = _inhalt_echtheit(mail, inhalt)
     print(json.dumps({
-        "von": kopf(mail, "From"),
-        "an": kopf(mail, "To"),
+        "von": von,
+        "an": an,
         "kopie": kopf(mail, "Cc"),
         "betreff": betreff,
         "datum_utc": internal_utc or zeitpunkt(mail),
         "sha256": sha(roh),
-        "echtheit": header_pruefung(mail),
+        "echtheit": echt,
         "one_click_abmeldung": bool(oneclick(mail)),
         **inhalt,
     }, ensure_ascii=False, indent=1))
     if a.anhaenge:
-        echt = header_pruefung(mail)
         if echt["urteil"] != "ok":
             raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + ". Anhänge nicht exportiert.")
         if not anhaenge_erlaubt(echt):
@@ -3013,7 +3230,7 @@ def cmd_suchen(a, z):
                 roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]" if a.text else "BODY.PEEK[HEADER]")
                 if roh is None:
                     continue
-                mail = email.message_from_bytes(roh, policy=email.policy.default)
+                mail = _parse_mail(roh)
                 if a.von and a.von.casefold() not in kopf(mail, "From").casefold():
                     continue
                 if a.betreff and a.betreff.casefold() not in kopf(mail, "Subject").casefold():
@@ -3228,7 +3445,7 @@ def cmd_korrigieren(a, z):
             raise Stopp(f"UID {a.uid} gibt es in „{a.ordner}“ nicht.")
         roh, flags, flags_ok, internal_utc = hd["roh"], hd["flags"], hd["flags_ok"], hd["internal_utc"]
         mail, inhalt = zerlege(roh)
-        echt = header_pruefung(mail)
+        echt = _inhalt_echtheit(mail, inhalt)
         if a.entscheidung == "aussortieren":
             if echt["urteil"] != "ok":
                 raise Stopp("Echtheit auffällig, darf nicht aussortiert werden.")
@@ -3430,8 +3647,8 @@ def cmd_anhaenge(a, z):
         if roh is None:
             raise Stopp("Diese UID gibt es in dem Ordner nicht. Mail verschoben? Mit suchen finden.")
         h_mail = sha(roh)
-        mail = email.message_from_bytes(roh, policy=email.policy.default)
-        echt = header_pruefung(mail)
+        mail, inhalt = zerlege(roh)
+        echt = _inhalt_echtheit(mail, inhalt)
         if echt["urteil"] != "ok":
             raise Stopp("Echtheit auffällig: " + ", ".join(echt["warnungen"]) + f". Anhänge nicht anfassen, {NUTZER} melden.")
         if not anhaenge_erlaubt(echt):
@@ -3830,7 +4047,10 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
         vorher = stand
 
     if ziel == ZIEL:
-        echt = header_pruefung(email.message_from_bytes(hd["roh"], policy=email.policy.default))
+        try:
+            echt = _inhalt_echtheit(*zerlege(hd["roh"]))
+        except Eingabegrenze as ex:
+            return "fehler", str(ex), None
         if echt["urteil"] != "ok" or IMMER_BEHALTEN.search(echt["originaldomain"]):
             return "fehler", "Schutzregel oder Echtheitsprüfung sperrt das Verschieben.", None
     ok_del, grund_del = _pruefe_keine_deleted(c, quelle)
@@ -4808,13 +5028,14 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
         # Alles, was am Inhalt scheitern kann, vor der Freigabe. Nach dem MOVE wird nur noch gespeichert.
         try:
             mail, inhalt_ret = zerlege(roh)
-            echt_ret, hat_anhaenge = header_pruefung(mail), bool(inhalt_ret["anhaenge"])
+            echt_ret, hat_anhaenge = _inhalt_echtheit(mail, inhalt_ret), bool(inhalt_ret["anhaenge"])
+            von_ret, _, betreff_ret = _anzeigekopf(mail, inhalt_ret["lesehinweise"])
             unlesbar = ""
         except Exception as ex:
-            mail, hat_anhaenge = _kopfzeilen(roh), True
-            unlesbar = f"Mail nicht lesbar ({type(ex).__name__}). Anhänge bleiben gesperrt."
-            echt_ret = _unlesbar_echtheit(unlesbar)
-        von_ret, betreff_ret = kopf(mail, "From"), maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
+            ersatz = _mailangaben_unlesbar(roh, ex)
+            von_ret, betreff_ret = ersatz["von"], ersatz["betreff"]
+            echt_ret, hat_anhaenge = ersatz["echtheit"], True
+            unlesbar = ersatz["lesehinweise"][0] + " Anhänge bleiben gesperrt."
         _testmail_sperre(z, quell_real, val, a.uid, h)  # auch nach einer Verschiebung in Junk
         if _offene_mailfreigabe(z) or any(v.get("transfer") is not None or v.get("status") == "in_arbeit"
                                          for v in lade(z / "Verlauf.json", {}).values()):
@@ -5103,7 +5324,7 @@ def cmd_abmelden(a, z):
             roh, _, _ = hole(c, a.uid, "BODY.PEEK[]")
         if roh is None:
             raise Stopp("Diese UID gibt es in dem Ordner nicht.")
-        mail, h = email.message_from_bytes(roh, policy=email.policy.default), sha(roh)
+        mail, h = _parse_mail(roh), sha(roh)
         echt, ziel = header_pruefung(mail), oneclick(mail)
         d = echt["originaldomain"]
         print(f"{kopf(mail, 'From')} | {maskiere_codes(kopf(mail, 'Subject'), kopf(mail, 'Subject'))}")
@@ -5217,7 +5438,7 @@ def cmd_abmeldungen(a, z):
                         kopf_roh, _, _ = hole(c, uid, "BODY.PEEK[HEADER]")
                         if kopf_roh is None:
                             continue
-                        kopf_mail = email.message_from_bytes(kopf_roh, policy=email.policy.default)
+                        kopf_mail = _parse_mail(kopf_roh, nur_kopf=True)
                         if not any(zuordnung(e, kopf_mail) for e in aktiv):
                             continue
                         roh, _, internal_utc = hole(c, uid, "BODY.PEEK[]")
@@ -5226,7 +5447,7 @@ def cmd_abmeldungen(a, z):
                         h_roh = sha(roh)
                         if (h_roh, internal_utc) in gesehen_sha:
                             continue
-                        mail = email.message_from_bytes(roh, policy=email.policy.default)
+                        mail = _parse_mail(roh)
                         wann_utc = internal_utc
                         for e in aktiv:
                             nah = zuordnung(e, mail)

@@ -4775,5 +4775,136 @@ class TestFehlerfall(MailTestBasis):
                 self.assertEqual((eintrag["status"], eintrag.get("anhaenge_status")), ("gerettet", status))
 
 
+class TestEingabegrenzen(MailTestBasis):
+    def pruefe(self, roh):
+        self.start()
+        self.s.neu("INBOX", roh)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertEqual(e["sha256"], hashlib.sha256(roh).hexdigest())
+        self.assertEqual(e["instanz_id"], "INBOX|1|1|" + e["sha256"])
+        return e
+
+    def hinweis(self, e, feld, zahl):
+        self.assertIn(f"{feld} gekürzt, insgesamt {zahl}", "\n".join(e["lesehinweise"]))
+
+    def test_teile_bei_status_und_digest(self):
+        for typ, teil, ende, zahl in (
+            ("message/delivery-status", "Reporting-MTA: dns; mail.example\r\n\r\n", "", 140),
+            ("multipart/digest; boundary=A", "--A\r\n\r\nFrom: a@example.test\r\n\r\nx\r\n", "--A--", 280),
+        ):
+            with self.subTest(typ=typ):
+                e = self.pruefe(TestFehlerfall.roh(teil * 140 + ende, typ=typ))
+                self.hinweis(e, "MIME-Teile", zahl)
+
+    def test_lokales_zeitlimit_beim_lesen(self):
+        import time
+        vorher = signal.getsignal(signal.SIGALRM)
+        start = time.monotonic()
+        with mock.patch.object(m._Text, "feed", side_effect=lambda *_: time.sleep(2.1)):
+            e = self.pruefe(mail("a@shop.test", "HTML", html="Test"))
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertIs(signal.getsignal(signal.SIGALRM), vorher)
+        self.assertTrue(e["nicht_lesbar"])
+        self.assertIn("Zeitlimit", str(e["lesehinweise"]))
+        self.assertEqual(e["echtheit"]["urteil"], "auffaellig")
+
+    def test_teile_und_tiefe(self):
+        for roh, feld, zahl in (
+            (TestFehlerfall.roh("--B\r\nContent-Type: a/b\r\n\r\nx\r\n" * 5000 + "--B--",
+                                typ="multipart/mixed; boundary=B"), "MIME-Teile", 5000),
+            (TestFehlerfall().verschachtelt(40), "MIME-Tiefe", 41),
+            (b"Content-Type: message/rfc822\r\n\r\n" * 50 + b"Subject: Ende\r\n\r\nx", "MIME-Tiefe", 50),
+        ):
+            with self.subTest(feld=feld, zahl=zahl):
+                e = self.pruefe(roh)
+                self.hinweis(e, feld, zahl)
+                self.assertTrue(e["nicht_lesbar"])
+                self.assertLess((self.z / "Pruefliste.json").stat().st_size, 100_000)
+
+    def test_anhaenge_bleiben_gesperrt(self):
+        roh = mail("a@shop.test", "Dokumente", anhang="a.pdf")
+        teil = roh[roh.index(b"--B\r\nContent-Type: application"):roh.index(b"--B--")]
+        e = self.pruefe(roh.replace(teil, teil * 40))
+        self.hinweis(e, "Anhänge", 40)
+        self.assertLess(len(e["anhaenge"]), 40)
+        self.assertEqual(self.entscheide((e, "behalten", "sonstiges")), 0)
+        self.assertEqual(m.lade(self.z / "Verlauf.json", {})[e["instanz_id"]]["anhaenge_status"], "gesperrt")
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
+        self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1, "--anhaenge", self.z / "aus"), 1)
+        self.assertFalse((self.z / "aus").exists())
+
+    def test_direkter_export_ohne_verlauf(self):
+        roh = mail("a@shop.test", "Dokumente", anhang="a.pdf")
+        teil = roh[roh.index(b"--B\r\nContent-Type: application"):roh.index(b"--B--")]
+        self.start()
+        self.s.neu("INBOX", roh.replace(teil, teil * 40))
+        self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1, "--anhaenge", self.z / "aus"), 1)
+        self.assertFalse((self.z / "aus").exists())
+
+    def test_kopf_und_fallback(self):
+        adresse = "a" * 700 + " <a@shop.test>"
+        betreff = "b" * 504 + " Code: 471108"
+        roh = mail(adresse, betreff).replace(b"user@example.test", adresse.encode())
+        for tiefe in (False, True):
+            with self.subTest(tiefe=tiefe):
+                daten = roh if not tiefe else roh.split(b"Content-Type:")[0] + b"Content-Type:" + TestFehlerfall().verschachtelt().split(b"Content-Type:", 1)[1]
+                e = self.pruefe(daten)
+                for feld, n in (("Von", len(adresse)), ("An", len(adresse)), ("Betreff", len(betreff))):
+                    self.hinweis(e, feld, n)
+                    self.assertLessEqual(len(e[feld.lower()]), 512)
+                self.assertNotIn("471", e["betreff"])
+                self.assertEqual(e["echtheit"]["urteil"], "auffaellig")
+
+    def test_rohkopf_vor_dem_dekodieren_begrenzen(self):
+        for feld, wert in ((b"To", b"a@b.test, " * 1200), (b"Subject", b"=?utf-8?q?abc?= " * 750),
+                           (b"X-Test", b"x" + b"\r\n x" * 3000)):
+            with self.subTest(feld=feld):
+                wert = wert.rstrip()
+                roh = mail("a@shop.test", "Kopf").replace(b"MIME-Version:", feld + b": " + wert + b"\r\nMIME-Version:")
+                e = self.pruefe(roh)
+                self.assertTrue(e.get("nicht_lesbar"))
+                self.hinweis(e, "Kopffeld", len(wert))
+                self.assertEqual(e["echtheit"]["urteil"], "auffaellig")
+
+    def test_kopfblock_und_anhangname(self):
+        block = b"X-Test: " + b"a" * 1000 + b"\r\n"
+        roh = block * 80 + b"\r\nText"
+        e = self.pruefe(roh)
+        self.hinweis(e, "Kopfzeilen", 80 * len(block))
+        name = "b" * 300 + ".pdf"
+        e = self.pruefe(mail("a@shop.test", "Anhang", anhang=name))
+        self.hinweis(e, "Anhangname", len(name))
+        self.assertLess(len(e["anhaenge"][0]["name"]), len(name))
+
+    def test_teilkopf_und_html_vor_dem_parser_begrenzen(self):
+        teil = TestFehlerfall.roh("--B\r\nX-Test: " + "x" * 20000 + "\r\n\r\nx\r\n--B--", typ="multipart/mixed; boundary=B")
+        for roh, feld, zahl in ((teil, "Kopffeld", 20000), (mail("a@shop.test", "HTML", html="x" * 200000), "HTML", 200002)):
+            with self.subTest(feld=feld), mock.patch.object(m._Text, "feed") as feed:
+                e = self.pruefe(roh)
+                self.assertFalse(feed.called)
+                self.hinweis(e, feld, zahl)
+                self.assertTrue(e["nicht_lesbar"])
+
+    def test_maskierung_an_der_schnittkante_bleibt_verstaendlich(self):
+        e = self.pruefe(mail("a@shop.test", "b" * 500 + " Code: 471108"))
+        self.assertNotIn("471", e["betreff"])
+        self.assertNotIn("[CO", e["betreff"])
+        self.assertIn("Code:", e["betreff"])
+
+    def test_links_und_text_erst_nach_maskierung_kuerzen(self):
+        ziel = "https://x.test/" + "a" * 490 + "?code=471108"
+        text = "Abmelden " + "x" * 102 + " Code: 471108"
+        e = self.pruefe(mail("a@shop.test", "Links", html=f'<a href="{ziel}">{text}</a>' * 35))
+        for feld, zahl in (("Links", 35), ("Abmeldelinks", 35), ("Linktext", len(text)), ("Linkziel", len(ziel))):
+            self.hinweis(e, feld, zahl)
+        for link in e["alle_links"] + e["abmeldelinks"]:
+            self.assertLessEqual(len(link["ziel"]), 512)
+            self.assertNotIn("47", link["text"] + link["ziel"])
+        e = self.pruefe(mail("a@shop.test", "Text", text="x" * 5990 + " Code: 471108"))
+        self.hinweis(e, "Text", 6003)
+        self.assertNotIn("471", e["text"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
