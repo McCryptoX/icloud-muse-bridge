@@ -689,10 +689,99 @@ class Pruefbericht6(Pruefbericht):
             if dir is not None and Path(dir).resolve() in gesperrt:
                 raise PermissionError("schreibgeschützt (simuliert)")
             return original(*a, dir=dir, **kw)
-        p = mock.patch.object(u.tempfile, "mkstemp", mkstemp)
-        p.start()
-        self.addCleanup(p.stop)
+        umbenennen = os.replace
+
+        def replace(von, nach, **kw):
+            if Path(nach).parent.resolve() in gesperrt:
+                raise PermissionError("schreibgeschützt (simuliert)")
+            return umbenennen(von, nach, **kw)
+        for p in (mock.patch.object(u.tempfile, "mkstemp", mkstemp), mock.patch.object(u.os, "replace", replace)):
+            p.start()
+            self.addCleanup(p.stop)
         return gesperrt
+
+    def platte_voll(self, wann):
+        """Ab wann() scheitert jedes Anlegen einer Datei im Kalenderordner. Umbenennen geht weiter."""
+        import errno
+        original, ordner = tempfile.mkstemp, self.inst["kalender"].resolve()
+
+        def mkstemp(*a, dir=None, **kw):
+            if dir is not None and Path(dir).resolve() == ordner and wann():
+                raise OSError(errno.ENOSPC, "voll")
+            return original(*a, dir=dir, **kw)
+        return mock.patch.object(u.tempfile, "mkstemp", mkstemp)
+
+    def test_volle_platte_mitten_im_austausch_laesst_die_alte_version_vollstaendig(self):
+        # Prüfbericht Runde 4, U1: Nach der ersten ersetzten Datei lässt sich nichts mehr anlegen.
+        alt = self.schnappschuss(self.inst["kalender"])
+        self.veroeffentlichen(2, {"kalender": "2"})
+        gemischt = []
+
+        def wann():
+            gemischt.append(self.version("kalender") == "2")
+            return gemischt[-1]
+        with self.platte_voll(wann):
+            text = self.stopp("installieren", "--release", "2")
+        self.assertTrue(any(gemischt))
+        self.assertIn("Kein freier Speicherplatz", text)
+        self.assertEqual(self.schnappschuss(self.inst["kalender"]), alt)
+        self.assertEqual(list(self.inst["kalender"].glob(".tmp-*")), [])
+        self.ok("installieren", "--release", "2")
+        self.assertEqual(self.version("kalender"), "2")
+        self.assertEqual(list(self.inst["kalender"].glob(".tmp-*")), [])
+
+    def test_zuruecksetzen_entfernt_auch_erst_neu_angelegte_dateien(self):
+        modul = sys.modules[__name__]
+        original = modul.dateien
+
+        def mehr(paket, version, test=TESTDATEI):
+            d = original(paket, version, test)
+            return {**d, "neu.py": b"NEU = 1\n"} if version == "2" else d
+        alt = self.schnappschuss(self.inst["kalender"])
+        with mock.patch.object(modul, "dateien", mehr):
+            self.veroeffentlichen(2, {"kalender": "2"})
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        self.stopp("installieren", "--release", "2")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").unlink()
+        self.assertEqual(self.schnappschuss(self.inst["kalender"]), alt)
+
+    def test_reste_eines_harten_abbruchs_werden_entfernt(self):
+        ordner = self.inst["kalender"]
+        for name in (".tmp-update-abcdefgh", ".tmp-update-rueck-ab12_xyz", ".tmp-fremd", ".tmp-update-zu-lang-fremd"):
+            (ordner / name).write_text("x")
+        self.veroeffentlichen(2, {"kalender": "2"})
+        self.ok("installieren", "--release", "2")
+        self.assertEqual(sorted(p.name for p in ordner.glob(".tmp-*")), [".tmp-fremd", ".tmp-update-zu-lang-fremd"])
+
+    def test_volle_platte_vor_der_installation_blockiert_spaeter_nichts(self):
+        # Prüfbericht Runde 4, U2 bis U4: Arbeitsmarke, Prüftag und Teststart.
+        import errno
+        voll = OSError(errno.ENOSPC, "voll")
+        schreiben, original_run, original_speichern = Path.write_bytes, u.subprocess.run, u.Updater.speichern
+
+        def marke(pfad, daten):
+            if pfad.name == u.ARBEIT_MARKE:
+                raise voll
+            return schreiben(pfad, daten)
+
+        def run(befehl, *a, **kw):
+            if "--version" in befehl:
+                raise voll
+            return original_run(befehl, *a, **kw)
+        self.ok("modus", "automatisch")
+        self.veroeffentlichen(2, {"kalender": "2"})
+        for name, stelle in (("Prüftag", mock.patch.object(u.Updater, "speichern", side_effect=voll)),
+                             ("Marke", mock.patch.object(Path, "write_bytes", marke)),
+                             ("Teststart", mock.patch.object(u.subprocess, "run", run))):
+            with self.subTest(name), stelle:
+                rc, text = self.lauf("pruefen", "--jetzt")
+                self.assertEqual(rc, 1)
+                self.assertIn("Kein freier Speicherplatz", text)
+                self.assertEqual("AUTOMATISCH" in text, name != "Prüftag")
+                self.assertNotIn(2, self.zustand().get("fehlgeschlagen", []))
+                self.assertFalse((self.z / "arbeit").exists())
+                self.assertEqual(list((self.z / "sicherungen").glob("*")), [])
+        self.assertIn("FERTIG", self.ok("pruefen", "--jetzt"))
 
     def sicherung(self, paket):
         li = self.zustand()["letzte_installation"]
@@ -855,7 +944,7 @@ class Pruefbericht6(Pruefbericht):
                 raise KeyboardInterrupt
             return original(upd, paket, ordner, python, version)
         self.veroeffentlichen(2, {"kalender": "2"})
-        with mock.patch.object(u.Updater, "tests", tests), mock.patch.object(u.Updater, "_wiederherstellen"):
+        with mock.patch.object(u.Updater, "tests", tests), mock.patch.object(u.Updater, "_rueckgabe_umsetzen"):
             with self.assertRaises(KeyboardInterrupt):
                 self.lauf("installieren", "--release", "2")
         self.assertEqual(self.version("kalender"), "2")

@@ -37,7 +37,9 @@ from pathlib import Path
 
 VERSION = "1.3.1"
 AENDERUNGEN = """1.3.1
-  Eine volle Platte wird als Grund genannt und sperrt das Release nicht mehr für die Automatik.
+  Eine volle Platte wird als Grund genannt und sperrt das Release nicht mehr für die Automatik. Die Dateien
+  für das Zurücksetzen liegen vor dem ersten Austausch bereit, auch bei voller Platte bleibt so eine
+  vollständige Version. Der Prüftag wird vor einer automatischen Installation gespeichert.
 1.3.0
   Nach dem Antigravity-Bericht zu Release 9: zurueck fragt update-bereit nur bei einem Mailprogramm, das
   zum installierten Manifest passt, sonst beim gesicherten alten Programm. Ein zweiter Versuch desselben
@@ -93,6 +95,7 @@ TEST_ZEIT = 900
 SICHERUNGEN_BEHALTEN = 3
 NAME_MUSTER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 VERSION_MUSTER = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,31}")
+TMP_NAME = re.compile(r"\.tmp-update-(?:rueck-)?[a-z0-9_]{8}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 
@@ -633,6 +636,8 @@ class Updater:
                                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                        timeout=TEST_ZEIT)
                 except (OSError, subprocess.TimeoutExpired) as ex:
+                    if _platte_voll(ex):
+                        raise Spaeter(PLATTE_VOLL) from None
                     raise UpdateFehler(f"{paket}: Prüfung nicht ausführbar ({type(ex).__name__}).") from None
                 if r.returncode != 0:
                     letzte = (r.stderr or r.stdout).strip().splitlines()[-1:] or [""]
@@ -672,6 +677,8 @@ class Updater:
                                     "update-bereit"], cwd=str(ordner), env=self._umgebung(str(heim)),
                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
             except (OSError, subprocess.TimeoutExpired) as ex:
+                if _platte_voll(ex):
+                    raise Spaeter(PLATTE_VOLL) from None
                 raise UpdateFehler(f"mail: update-bereit nicht ausführbar ({type(ex).__name__}).") from None
         if r.returncode != 0:
             grund = ((r.stderr or r.stdout).strip().splitlines()[-1:] or ["ohne Angabe"])[0]
@@ -804,9 +811,10 @@ class Updater:
             raise UpdateFehler("Sicherungsliste ist widersprüchlich. Nichts zurückgesetzt.")
 
     @staticmethod
-    def _rueckgabe_vorbereiten(ziel, gelesen):
+    def _rueckgabe_vorbereiten(ziel, gelesen, vor_einsetzen=False):
         """Schreibt alle Rückgabedateien als temporäre Dateien in den Zielordner, ersetzt noch nichts.
-        Ein schreibgeschützter oder voller Ordner fällt so vor der ersten Ersetzung auf."""
+        Ein schreibgeschützter oder voller Ordner fällt so vor der ersten Ersetzung auf.
+        Mit vor_einsetzen stehen auch Dateien im Plan, die erst das neue Release anlegt."""
         info, inhalt = gelesen
         plan, vorbereitet = [], []
         try:
@@ -820,7 +828,7 @@ class Updater:
                         os.fsync(f.fileno())
                     os.chmod(tmp, 0o600)
                     plan.append((tmp, ziel / name))
-                elif (ziel / name).exists() and not (ziel / name).is_symlink():
+                elif vor_einsetzen or (ziel / name).exists() and not (ziel / name).is_symlink():
                     plan.append((None, ziel / name))
             if not os.access(str(ziel), os.W_OK | os.X_OK):
                 raise PermissionError(f"{ziel} ist nicht beschreibbar")
@@ -840,7 +848,9 @@ class Updater:
         try:
             for tmp, ziel in plan:
                 if tmp is None:
-                    os.unlink(str(ziel))
+                    if not ziel.is_symlink():  # Ein Symlink stammt nie vom Updater.
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(str(ziel))
                 else:
                     os.replace(tmp, str(ziel))
         finally:
@@ -857,6 +867,13 @@ class Updater:
     def _wiederherstellen(cls, sicherung, ziel, gelesen=None):
         gelesen = gelesen or cls._sicherung_lesen(sicherung)
         cls._rueckgabe_umsetzen(cls._rueckgabe_vorbereiten(ziel, gelesen))
+
+    @staticmethod
+    def _reste_entfernen(ziel):
+        """Eigene temporäre Dateien eines hart abgebrochenen Updates. Nur unter der Updatesperre aufrufen."""
+        for eintrag in ziel.iterdir():
+            if TMP_NAME.fullmatch(eintrag.name) and eintrag.is_file() and not eintrag.is_symlink():
+                eintrag.unlink()
 
     def _aufraeumen(self, d):
         ordner = self.z / "sicherungen"
@@ -921,7 +938,15 @@ class Updater:
                 raise UpdateFehler("zustand/arbeit gehört nicht dem Updater. Nichts geändert.")
             shutil.rmtree(str(arbeit))
         arbeit.mkdir(mode=0o700)
-        (arbeit / ARBEIT_MARKE).write_bytes(b"")
+        try:
+            (arbeit / ARBEIT_MARKE).write_bytes(b"")
+        except OSError:
+            # Ohne Marke hielte der nächste Lauf den eigenen Ordner für fremd.
+            with contextlib.suppress(OSError):
+                (arbeit / ARBEIT_MARKE).unlink()
+            with contextlib.suppress(OSError):
+                arbeit.rmdir()
+            raise
         sicherungen = self.z / "sicherungen" / marke
         erledigt = []
         li_vorher = d.get("letzte_installation")
@@ -965,13 +990,22 @@ class Updater:
                     li["zeit"] = jetzt()
                     d["letzte_installation"] = li
                     self.speichern(d)
+                    rueckgabe = None
                     try:
+                        # Den Rückweg vor dem ersten Austausch bereitlegen. Zurücksetzen braucht dann nur noch
+                        # Umbenennungen und gelingt auch auf einer inzwischen vollen Platte.
+                        self._reste_entfernen(ziel)
+                        rueckgabe = self._rueckgabe_vorbereiten(ziel, gelesen, vor_einsetzen=True)
                         self._einsetzen(arbeit / paket, ziel, summen)
                         self.tests(paket, ziel, python, m["pakete"][paket]["version"])
                         self._ziel_pruefen(ziel, summen)
+                        self._rueckgabe_verwerfen([t for t, _ in rueckgabe if t])
                     except BaseException as ex:
                         try:
-                            self._wiederherstellen(rueckweg, ziel, gelesen)
+                            if rueckgabe is not None:
+                                self._rueckgabe_umsetzen(rueckgabe)
+                            elif not neu_im_rueckweg:
+                                self._wiederherstellen(rueckweg, ziel, gelesen)
                         except BaseException:
                             # Der gespeicherte Rückweg bleibt, zurueck bringt den alten Stand.
                             raise UpdateFehler(
@@ -997,7 +1031,9 @@ class Updater:
             # Vorübergehende Gründe sperren das Release nicht, ein automatischer Lauf versucht es später erneut.
             if not isinstance(ex, Spaeter) and m["release"] not in d.setdefault("fehlgeschlagen", []):
                 d["fehlgeschlagen"].append(m["release"])
-            self._abschluss(d, m, marke, erledigt, vollstaendig=False)
+            # Lässt sich auch das nicht speichern, zählt der eigentliche Grund. Der Rückweg steht schon fest.
+            with contextlib.suppress(OSError):
+                self._abschluss(d, m, marke, erledigt, vollstaendig=False)
             rest = f" Bereits installiert: {', '.join(erledigt)}." if erledigt else (
                 "" if "Gemischter Stand" in str(ex) else " Nichts installiert.")
             raise UpdateFehler(f"{ex}{rest}") from None
@@ -1124,6 +1160,8 @@ def cmd_pruefen(a, upd):
             print(f"UEBERSPRUNGEN: Release {m['release']} wurde übersprungen. Nichts zu tun.")
             return 0
         if d["modus"] == "automatisch" and m["release"] not in d.get("fehlgeschlagen", []):
+            # Vorher speichern: Sonst versucht es bei nicht schreibbarem Zustand jeder Aufruf erneut.
+            upd.speichern(d)
             print(f"AUTOMATISCH: Release {m['release']} vom {m['datum']} wird installiert.")
             upd.installieren(d, m, print)
             print(f"FERTIG: Release {m['release']} automatisch installiert. Nutzer kurz informieren.")
