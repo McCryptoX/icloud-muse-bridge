@@ -631,7 +631,7 @@ class TestPatchRegulaer(basis.MailTestBasis):
         self._vorbereiten()
         with self._mit_copyuid(lambda w: w):
             self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual([v["status"] for v in verlauf.values()], ["verschoben"])
         self.assertFalse(any("transfer" in v for v in verlauf.values()))
 
@@ -639,7 +639,7 @@ class TestPatchRegulaer(basis.MailTestBasis):
         self._vorbereiten()
         with self._mit_copyuid(lambda w: w[:-1] + b"9"):
             self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual([v["status"] for v in verlauf.values()], ["in_arbeit"])
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1)
         self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), 1)
@@ -901,7 +901,7 @@ class TestAbmeldungenZweiStufen(basis.MailTestBasis):
             {"name": "Shop", "domains": ["shop.test"], "datum": datum, "status": "abgemeldet", "weg": "t", "beleg": "t"},
             {"name": "Verein", "domains": ["verein.test"], "list_ids": ["liste.verein.test"], "datum": datum,
              "status": "angenommen", "weg": "t", "beleg": "t"},
-        ]))
+        ]), encoding="utf-8")
         self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "a.json"), 0, self.aus)
         mail, groß = basis.mail, "x" * 50000
         doppelt = mail("Shop <news@shop.test>", "Doppelt", tage=1)
@@ -934,7 +934,7 @@ class TestAbmeldungenZweiStufen(basis.MailTestBasis):
         fetch = [b for b in self.s.befehle if b.startswith("UID FETCH")]
         voll = sum("BODY.PEEK[]" in b for b in fetch)
         kopf = sum("BODY.PEEK[HEADER]" in b for b in fetch)
-        return json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"], self.aus, voll, kopf
+        return json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))["eintraege"], self.aus, voll, kopf
 
     def test_A1_gleiches_ergebnis_nur_kandidaten_ganz_geladen(self):
         n_kand, n_alle = self.einrichten()
@@ -965,7 +965,7 @@ class TestAbmeldungenZweiStufen(basis.MailTestBasis):
         self.assertIn("nicht eindeutig", self.aus)
 
     def test_A3_zuordnung_aus_kopfzeilen_gleich_ganzer_mail(self):
-        fixtures = json.loads((Path(m.__file__).parent / "header_fixtures.json").read_text())
+        fixtures = json.loads((Path(m.__file__).parent / "header_fixtures.json").read_text(encoding="utf-8"))
         proben = ["\r\n".join(z).encode() + b"\r\n\r\nText\r\n" for z in fixtures.values()]
         proben += [basis.mail(v, "B", extra=x, text="y" * 3000, anhang=a) for v, x, a in (
             ("Shop <news@shop.test>", "", None), ("S <n@mail.shop.de>", "", "a.pdf"),
@@ -991,13 +991,13 @@ class TestN1SchutzGeloeschterMails(Basis):
         self.s.befehle.clear()
 
     def _liste(self):
-        return json.loads((self.z / "Pruefliste.json").read_text())["eintraege"]
+        return json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))["eintraege"]
 
     def _entscheide(self, *paare):
         (self.z / "e.json").write_text(json.dumps([
             {"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": w, "art": a, "grund": "Test"}
             for e, w, a in paare
-        ]))
+        ]), encoding="utf-8")
         return self.lauf("entscheiden", "--datei", self.z / "e.json")
 
     def _freigabe_id(self):
@@ -1022,7 +1022,7 @@ class TestN1SchutzGeloeschterMails(Basis):
         self.assertIn("INBOX: 1", self.aus)
         self.assertEqual(set(self.s.boxes["INBOX"].mails), {u_werbung, u_del1, u_del2})
         self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 0)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e["instanz_id"]]["status"], "offen")
         self.assertIn("(\\Deleted)", verlauf[e["instanz_id"]]["status_grund"])
         self.assertTrue(verlauf[e["instanz_id"]].get("status_utc"))
@@ -1077,7 +1077,7 @@ class TestN1SchutzGeloeschterMails(Basis):
         self.assertEqual(len(self.moves()), 1)
         self.assertEqual(set(self.s.boxes["INBOX"].mails), {u_normal, neu_eingetroffen[0]})
         self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 1)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e["instanz_id"]]["status"], "verschoben")
         self.assertNotIn("transfer", verlauf[e["instanz_id"]])
 
@@ -1095,7 +1095,7 @@ class TestN1SchutzGeloeschterMails(Basis):
                 self.assertFalse(self.moves(), self.aus)
                 self.assertIn(u_werbung, self.s.boxes["INBOX"].mails)
                 self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 0)
-                verlauf = json.loads((self.z / "Verlauf.json").read_text())
+                verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
                 self.assertNotIn("transfer", verlauf[e["instanz_id"]])
 
     def test_N1_5_gefahrmodell_nachkontrolle_meldet_fehlende_uid_und_stoppt_lauf(self):
@@ -1120,7 +1120,7 @@ class TestN1SchutzGeloeschterMails(Basis):
         self.assertIn("Quellkontrolle nach MOVE:", self.aus)
         self.assertNotIn(u_b, self.s.boxes["INBOX"].mails)
         self.assertIn(u_c, self.s.boxes["INBOX"].mails)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "verschoben")
         self.assertEqual(verlauf[e_a["instanz_id"]]["ziel_ordner"], "Gefiltert")
         self.assertEqual(verlauf[e_a["instanz_id"]]["quellalarm"]["fehlende_uids"], [u_b])
@@ -1131,7 +1131,7 @@ class TestN1SchutzGeloeschterMails(Basis):
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
         self.assertEqual(len(self.moves()), 1)
         self.assertNotIn(u_c, self.s.boxes["INBOX"].mails)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_c["instanz_id"]]["status"], "verschoben")
 
     def test_N1_6_bestaetige_move_zuruecklegen_sperrt_bei_deleted_in_gefiltert(self):
@@ -1153,7 +1153,7 @@ class TestN1SchutzGeloeschterMails(Basis):
         self.assertIn("Gefiltert", self.aus)
         self.assertIn("1", self.aus)
         self.assertIn(u_del, self.s.boxes["Gefiltert"].mails)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "in_arbeit")
         self.assertIn("transfer", verlauf[e_a["instanz_id"]])
         # Direkter Prüfaufruf von _bestaetige_move
@@ -1191,13 +1191,13 @@ class _TestMixIn(Basis):
         self.s.befehle.clear()
 
     def _liste(self):
-        return json.loads((self.z / "Pruefliste.json").read_text())["eintraege"]
+        return json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))["eintraege"]
 
     def _entscheide(self, *paare):
         (self.z / "e.json").write_text(json.dumps([
             {"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": w, "art": a, "grund": "Test"}
             for e, w, a in paare
-        ]))
+        ]), encoding="utf-8")
         return self.lauf("entscheiden", "--datei", self.z / "e.json")
 
     def _freigabe_id(self):
@@ -1224,7 +1224,7 @@ class TestM1RuecklegenJournal(_TestMixIn):
         self.s.nach.append(flagge_a)
         self.s.befehle.clear()
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         ea = verlauf[e_a["instanz_id"]]
         self.assertEqual(ea["status"], "zurueckgelegt")
         self.assertNotIn("transfer", ea)
@@ -1265,13 +1265,13 @@ class TestM1RuecklegenJournal(_TestMixIn):
         with mock.patch.object(m, "schreibe", abbruch_vor_rueck):
             self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
         self.assertEqual(len(self.moves()), 1)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["transfer"]["phase"], "vor_ruecklegen")
         # Wiederanlauf: Mail noch markiert im Ziel -> kein zweiter Rück-MOVE, status in_arbeit
         self.s.befehle.clear()
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
         self.assertFalse(self.moves())
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "in_arbeit")
         self.assertIn("transfer", verlauf[e_a["instanz_id"]])
         # Nach Entfernen von \Flagged im Ziel löst der lesende Wiederanlauf als verschoben auf
@@ -1280,7 +1280,7 @@ class TestM1RuecklegenJournal(_TestMixIn):
         self.s.befehle.clear()
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
         self.assertFalse(self.moves())
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "verschoben")
         self.assertNotIn("transfer", verlauf[e_a["instanz_id"]])
 
@@ -1304,13 +1304,13 @@ class TestM1RuecklegenJournal(_TestMixIn):
         with mock.patch.object(m, "_parse_copyuid", cu_verlust):
             self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
         self.assertEqual(len(self.moves()), 2)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "in_arbeit")
         self.assertEqual(verlauf[e_a["instanz_id"]]["transfer"]["phase"], "vor_ruecklegen")
         self.s.befehle.clear()
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
         self.assertFalse(self.moves())
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "in_arbeit")
         self.assertIn("transfer", verlauf[e_a["instanz_id"]])
 
@@ -1334,14 +1334,14 @@ class TestM1RuecklegenJournal(_TestMixIn):
                 raise OSError("Abbruch nach ruecklegen_bestaetigt")
         with mock.patch.object(m, "schreibe", abbruch_nach_rb):
             self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         tr = verlauf[e_a["instanz_id"]]["transfer"]
         self.assertEqual(tr["phase"], "ruecklegen_bestaetigt")
         ru = tr["rueck_uid"]
         self.s.befehle.clear()
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
         self.assertFalse(self.moves())
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         ea = verlauf[e_a["instanz_id"]]
         self.assertEqual(ea["status"], "zurueckgelegt")
         self.assertEqual(ea["uid"], ru)
@@ -1359,12 +1359,12 @@ class TestM1RuecklegenJournal(_TestMixIn):
         self.s.nach.append(flagge_2)
         with mock.patch.object(m, "schreibe", abbruch_nach_rb):
             self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
-        tr2 = json.loads((self.z / "Verlauf.json").read_text())[e_2["instanz_id"]]["transfer"]
+        tr2 = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))[e_2["instanz_id"]]["transfer"]
         self.s.boxes["INBOX"].mails.pop(tr2["rueck_uid"])
         self.s.befehle.clear()
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
         self.assertFalse(self.moves())
-        verlauf2 = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf2 = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf2[e_2["instanz_id"]]["status"], "in_arbeit")
         self.assertIn("transfer", verlauf2[e_2["instanz_id"]])
 
@@ -1381,11 +1381,11 @@ class TestM2RettenZurueckholenFlagged(_TestMixIn):
         self.assertEqual(len(self.moves()), 1)
         self.assertEqual(len(self.s.boxes["Junk"].mails), 0)
         self.assertEqual(len(self.s.boxes["INBOX"].mails), 1)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         v = next(iter(verlauf.values()))
         self.assertEqual((v["ordner"], v["entscheidung"], v["status"]), ("INBOX", "behalten", "gerettet"))
         self.assertEqual(v["konto_hash"], m._konto_hash())
-        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
 
         # Zurückholen aus Gefiltert mit \Flagged
         self._mit_move_nachweis()
@@ -1397,10 +1397,10 @@ class TestM2RettenZurueckholenFlagged(_TestMixIn):
         self.assertEqual(len(self.moves()), 1)
         self.assertEqual(len(self.s.boxes["Gefiltert"].mails), 0)
         self.assertEqual(len(self.s.boxes["INBOX"].mails), 1)
-        verlauf2 = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf2 = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         v2 = next(iter(verlauf2.values()))
         self.assertEqual((v2["ordner"], v2["entscheidung"], v2["status"]), ("INBOX", "behalten", "zurueckgeholt"))
-        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
 
     def test_M2_2_markierung_waehrend_rettung_kein_rueck_move(self):
         self._mit_move_nachweis()
@@ -1420,9 +1420,9 @@ class TestM2RettenZurueckholenFlagged(_TestMixIn):
         inbox_mails = list(self.s.boxes["INBOX"].mails.values())
         self.assertEqual(len(inbox_mails), 1)
         self.assertIn(r"\Flagged", inbox_mails[0]["flags"])
-        v = next(iter(json.loads((self.z / "Verlauf.json").read_text()).values()))
+        v = next(iter(json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).values()))
         self.assertEqual((v["ordner"], v["entscheidung"], v["status"]), ("INBOX", "behalten", "gerettet"))
-        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
 
     def test_M2_3_gerettete_mail_bleibt_im_folgelauf_unberuehrt_und_gleiche_nicht_gerettete_wird_verschoben(self):
         self._mit_move_nachweis()
@@ -1454,7 +1454,7 @@ class TestM2RettenZurueckholenFlagged(_TestMixIn):
         self.s.befehle.clear()
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
         self.assertFalse(self.moves())
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "uebersprungen")
 
 
@@ -1579,7 +1579,7 @@ class TestM4OneClickProxyUndFreigabe(_TestMixIn):
         self.assertEqual(proxy.requests, [])
         self.assertEqual([a for a in conn_targets if a != ("127.0.0.1", self.s.server_address[1])],
                          [("127.0.0.1", proxy.server_address[1])])
-        reg = json.loads((self.z / "Freigaben.json").read_text())
+        reg = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))
         self.assertEqual(reg[fid]["status"], "nicht_gesendet")
         self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
         with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
@@ -1615,7 +1615,7 @@ class TestM4OneClickProxyUndFreigabe(_TestMixIn):
             fid = self._freigabe_id()
             self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid), 1, self.aus)
         self.assertEqual(len(proxy.requests), 1)
-        reg = json.loads((self.z / "Freigaben.json").read_text())
+        reg = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))
         self.assertEqual(reg[fid]["status"], "unklar")
         # Sperrt neuen Probelauf und move-test
         with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"])):
@@ -1624,7 +1624,7 @@ class TestM4OneClickProxyUndFreigabe(_TestMixIn):
         # Klärschalter als nicht_gesendet (sendet nichts!)
         with mock.patch.object(m, "abmelde_post", side_effect=AssertionError("kein POST erlaubt")):
             self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", fid, "--als", "nicht_gesendet"), 0, self.aus)
-        reg = json.loads((self.z / "Freigaben.json").read_text())
+        reg = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))
         self.assertEqual(reg[fid]["status"], "nicht_gesendet")
         self.assertEqual(reg[fid]["geklaert_als"], "nicht_gesendet")
         self.assertTrue(reg[fid].get("geklaert_utc"))
@@ -1643,7 +1643,7 @@ class TestM4OneClickProxyUndFreigabe(_TestMixIn):
             self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid2), 1, self.aus)
         with mock.patch.object(m, "abmelde_post", side_effect=AssertionError("kein POST erlaubt")):
             self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", fid2, "--als", "angenommen"), 0, self.aus)
-        abm = json.loads((self.z / "Abmeldungen.json").read_text())["eintraege"]
+        abm = json.loads((self.z / "Abmeldungen.json").read_text(encoding="utf-8"))["eintraege"]
         self.assertEqual(abm[0]["status"], "angenommen")
         self.assertIn("angenommen", abm[0]["beleg"])
         self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
@@ -1658,7 +1658,7 @@ class TestM4OneClickProxyUndFreigabe(_TestMixIn):
             with mock.patch.object(m, "abmelde_post", side_effect=RuntimeError("Absturz nach dem Senden")):
                 with self.assertRaises(RuntimeError):
                     self.lauf("abmelden", "--ordner", "INBOX", "--uid", u_1, "--ausfuehren", "--freigabe", fid)
-        f = json.loads((self.z / "Freigaben.json").read_text())[fid]
+        f = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))[fid]
         self.assertEqual((f["status"], f["domain"]), ("in_arbeit", "shop.test"))
 
     def test_M4_5_ohne_oder_mit_fremder_oder_verbrauchter_freigabe_kein_post(self):
@@ -1689,7 +1689,7 @@ class TestRestpunkteR1R2R3(_TestMixIn):
         self.assertEqual(self._entscheide((e_a, "aussortieren", "werbung"), (e_c, "aussortieren", "werbung")), 0, self.aus)
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
         self.assertIn("INBOX: 2", self.aus)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "offen")
         self.assertIn("(\\Deleted)", verlauf[e_a["instanz_id"]]["status_grund"])
         self.assertTrue(verlauf[e_a["instanz_id"]].get("status_utc"))
@@ -1699,7 +1699,7 @@ class TestRestpunkteR1R2R3(_TestMixIn):
         self.s.befehle.clear()
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
         self.assertEqual(len(self.moves()), 1)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[e_a["instanz_id"]]["status"], "verschoben")
         self.assertEqual(verlauf[e_c["instanz_id"]]["status"], "uebersprungen")
         self.s.befehle.clear()
@@ -1717,7 +1717,7 @@ class TestRestpunkteR1R2R3(_TestMixIn):
                 self.s.befehle.clear()
                 self.assertEqual(self.lauf(befehl, "--uid", u_ziel, "--ausfuehren", "--freigabe", fid), 1, self.aus)
                 self.assertFalse(self.moves())
-                reg = json.loads((self.z / "Freigaben.json").read_text())
+                reg = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))
                 self.assertEqual(reg[fid]["status"], "abgebrochen")
                 self.assertIn("(\\Deleted)", reg[fid].get("grund", ""))
                 self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
@@ -1737,7 +1737,7 @@ class TestRestpunkteR1R2R3(_TestMixIn):
                 s.aendere("INBOX", u_b, add={r"\Deleted"}); markiert.append(u_b)
         self.s.nach.append(markiere)
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 1, self.aus)
-        ea = json.loads((self.z / "Verlauf.json").read_text())[e_a["instanz_id"]]
+        ea = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))[e_a["instanz_id"]]
         self.assertEqual(ea["status"], "verschoben")
         self.assertEqual(ea["ziel_ordner"], "Gefiltert")
         self.assertNotIn("transfer", ea)
@@ -1757,8 +1757,8 @@ class TestRestpunkteR1R2R3(_TestMixIn):
                         s.aendere(o, uf, add={r"\Deleted"}); fl.append(uf)
                 self.s.nach.append(markiere_ordner)
                 self.assertEqual(self.lauf(befehl, "--uid", u_z, "--ausfuehren", "--freigabe", fid), 1, self.aus)
-                self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
-                verlauf = json.loads((self.z / "Verlauf.json").read_text())
+                self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
+                verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
                 ve = next(iter(verlauf.values()))
                 self.assertEqual((ve["ordner"], ve["status"], ve["entscheidung"]), ("INBOX", ziel_status, "behalten"))
                 self.assertEqual(ve["quellalarm"]["fehlende_uids"], [u_f])
@@ -1849,7 +1849,7 @@ class TestEchtheitDirektAusrichtung(unittest.TestCase):
                 self.assertEqual(self.urteil(**k)["urteil"], "auffaellig")
 
     def test_E5_bestehende_fixtures_unveraendert(self):
-        faelle = json.loads((Path(m.__file__).parent / "header_fixtures.json").read_text())
+        faelle = json.loads((Path(m.__file__).parent / "header_fixtures.json").read_text(encoding="utf-8"))
         for name, zeilen in faelle.items():
             with self.subTest(name):
                 mail = email.message_from_bytes("\r\n".join(zeilen).encode("ascii"), policy=email.policy.default)
@@ -1861,7 +1861,7 @@ class TestBestandMitEinstellungen(unittest.TestCase):
     def test_bestand_nutzt_dropbox_ausschluss(self):
         with tempfile.TemporaryDirectory() as t:
             z = Path(t) / "zustand"; z.mkdir(mode=0o700)
-            (z / "einstellungen.json").write_text(json.dumps({"dropbox_ausschluss": [["archiv", "sicherungen"]]}))
+            (z / "einstellungen.json").write_text(json.dumps({"dropbox_ausschluss": [["archiv", "sicherungen"]]}), encoding="utf-8")
             gesehen = []
             alt = m._DROPBOX
             try:
@@ -1951,7 +1951,7 @@ class TestEinrichtungDialog(_EinrichtungMixIn):
         self.assertEqual(self.speichern(name="Alex"), 0, self.aus)
         pfad = self.z / "einstellungen.json"
         self.assertEqual(pfad.stat().st_mode & 0o777, 0o600)
-        daten = json.loads(pfad.read_text())
+        daten = json.loads(pfad.read_text(encoding="utf-8"))
         self.assertEqual(daten, {"konto": "neu@example.invalid", "sortieren": "aus", "name": "Alex"})
 
     def test_D3_fehler_speichert_nichts(self):
@@ -1968,7 +1968,7 @@ class TestEinrichtungDialog(_EinrichtungMixIn):
         self._mit_move_nachweis()
         self.assertEqual(self.speichern(zielordner="Aussortiert"), 0, self.aus)
         self.assertIn("Testmail liegt noch in „Gefiltert“", self.aus)
-        daten = json.loads((self.z / "einstellungen.json").read_text())
+        daten = json.loads((self.z / "einstellungen.json").read_text(encoding="utf-8"))
         self.assertEqual((daten["zielordner"], daten["testordner"], daten["fruehere_zielordner"]),
                          ("Aussortiert", "Gefiltert", ["Gefiltert"]))
         self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)
@@ -1981,7 +1981,7 @@ class TestEinrichtungDialog(_EinrichtungMixIn):
         self.assertFalse(self.moves())
         # Zurück auf den alten Namen: frühere Liste ohne den aktuellen Ordner
         self.assertEqual(self.speichern(zielordner="Gefiltert"), 0, self.aus)
-        daten = json.loads((self.z / "einstellungen.json").read_text())
+        daten = json.loads((self.z / "einstellungen.json").read_text(encoding="utf-8"))
         self.assertEqual((daten["testordner"], daten["fruehere_zielordner"]), ("Gefiltert", ["Aussortiert"]))
         self.assertEqual(self.lauf("move-test", "--fortsetzen"), 0, self.aus)
         self.assertIn("bereits bestätigt", self.aus)
@@ -1990,7 +1990,7 @@ class TestEinrichtungDialog(_EinrichtungMixIn):
         self.starten()
         self.assertEqual(self.speichern(zielordner="Aussortiert"), 0, self.aus)
         self.assertEqual(self.speichern(zielordner="Ablage"), 0, self.aus)
-        daten = json.loads((self.z / "einstellungen.json").read_text())
+        daten = json.loads((self.z / "einstellungen.json").read_text(encoding="utf-8"))
         self.assertNotIn("testordner", daten)
         # Frühere Zielordner werden auch ohne lokalen MOVE-Nachweis gemerkt (Prüfbericht Nr. 8).
         self.assertEqual(daten["fruehere_zielordner"], ["Gefiltert", "Aussortiert"])
@@ -2004,10 +2004,10 @@ class TestEinrichtungDialog(_EinrichtungMixIn):
 
     def test_D5_kaputte_datei_ueber_dialog_reparierbar(self):
         self.starten()
-        (self.z / "einstellungen.json").write_text(json.dumps({"konto": "a@example.invalid", "sortieren": "x"}))
+        (self.z / "einstellungen.json").write_text(json.dumps({"konto": "a@example.invalid", "sortieren": "x"}), encoding="utf-8")
         self.assertEqual(self.lauf("verbindung"), 1, self.aus)
         self.assertEqual(self.speichern(sortieren="aus"), 0, self.aus)
-        self.assertEqual(json.loads((self.z / "einstellungen.json").read_text())["sortieren"], "aus")
+        self.assertEqual(json.loads((self.z / "einstellungen.json").read_text(encoding="utf-8"))["sortieren"], "aus")
 
 
 class TestZielordner(_EinrichtungMixIn):
@@ -2223,7 +2223,7 @@ class TestSortierModus(_EinrichtungMixIn):
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
         self.assertIn("1 vorgemerkte Mail(s) übersprungen", self.aus)
         self.assertEqual(len(self.moves()), 1)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[a["instanz_id"]]["status"], "offen")
         self.assertIn(a["uid"], self.s.boxes["INBOX"].mails)
 
@@ -2341,7 +2341,7 @@ class TestTestmailUmzug(_EinrichtungMixIn):
         self.assertRegex(self._nur_moves()[1], r'^UID MOVE \d+ "Aussortiert"$')
         self.assertFalse(self.s.boxes["Gefiltert"].mails)
         self.assertEqual(len(self.s.boxes["Aussortiert"].mails), 1)
-        daten = json.loads((self.z / "einstellungen.json").read_text())
+        daten = json.loads((self.z / "einstellungen.json").read_text(encoding="utf-8"))
         self.assertNotIn("testordner", daten)
         d = m.lade(self.protokoll, {})
         self.assertNotIn("umzug", d)
@@ -2523,7 +2523,7 @@ class _ZugangBasis(unittest.TestCase):
 
     def eingabe(self, adresse="a@example.invalid"):
         p = self.upload / "a.json"
-        p.write_text(json.dumps({"apple_id": adresse, "app_kennwort": self.KENNWORT}))
+        p.write_text(json.dumps({"apple_id": adresse, "app_kennwort": self.KENNWORT}), encoding="utf-8")
         return p
 
 
@@ -2549,7 +2549,7 @@ class TestZugangEinlesen(_ZugangBasis):
     def test_Z2_json_direkt_und_eigenes_mailkennwort(self):
         datei = self.upload / "zugang.json"
         datei.write_text(json.dumps({"apple_id": "person@example.invalid", "app_kennwort": "aaaa-bbbb-cccc-dddd",
-                                     "app_kennwort_mail": self.KENNWORT}))
+                                     "app_kennwort_mail": self.KENNWORT}), encoding="utf-8")
         self.assertEqual(self.lauf("zugang", "--einlesen", datei), 0, self.aus)
         self.assertEqual(m.passwort(self.z), self.KENNWORT)
 
@@ -2720,10 +2720,10 @@ class TestPruefberichtZugang(_ZugangBasis):
 
 class TestZugangVerschluesselt(_ZugangBasis):
     def _zugang(self):
-        return json.loads((self.z / "zugang.json").read_text())
+        return json.loads((self.z / "zugang.json").read_text(encoding="utf-8"))
 
     def _ohne_klartext(self):
-        text = (self.z / "zugang.json").read_text()
+        text = (self.z / "zugang.json").read_text(encoding="utf-8")
         self.assertNotIn(self.KENNWORT, text)
         self.assertNotIn(self.KENNWORT.replace("-", ""), text)
 
@@ -2800,7 +2800,7 @@ class TestZugangVerschluesselt(_ZugangBasis):
         self.z.mkdir()
         m.schreibe(self.z / "zugang.json", {"icloud_app_passwort": self.KENNWORT})
         blockiert = self.upload / "datei"
-        blockiert.write_text("x")
+        blockiert.write_text("x", encoding="utf-8")
         with mock.patch.dict(os.environ, {"ICLOUD_MUSE_SCHLUESSEL": str(blockiert / "unter" / "schluessel")}):
             fehler = io.StringIO()
             with contextlib.redirect_stderr(fehler):
@@ -2833,7 +2833,7 @@ class TestPruefbericht16Zugang(_ZugangBasis):
         self.alt()
         m.passwort(self.z)
         p = self.z / "zugang.json"
-        p.write_text(p.read_text().replace('{', '{"format": 99,', 1))
+        p.write_text(p.read_text(encoding="utf-8").replace('{', '{"format": 99,', 1), encoding="utf-8")
         with self.assertRaises(m.Stopp):
             m.passwort(self.z)
 
@@ -2841,9 +2841,9 @@ class TestPruefbericht16Zugang(_ZugangBasis):
         self.alt()
         m.passwort(self.z)
         p = self.z / "zugang.json"
-        daten = json.loads(p.read_text())
+        daten = json.loads(p.read_text(encoding="utf-8"))
         daten["konto"] = daten.pop("apple_id")
-        p.write_text(json.dumps(daten))
+        p.write_text(json.dumps(daten), encoding="utf-8")
         with self.assertRaises(m.Stopp):
             m.passwort(self.z)
 
@@ -2851,19 +2851,19 @@ class TestPruefbericht16Zugang(_ZugangBasis):
         self.alt()
         m.passwort(self.z)
         p = self.z / "zugang.json"
-        daten = json.loads(p.read_text())
+        daten = json.loads(p.read_text(encoding="utf-8"))
         v = daten["app_kennwort_verschluesselt"]
         # Andere Schreibweise mit unverändertem dekodiertem letztem Byte.
         nonce = v["nonce"]
         v["nonce"] = nonce[:-3] + dict(zip("AQgw", "BRhx"))[nonce[-3]] + "=="
-        p.write_text(json.dumps(daten))
+        p.write_text(json.dumps(daten), encoding="utf-8")
         with self.assertRaises(m.Stopp):
             m.passwort(self.z)
 
     def test_upload_mit_vielen_trennzeichen_in_adresse(self):
         pw = "abc-def-ghi-jk--"
         p = self.tmp / "eingabe.json"
-        p.write_text(json.dumps({"apple_id": pw + "@example.invalid", "app_kennwort": pw}))
+        p.write_text(json.dumps({"apple_id": pw + "@example.invalid", "app_kennwort": pw}), encoding="utf-8")
         self.assertEqual(self.lauf("zugang", "--einlesen", p), 1)
 
     def test_upload_ist_zugangsdatei(self):
@@ -2893,7 +2893,7 @@ class TestPruefbericht16Zugang(_ZugangBasis):
     def test_R1_adresse_mit_passwort_wird_verworfen_und_nie_vorgeschlagen(self):
         self.alt(apple_id=self.KENNWORT + "@example.invalid")
         self.assertEqual(m.passwort(self.z), self.KENNWORT)
-        self.assertNotIn(self.KENNWORT, (self.z / "zugang.json").read_text())
+        self.assertNotIn(self.KENNWORT, (self.z / "zugang.json").read_text(encoding="utf-8"))
         self.assertEqual(self.datei()["apple_id"], "")
         self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)   # lauf() prüft: kein Passwort in der Ausgabe
         self.assertEqual(m.passwort(self.z), self.KENNWORT)
@@ -2908,7 +2908,7 @@ class TestPruefbericht16Zugang(_ZugangBasis):
     def test_R2_upload_prueft_adresse_gegen_alle_passwoerter(self):
         p = self.upload / "a.json"
         p.write_text(json.dumps({"apple_id": self.KENNWORT + "@example.invalid", "app_kennwort": self.KENNWORT,
-                                 "app_kennwort_mail": self.NEU, "app_kennwort_kalender": self.NEU}))
+                                 "app_kennwort_mail": self.NEU, "app_kennwort_kalender": self.NEU}), encoding="utf-8")
         self.assertEqual(self.lauf("zugang", "--einlesen", p), 1, self.aus)
         self.assertIn("enthält ein Passwort", self.aus)
         self.assertFalse((self.z / "zugang.json").exists())
@@ -3078,7 +3078,7 @@ class TestPruefbericht16Zugang(_ZugangBasis):
             self.assertEqual(m.passwort(self.z), self.KENNWORT)
         self.assertNotIn("Klartext", fehler.getvalue())
         self.assertEqual(m.ZUGANG_ART, "verschlüsselt (eben umgestellt)")
-        self.assertNotIn(self.KENNWORT, (self.z / "zugang.json").read_text())
+        self.assertNotIn(self.KENNWORT, (self.z / "zugang.json").read_text(encoding="utf-8"))
 
 
 class TestPruefbericht16Umzug(_EinrichtungMixIn):

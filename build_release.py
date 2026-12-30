@@ -79,6 +79,7 @@ SPKI_MLDSA87 = bytes.fromhex("30820a32300b060960864801650304031303820a2100")
 ALT = RELEASE / "STAND.json"
 ALT_SIG = RELEASE / "STAND.json.sig"
 ALT_ZWECK = b"icloud-muse-bridge-release"
+GRENZE_MANIFEST = 64 * 1024  # Mehr lädt der Updater bis 1.3.x nicht.
 ALT_SCHLUESSEL = (
     "ecdsa-sha2-nistp521 "
     "AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAHfMDzvwsFxUS4txQYdACgYEs+moR4yIEM3S5ArWZuq"
@@ -235,7 +236,7 @@ def manifest_schreiben(aenderungen_datei: str) -> int:
     def bauen(format: int, summe) -> bytes:
         pakete = {}
         for paket, (ordner, dateien, muster) in PAKETE.items():
-            inhalt = {d: git("show", f"{commit}:{ordner}/{d}") for d in dateien}
+            inhalt = {d: datei_im_commit(u, commit, f"{ordner}/{d}") for d in dateien}
             version = re.search(muster, inhalt[dateien[0]].decode("utf-8"), re.M).group(1)
             # Der Updater ersetzt in dieser Reihenfolge. Das Hauptprogramm kommt zuletzt, damit nach einem
             # Stromausfall nie ein neues Programm ohne die Module dasteht, die es braucht.
@@ -246,6 +247,8 @@ def manifest_schreiben(aenderungen_datei: str) -> int:
              "pakete": pakete, "aenderungen": aenderungen}
         roh = (json.dumps(m, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
         fuer_alle_installierbar(u, u.manifest_pruefen(roh, format=format))
+        if len(roh) > GRENZE_MANIFEST:
+            sys.exit(f"ABBRUCH: Manifest hat {len(roh)} Byte, erlaubt sind {GRENZE_MANIFEST}.")
         pruefen("Manifest", roh, sperrwoerter())
         return roh
 
@@ -396,11 +399,18 @@ def alt_pruefen(u) -> dict:
     return m
 
 
-def dateien_pruefen(m: dict, summe) -> None:
+def datei_im_commit(u, commit: str, pfad: str) -> bytes:
+    daten = git("show", f"{commit}:{pfad}")
+    if not 0 < len(daten) <= u.GRENZE_DATEI:
+        sys.exit(f"ABBRUCH: {pfad} hat {len(daten)} Byte. Der Updater lädt höchstens {u.GRENZE_DATEI} Byte je Datei.")
+    return daten
+
+
+def dateien_pruefen(u, m: dict, summe) -> None:
     for name, p in m["pakete"].items():
         ordner = PAKETE["icloud-" + name][0]
         for datei, soll in p["dateien"].items():
-            if summe(git("show", f"{m['commit']}:{ordner}/{datei}")) != soll:
+            if summe(datei_im_commit(u, m["commit"], f"{ordner}/{datei}")) != soll:
                 sys.exit(f"ABBRUCH: {ordner}/{datei} passt nicht zum Manifest.")
     print(f"Alle Dateien von Release {m['release']} passen zu Commit {m['commit'][:12]}.")
 
@@ -415,7 +425,7 @@ def release_pruefen() -> int:
     if ALT.exists():
         alt = alt_pruefen(u)
         print(f"release/STAND.json: Release {alt['release']}, Signatur gültig.")
-        dateien_pruefen(alt, sha)
+        dateien_pruefen(u, alt, sha)
         if alt["release"] == u.UEBERGANG_RELEASE:
             fuer_alle_installierbar(u, alt)
     if STAND.exists():
@@ -424,7 +434,7 @@ def release_pruefen() -> int:
         except (u.UpdateFehler, OSError) as ex:
             sys.exit(f"ABBRUCH: release/v2/STAND.json ungültig: {ex}")
         print(f"release/v2/STAND.json: Release {neu['release']}, beide Signaturen gültig.")
-        dateien_pruefen(neu, lambda b: hashlib.sha512(b).hexdigest())
+        dateien_pruefen(u, neu, lambda b: hashlib.sha512(b).hexdigest())
         fuer_alle_installierbar(u, neu)
     if alt is None and neu is None:
         print("Kein Release vorhanden. Nichts zu prüfen.")

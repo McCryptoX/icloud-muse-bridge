@@ -303,7 +303,7 @@ class Signatur(unittest.TestCase):
     def test_ssh_keygen_bestaetigt_test_signierer(self):
         schluessel, _ = test_schluessel()
         with tempfile.TemporaryDirectory() as t:
-            Path(t, "erlaubt").write_text("release " + schluessel + "\n")
+            Path(t, "erlaubt").write_text("release " + schluessel + "\n", encoding="utf-8")
             Path(t, "sig").write_bytes(signieren(NACHRICHT))
             r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(Path(t, "erlaubt")), "-I", "release",
                                 "-n", u.NAMENSRAUM.decode(), "-s", str(Path(t, "sig"))],
@@ -394,9 +394,9 @@ class Doppelsignatur(unittest.TestCase):
             shutil.copy(u.__file__, t)
             for inhalt in (None, "kaputt(", "gueltig = 1\n"):
                 if inhalt is not None:
-                    Path(t, "mldsa87.py").write_text(inhalt)
+                    Path(t, "mldsa87.py").write_text(inhalt, encoding="utf-8")
                 r = subprocess.run([sys.executable, "-B", "muse_update.py", "zurueck"], cwd=t, capture_output=True,
-                                   text=True, stdin=subprocess.DEVNULL)
+                                   encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("GESTOPPT: Noch nicht eingerichtet", r.stderr)
 
@@ -671,7 +671,7 @@ class Ablauf(unittest.TestCase):
         self.assertIn(2, self.zustand()["fehlgeschlagen"])
 
     def test_offener_mailvorgang_sperrt(self):
-        (self.inst["mail"] / "zustand" / "OFFEN").write_text("")
+        (self.inst["mail"] / "zustand" / "OFFEN").write_text("", encoding="utf-8")
         self.zustand_vorher = self.schnappschuss(self.inst["mail"] / "zustand")
         self.veroeffentlichen(2, {"mail": "2"})
         self.assertIn("Transfer in Arbeit", self.stopp("installieren", "--release", "2"))
@@ -687,14 +687,14 @@ class Ablauf(unittest.TestCase):
     def test_aktiver_maillauf_sperrt(self):
         import fcntl
         self.veroeffentlichen(2, {"mail": "2"})
-        with open(self.inst["mail"] / "zustand" / "lauf.sperre", "a") as f:
+        with open(self.inst["mail"] / "zustand" / "lauf.sperre", "a", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertIn("Lauf ist gerade aktiv", self.stopp("installieren", "--release", "2"))
         self.assertEqual(self.version("mail"), "1")
         self.assertNotIn(2, self.zustand().get("fehlgeschlagen", []))
 
     def test_test_am_zielort_scheitert_setzt_zurueck(self):
-        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("", encoding="utf-8")
         self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
         alt = self.schnappschuss(self.inst["kalender"])
         text = self.stopp("installieren", "--release", "2")
@@ -772,6 +772,13 @@ class Ablauf(unittest.TestCase):
         shutil.rmtree(self.z)
         self.assertIn("Noch nicht eingerichtet", self.stopp("pruefen"))
 
+    def test_ausgabe_ohne_utf8_umgebung(self):
+        env = {**os.environ, "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"}
+        befehl = [sys.executable, "-B", u.__file__, "--zustand", str(self.z), "status"]
+        r = subprocess.run(befehl, capture_output=True, env=env, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Signaturprüfung", r.stdout.decode("utf-8"))
+
     def test_status(self):
         text = self.ok("status")
         self.assertIn("Modus fragen", text)
@@ -790,7 +797,7 @@ class Ablauf(unittest.TestCase):
         # Wie nach einem harten Abbruch: Rückweg gespeichert, Paket nie als fertig vermerkt.
         d = self.zustand()
         del d["paket_release"]["mail"]
-        (self.z / "update.json").write_text(json.dumps(d))
+        (self.z / "update.json").write_text(json.dumps(d), encoding="utf-8")
         self.assertIn("UNVOLLSTÄNDIG: Release 2", self.ok("status"))
         self.ok("zurueck")
         self.assertNotIn("UNVOLLSTÄNDIG", self.ok("status"))
@@ -809,19 +816,19 @@ class Pruefbericht(Ablauf):
     def test_02_gemeinsamer_zustand_mit_mail_wird_abgelehnt(self):
         zm = self.inst["mail"] / "zustand"
         (zm / "arbeit").mkdir()
-        (zm / "arbeit" / "beleg.txt").write_text("fremd")
+        (zm / "arbeit" / "beleg.txt").write_text("fremd", encoding="utf-8")
         (zm / "sicherungen" / "vor-update").mkdir(parents=True)
-        (zm / "sicherungen" / "vor-update" / "Verlauf.json").write_text("{}")
+        (zm / "sicherungen" / "vor-update" / "Verlauf.json").write_text("{}", encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = u.main(["--zustand", str(zm), "einrichten", "--mail", str(self.inst["mail"])])
         self.assertEqual(code, 1)
-        self.assertEqual((zm / "arbeit" / "beleg.txt").read_text(), "fremd")
+        self.assertEqual((zm / "arbeit" / "beleg.txt").read_text(encoding="utf-8"), "fremd")
         self.assertTrue((zm / "sicherungen" / "vor-update" / "Verlauf.json").exists())
         self.assertFalse((zm / "update.json").exists())
 
     def test_02_fremde_ordner_im_eigenen_zustand_bleiben(self):
         (self.z / "arbeit").mkdir()
-        (self.z / "arbeit" / "fremd.txt").write_text("x")
+        (self.z / "arbeit" / "fremd.txt").write_text("x", encoding="utf-8")
         self.veroeffentlichen(2, {"kalender": "2"})
         self.assertIn("gehört nicht dem Updater", self.stopp("installieren", "--release", "2"))
         self.assertTrue((self.z / "arbeit" / "fremd.txt").exists())
@@ -848,7 +855,7 @@ class Pruefbericht(Ablauf):
         self.assertEqual(self.schnappschuss(self.inst["kalender"]), alt)
 
     def test_05_teilinstallation_wird_nicht_zurueckgestuft(self):
-        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("", encoding="utf-8")
         self.veroeffentlichen(3, {"mail": "3", "kalender": "3"})
         self.stopp("installieren", "--release", "3")
         self.assertEqual(self.version("mail"), "3")
@@ -930,7 +937,7 @@ class Pruefbericht(Ablauf):
         import fcntl
         self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
         self.ok("installieren", "--release", "2")
-        with open(self.inst["mail"] / "zustand" / "lauf.sperre", "a") as f:
+        with open(self.inst["mail"] / "zustand" / "lauf.sperre", "a", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.stopp("zurueck")
         self.assertEqual((self.version("mail"), self.version("kalender")), ("2", "2"))
@@ -1014,7 +1021,7 @@ class Pruefbericht6(Pruefbericht):
         alt = self.schnappschuss(self.inst["kalender"])
         with mock.patch.object(modul, "dateien", mehr):
             self.veroeffentlichen(2, {"kalender": "2"})
-        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("", encoding="utf-8")
         self.stopp("installieren", "--release", "2")
         (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").unlink()
         self.assertEqual(self.schnappschuss(self.inst["kalender"]), alt)
@@ -1022,7 +1029,7 @@ class Pruefbericht6(Pruefbericht):
     def test_reste_eines_harten_abbruchs_werden_entfernt(self):
         ordner = self.inst["kalender"]
         for name in (".tmp-update-abcdefgh", ".tmp-update-rueck-ab12_xyz", ".tmp-fremd", ".tmp-update-zu-lang-fremd"):
-            (ordner / name).write_text("x")
+            (ordner / name).write_text("x", encoding="utf-8")
         self.veroeffentlichen(2, {"kalender": "2"})
         self.ok("installieren", "--release", "2")
         self.assertEqual(sorted(p.name for p in ordner.glob(".tmp-*")), [".tmp-fremd", ".tmp-update-zu-lang-fremd"])
@@ -1077,24 +1084,67 @@ class Pruefbericht6(Pruefbericht):
         arbeit = self.z / "arbeit"
         # Rest eines Updaters bis 1.3.x: beiseitegelegt, nicht gelöscht.
         (arbeit / "mail").mkdir(parents=True)
-        (arbeit / "mail" / "x").write_text("x")
+        (arbeit / "mail" / "x").write_text("x", encoding="utf-8")
         self.ok("installieren", "--release", "2")
-        self.assertEqual((self.z / "arbeit-rest-1" / "mail" / "x").read_text(), "x")
+        self.assertEqual((self.z / "arbeit-rest-1" / "mail" / "x").read_text(encoding="utf-8"), "x")
         self.ok("zurueck")
         fremd = self.tmp / "fremd"
         fremd.mkdir()
         for fall in ("datei", "verweis", "gemischt"):
             with self.subTest(fall):
                 if fall == "datei":
-                    arbeit.write_text("fremd")
+                    arbeit.write_text("fremd", encoding="utf-8")
                 elif fall == "verweis":
                     arbeit.symlink_to(fremd)
                 else:
                     (arbeit / "mail").mkdir(parents=True)
-                    (arbeit / "notiz.txt").write_text("fremd")
+                    (arbeit / "notiz.txt").write_text("fremd", encoding="utf-8")
                 self.assertIn("gehört nicht dem Updater", self.stopp("installieren", "--release", "2"))
                 self.assertTrue(arbeit.exists())
                 shutil.rmtree(arbeit) if fall == "gemischt" else arbeit.unlink()
+
+    def test_unbekanntes_im_markierten_arbeitsordner_bleibt_erhalten(self):
+        self.veroeffentlichen(2, {"kalender": "2"})
+        arbeit, andere = self.z / "arbeit", self.tmp / "andere.txt"
+        andere.write_text("", encoding="utf-8")
+        for marke in ("leer", "beschriftet", "verweis"):
+            with self.subTest(marke):
+                (arbeit / "mail").mkdir(parents=True)
+                (arbeit / "notiz.txt").write_text("fremd", encoding="utf-8")
+                if marke == "verweis":
+                    (arbeit / u.ARBEIT_MARKE).symlink_to(andere)
+                else:
+                    (arbeit / u.ARBEIT_MARKE).write_text("" if marke == "leer" else "x", encoding="utf-8")
+                if marke == "leer":
+                    self.ok("installieren", "--release", "2")
+                    self.ok("zurueck")
+                    self.assertEqual((self.z / "arbeit-rest-1" / "notiz.txt").read_text(encoding="utf-8"), "fremd")
+                else:
+                    self.assertIn("gehört nicht dem Updater", self.stopp("installieren", "--release", "2"))
+                    self.assertTrue((arbeit / "notiz.txt").exists())
+                    shutil.rmtree(arbeit)
+
+    def test_aufraeumen_loescht_nur_den_eigenen_arbeitsordner(self):
+        self.veroeffentlichen(2, {"kalender": "2"})
+        arbeit = self.z / "arbeit"
+
+        def tauschen():
+            arbeit.rename(self.z / "weg")
+            arbeit.mkdir()
+            (arbeit / "mail").mkdir()
+            (arbeit / "mail" / "notiz.txt").write_text("fremd", encoding="utf-8")
+
+        def dazulegen():
+            (arbeit / "notiz.txt").write_text("fremd", encoding="utf-8")
+        for eingriff, notiz in ((tauschen, arbeit / "mail" / "notiz.txt"), (dazulegen, arbeit / "notiz.txt")):
+            with self.subTest(eingriff.__name__):
+                def tests(*a, **kw):
+                    eingriff()
+                    raise u.UpdateFehler("Prüfung gescheitert")
+                with mock.patch.object(u.Updater, "tests", tests):
+                    self.stopp("installieren", "--release", "2")
+                self.assertEqual(notiz.read_text(encoding="utf-8"), "fremd")
+                shutil.rmtree(arbeit)
 
     def test_volle_platte_vor_der_installation_blockiert_spaeter_nichts(self):
         # Prüfbericht Runde 4, U2 bis U4: Arbeitsmarke, Prüftag und Teststart.
@@ -1139,8 +1189,8 @@ class Pruefbericht6(Pruefbericht):
             z["letzte_installation"].pop(feld, None)
         (self.z / "update.json").write_text(json.dumps(z), encoding="utf-8")
         info = self.sicherung("kalender") / "SICHERUNG.json"
-        alt = json.loads(info.read_text())
-        info.write_text(json.dumps({"dateien": alt["dateien"], "vorhanden": alt["vorhanden"]}))
+        alt = json.loads(info.read_text(encoding="utf-8"))
+        info.write_text(json.dumps({"dateien": alt["dateien"], "vorhanden": alt["vorhanden"]}), encoding="utf-8")
         b = self.kalender_b("2")
         vorher = self.schnappschuss(b)
         self.ok("einrichten", "--kalender", str(b))
@@ -1250,7 +1300,7 @@ class Pruefbericht6(Pruefbericht):
         self.assertIn("summen", self.zustand()["letzte_installation"])
         # Ein geordneter Stopp des alten Programms gilt weiterhin.
         offen = self.inst["mail"] / "zustand" / "OFFEN"
-        offen.write_text("")
+        offen.write_text("", encoding="utf-8")
         self.assertIn("Transfer in Arbeit", self.stopp("zurueck"))
         offen.unlink()
         self.assertIn("ZURUECKGESETZT: mail 1", self.ok("zurueck"))
@@ -1260,7 +1310,7 @@ class Pruefbericht6(Pruefbericht):
         self.veroeffentlichen(2, {"mail": "2"})
         self.ok("installieren", "--release", "2")
         offen = self.inst["mail"] / "zustand" / "OFFEN"
-        offen.write_text("")
+        offen.write_text("", encoding="utf-8")
         self.assertIn("Transfer in Arbeit", self.stopp("zurueck"))
         offen.unlink()
         self.assertEqual(self.version("mail"), "2")
@@ -1269,7 +1319,7 @@ class Pruefbericht6(Pruefbericht):
         # Antigravity zu Release 9, Befund 2: Scheitert der zweite Versuch, kommt der Stand vor dem ersten zurück.
         self.veroeffentlichen(2, {"kalender": "2"})
         alt = self.gemischter_stand("kalender")
-        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("", encoding="utf-8")
         text = self.stopp("installieren", "--release", "2")
         self.assertIn("Nichts installiert", text)
         (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").unlink()
@@ -1291,7 +1341,7 @@ class Pruefbericht6(Pruefbericht):
             with self.assertRaises(KeyboardInterrupt):
                 self.lauf("installieren", "--release", "2")
         self.assertEqual(self.version("kalender"), "2")
-        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("", encoding="utf-8")
         self.assertNotIn("AKTUELL", self.stopp("installieren", "--release", "2"))
         (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").unlink()
         self.assertEqual(self.version("kalender"), "1")
@@ -1328,14 +1378,14 @@ class Pruefbericht6(Pruefbericht):
                 self.veroeffentlichen(2, {"kalender": "2"})
                 self.ok("installieren", "--release", "2")
                 info_pfad = self.sicherung("kalender") / "SICHERUNG.json"
-                info = json.loads(info_pfad.read_text())
+                info = json.loads(info_pfad.read_text(encoding="utf-8"))
                 if variante == "vorhanden":
                     info["vorhanden"].remove(HAUPT["kalender"])
                 else:
                     info["sha256"].pop(HAUPT["kalender"])
                     with open(self.sicherung("kalender") / HAUPT["kalender"], "ab") as f:
                         f.write(b"\n")
-                info_pfad.write_text(json.dumps(info))
+                info_pfad.write_text(json.dumps(info), encoding="utf-8")
                 vorher = self.schnappschuss(self.inst["kalender"])
                 self.stopp("zurueck")
                 self.assertEqual(self.schnappschuss(self.inst["kalender"]), vorher)
@@ -1355,7 +1405,7 @@ class Pruefbericht6(Pruefbericht):
 
     def test_u7_zweiter_versuch_behaelt_die_erste_teilsicherung(self):
         mail_alt, kal_alt = self.schnappschuss(self.inst["mail"]), self.schnappschuss(self.inst["kalender"])
-        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("")
+        (self.inst["kalender"] / "TESTS_SCHEITERN_HIER").write_text("", encoding="utf-8")
         self.veroeffentlichen(2, {"mail": "2", "kalender": "2"})
         self.stopp("installieren", "--release", "2")
         self.assertEqual((self.version("mail"), self.version("kalender")), ("2", "1"))

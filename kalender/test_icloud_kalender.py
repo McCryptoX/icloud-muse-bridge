@@ -169,9 +169,9 @@ class Basis(unittest.TestCase):
         zustand.mkdir()
         zugang = zustand / "zugang.json"
         zugang.write_text(json.dumps({"benutzername": "konto@example.invalid",
-                                      "app_kennwort": "abcd-efgh-ijkl-mnop"}))
+                                      "app_kennwort": "abcd-efgh-ijkl-mnop"}), encoding="utf-8")
         zugang.chmod(0o600)
-        (zustand / "einstellungen.json").write_text(json.dumps(STANDARD_EINSTELLUNGEN))
+        (zustand / "einstellungen.json").write_text(json.dumps(STANDARD_EINSTELLUNGEN), encoding="utf-8")
         self.server = ICloudNachbau()
         server = self.server
         self.patches = [
@@ -262,9 +262,9 @@ class Lesen(Basis):
         self.server.log.clear()
         d = self.ok("termine", "--datum", "morgen", "--kalender", "Privat")
         self.assertEqual((d["kalender_quelle"], self.server.log), ("cache", ["REPORT:zeitraum"]))
-        cache = json.loads(k.CACHE.read_text())
+        cache = json.loads(k.CACHE.read_text(encoding="utf-8"))
         cache["kalender"][0]["url"] = cache["kalender"][0]["url"].replace("/home/", "/alt/")
-        k.CACHE.write_text(json.dumps(cache))
+        k.CACHE.write_text(json.dumps(cache), encoding="utf-8")
         d = self.ok("termine", "--datum", "morgen", "--kalender", "Privat")
         self.assertEqual(d["kalender_quelle"], "frisch")
         self.assertEqual(oct(k.CACHE.stat().st_mode & 0o777), "0o600")
@@ -283,12 +283,12 @@ class Lesen(Basis):
         self.assertIn("600", self.fehler("konfiguration", "verbindung")["fehler"])
 
     def test_einstellungen_listen(self):
-        k.EINSTELLUNGEN.write_text(json.dumps({"lesen": ["Privat", "Geburtstage"], "schreiben": ["Privat"]}))
+        k.EINSTELLUNGEN.write_text(json.dumps({"lesen": ["Privat", "Geburtstage"], "schreiben": ["Privat"]}), encoding="utf-8")
         self.server.ablegen("other", "b.ics", ics("B", self.um(1, 8), self.um(1, 9), "Geburtstag"))
         d = self.ok("termine", "--datum", "morgen", "--kalender", "Geburtstage")
         self.assertEqual(d["termine"][0]["titel"], "Geburtstag")
         self.fehler("aufruf", "anlegen", "--kalender", "Arbeit", "--titel", "X", "--datum", "morgen")
-        k.EINSTELLUNGEN.write_text(json.dumps({"lesen": ["Privat"], "schreiben": ["Arbeit"]}))
+        k.EINSTELLUNGEN.write_text(json.dumps({"lesen": ["Privat"], "schreiben": ["Arbeit"]}), encoding="utf-8")
         self.fehler("konfiguration", "verbindung")
 
 
@@ -340,7 +340,7 @@ class Einrichtung(Basis):
         d = self.ok("einrichten", "--speichern", self.antwort(lesen=["Privat", "Geburtstage"], schreiben=["Privat"]))
         self.assertEqual((d["lesen"], d["schreiben"]), (["Geburtstage", "Privat"], ["Privat"]))
         self.assertEqual(k.EINSTELLUNGEN.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(json.loads(k.EINSTELLUNGEN.read_text()), {"lesen": ["Geburtstage", "Privat"],
+        self.assertEqual(json.loads(k.EINSTELLUNGEN.read_text(encoding="utf-8")), {"lesen": ["Geburtstage", "Privat"],
                                                                    "schreiben": ["Privat"]})
         self.fehler("aufruf", "termine", "--datum", "heute", "--kalender", "Familie")
         self.fehler("aufruf", "anlegen", "--kalender", "Arbeit", "--titel", "X", "--datum", "morgen")
@@ -371,7 +371,7 @@ class Einrichtung(Basis):
 
     def test_kaputte_datei_ueber_einrichten_ersetzbar(self):
         self.ok("verbindung")
-        k.EINSTELLUNGEN.write_text('{"lesen": ["Privat"], "schreiben": ["Arbeit"]}')
+        k.EINSTELLUNGEN.write_text('{"lesen": ["Privat"], "schreiben": ["Arbeit"]}', encoding="utf-8")
         self.fehler("konfiguration", "termine", "--datum", "heute")
         self.ok("einrichten", "--speichern", self.antwort(lesen=["Privat"], schreiben=["Privat"]))
         self.ok("termine", "--datum", "heute")
@@ -1034,7 +1034,7 @@ class Zugang(Basis):
     def test_eigenes_kalenderkennwort_und_altes_format(self):
         datei = self.upload / "z.json"
         datei.write_text(json.dumps({"benutzername": "person@example.invalid", "app_kennwort": "aaaa-bbbb-cccc-dddd",
-                                     "app_kennwort_kalender": self.KENNWORT}))
+                                     "app_kennwort_kalender": self.KENNWORT}), encoding="utf-8")
         self.ok("zugang", "--einlesen", datei)
         self.assertEqual(k.zugang_laden()[1], self.KENNWORT)
 
@@ -1073,7 +1073,7 @@ class ZugangPruefbericht(Zugang):
 
     def test_symlink_upload_abgelehnt(self):
         q = self.upload / "q.json"
-        q.write_text(self.daten())
+        q.write_text(self.daten(), encoding="utf-8")
         link = self.upload / "link.json"
         link.symlink_to(q)
         self.fehler("konfiguration", "zugang", "--einlesen", link)
@@ -1084,10 +1084,10 @@ class ZugangVerschluesselt(Basis):
     KENNWORT = "abcd-efgh-ijkl-mnop"
 
     def test_klartext_wird_beim_ersten_lauf_umgestellt(self):
-        self.assertIn(self.KENNWORT, k.ZUGANG.read_text())
+        self.assertIn(self.KENNWORT, k.ZUGANG.read_text(encoding="utf-8"))
         d = self.ok("verbindung")
         self.assertTrue(d["zugang_verschluesselt"])
-        text = k.ZUGANG.read_text()
+        text = k.ZUGANG.read_text(encoding="utf-8")
         self.assertNotIn(self.KENNWORT, text)
         self.assertNotIn(self.KENNWORT.replace("-", ""), text)
         self.assertEqual(k.ZUGANG.stat().st_mode & 0o777, 0o600)
@@ -1096,11 +1096,11 @@ class ZugangVerschluesselt(Basis):
 
     def test_veraenderung_und_fehlender_schluessel(self):
         self.ok("verbindung")
-        echt = json.loads(k.ZUGANG.read_text())
-        k.ZUGANG.write_text(json.dumps({**echt, "benutzername": "andere@example.invalid"}))
+        echt = json.loads(k.ZUGANG.read_text(encoding="utf-8"))
+        k.ZUGANG.write_text(json.dumps({**echt, "benutzername": "andere@example.invalid"}), encoding="utf-8")
         d = self.fehler("konfiguration", "verbindung")
         self.assertNotIn(self.KENNWORT, json.dumps(d))
-        k.ZUGANG.write_text(json.dumps(echt))
+        k.ZUGANG.write_text(json.dumps(echt), encoding="utf-8")
         Path(os.environ["ICLOUD_MUSE_SCHLUESSEL"]).unlink()
         d = self.fehler("konfiguration", "verbindung")
         self.assertIn("Schlüssel", d["fehler"] if "fehler" in d else json.dumps(d, ensure_ascii=False))
@@ -1112,7 +1112,7 @@ class ZugangPruefbericht16(Basis):
         self.schreibe({"benutzername": "a@example.invalid", "app_kennwort": self.KENNWORT})
         k.zugang_laden()
         p = k.ZUGANG
-        p.write_text(p.read_text().replace('{', '{"format": 99,', 1))
+        p.write_text(p.read_text(encoding="utf-8").replace('{', '{"format": 99,', 1), encoding="utf-8")
         with self.assertRaises(k.Fehler):
             k.zugang_laden()
 
@@ -1120,9 +1120,9 @@ class ZugangPruefbericht16(Basis):
         self.schreibe({"benutzername": "a@example.invalid", "app_kennwort": self.KENNWORT})
         k.zugang_laden()
         p = k.ZUGANG
-        daten = json.loads(p.read_text())
+        daten = json.loads(p.read_text(encoding="utf-8"))
         daten["konto"] = daten.pop("benutzername")
-        p.write_text(json.dumps(daten))
+        p.write_text(json.dumps(daten), encoding="utf-8")
         with self.assertRaises(k.Fehler):
             k.zugang_laden()
 
@@ -1130,19 +1130,19 @@ class ZugangPruefbericht16(Basis):
         self.schreibe({"benutzername": "a@example.invalid", "app_kennwort": self.KENNWORT})
         k.zugang_laden()
         p = k.ZUGANG
-        daten = json.loads(p.read_text())
+        daten = json.loads(p.read_text(encoding="utf-8"))
         v = daten["app_kennwort_verschluesselt"]
         # Andere Schreibweise mit unverändertem dekodiertem letztem Byte.
         nonce = v["nonce"]
         v["nonce"] = nonce[:-3] + dict(zip("AQgw", "BRhx"))[nonce[-3]] + "=="
-        p.write_text(json.dumps(daten))
+        p.write_text(json.dumps(daten), encoding="utf-8")
         with self.assertRaises(k.Fehler):
             k.zugang_laden()
 
     def test_upload_mit_vielen_trennzeichen_in_adresse(self):
         pw = "abc-def-ghi-jk--"
         p = self.tmp / "eingabe.json"
-        p.write_text(json.dumps({"apple_id": pw + "@example.invalid", "app_kennwort": pw}))
+        p.write_text(json.dumps({"apple_id": pw + "@example.invalid", "app_kennwort": pw}), encoding="utf-8")
         self.assertEqual(self.lauf("zugang", "--einlesen", p)[0], 1)
 
     def test_upload_ist_zugangsdatei(self):
@@ -1164,7 +1164,7 @@ class ZugangPruefbericht16(Basis):
     NEU = "qrst-uvwx-yzab-cdef"
 
     def schreibe(self, d):
-        k.ZUGANG.write_text(json.dumps(d))
+        k.ZUGANG.write_text(json.dumps(d), encoding="utf-8")
         k.ZUGANG.chmod(0o600)
 
     def test_symlinktes_zustand_wird_abgelehnt(self):
@@ -1172,11 +1172,11 @@ class ZugangPruefbericht16(Basis):
         link.symlink_to(self.zustand, target_is_directory=True)
         with mock.patch.object(k, "ZUGANG", link / "zugang.json"), self.assertRaises(k.Fehler):
             k.zugang_laden()
-        self.assertIn(self.KENNWORT, k.ZUGANG.read_text())   # nichts umgestellt
+        self.assertIn(self.KENNWORT, k.ZUGANG.read_text(encoding="utf-8"))   # nichts umgestellt
 
     def test_format2_nur_genau_wie_geschrieben(self):
         k.zugang_laden()
-        gut = json.loads(k.ZUGANG.read_text())
+        gut = json.loads(k.ZUGANG.read_text(encoding="utf-8"))
         faelle = {
             "Klartext statt verschlüsselt": {"format": 2, "benutzername": gut["benutzername"], "app_kennwort": self.NEU},
             "Klartext daneben": {**gut, "app_kennwort": self.NEU},
@@ -1188,7 +1188,7 @@ class ZugangPruefbericht16(Basis):
                 self.schreibe(d)
                 with self.assertRaises(k.Fehler):
                     k.zugang_laden()
-                self.assertEqual(json.loads(k.ZUGANG.read_text()), d)
+                self.assertEqual(json.loads(k.ZUGANG.read_text(encoding="utf-8")), d)
 
     def test_passwort_wird_auf_apple_format_geprueft(self):
         self.schreibe({"benutzername": "konto@example.invalid", "app_kennwort": "a" * 65})
@@ -1200,16 +1200,16 @@ class ZugangPruefbericht16(Basis):
         with self.assertRaises(k.Fehler) as ctx:
             k.zugang_laden()
         self.assertNotIn(self.KENNWORT, str(ctx.exception))
-        self.assertNotIn(self.KENNWORT, k.ZUGANG.read_text())   # Passwort ist trotzdem nicht mehr im Klartext
+        self.assertNotIn(self.KENNWORT, k.ZUGANG.read_text(encoding="utf-8"))   # Passwort ist trotzdem nicht mehr im Klartext
 
     def test_upload_prueft_adresse_gegen_alle_passwoerter(self):
         q = self.tmp / "upload.json"
         q.write_text(json.dumps({"apple_id": self.KENNWORT + "@example.invalid", "app_kennwort": self.KENNWORT,
-                                 "app_kennwort_mail": self.NEU, "app_kennwort_kalender": self.NEU}))
-        vorher = k.ZUGANG.read_text()
+                                 "app_kennwort_mail": self.NEU, "app_kennwort_kalender": self.NEU}), encoding="utf-8")
+        vorher = k.ZUGANG.read_text(encoding="utf-8")
         with self.assertRaises(k.Fehler):
             k._zugang_einlesen(q)
-        self.assertEqual(k.ZUGANG.read_text(), vorher)
+        self.assertEqual(k.ZUGANG.read_text(encoding="utf-8"), vorher)
 
     def test_schluessel_nie_im_ordner_der_zugangsdaten(self):
         # Fehlkonfiguration: Schlüsselpfad zeigt auf die (noch fehlende) Kalender-Zugangsdatei.
@@ -1218,7 +1218,7 @@ class ZugangPruefbericht16(Basis):
         k.ZUGANG.write_bytes(schluessel)
         k.ZUGANG.chmod(0o600)
         q = self.tmp / "upload.json"
-        q.write_text(json.dumps({"apple_id": "a@example.invalid", "app_kennwort": self.NEU}))
+        q.write_text(json.dumps({"apple_id": "a@example.invalid", "app_kennwort": self.NEU}), encoding="utf-8")
         with mock.patch.dict(os.environ, {"ICLOUD_MUSE_SCHLUESSEL": str(k.ZUGANG)}):
             with self.assertRaises(k.Fehler):
                 k._zugang_einlesen(q)
@@ -1227,7 +1227,7 @@ class ZugangPruefbericht16(Basis):
     def test_umstellung_ueberschreibt_keinen_neueren_import(self):
         echt = k._zugang_sperre
         q = self.tmp / "upload.json"
-        q.write_text(json.dumps({"apple_id": "konto@example.invalid", "app_kennwort": self.NEU}))
+        q.write_text(json.dumps({"apple_id": "konto@example.invalid", "app_kennwort": self.NEU}), encoding="utf-8")
 
         @contextlib.contextmanager
         def import_dazwischen(ordner):

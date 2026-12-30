@@ -427,7 +427,7 @@ def _raeume_tmp_auf(zustand):
 
 @contextlib.contextmanager
 def sperre(zustand):
-    with os.fdopen(os.open(zustand / "lauf.sperre", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a") as f:
+    with os.fdopen(os.open(zustand / "lauf.sperre", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a", encoding="utf-8") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -6523,7 +6523,7 @@ def vorab():
                                 or len(echt["dkim_eintraege"]) != (2 if relay else 1)))):
                 print(f"GESTOPPT: Headervergleich fehlgeschlagen ({name}).", file=sys.stderr)
                 return 1
-        print(f"{VERSION} · Headervergleich {len(faelle)}/{len(faelle)} OK (offline)")
+        print(f"{VERSION} - Headervergleich {len(faelle)}/{len(faelle)} OK (offline)")
         return 0
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
         print("GESTOPPT: Header-Fixtures fehlen, sind verändert oder nicht lesbar.", file=sys.stderr)

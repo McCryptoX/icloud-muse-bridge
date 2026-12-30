@@ -19,7 +19,7 @@ jobs:
           python-version: "3.12"
       - run: python -B icloud_mail.py --version
       - run: python -B icloud_mail.py --vorab
-      - run: python -B -m unittest -q
+      - run: python -B -X warn_default_encoding -W error::EncodingWarning -m unittest -q
 
   kalender:
     runs-on: ubuntu-24.04
@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -B -W error::SyntaxWarning icloud_kalender.py --version
-      - run: python -B -m unittest -q
+      - run: python -B -X warn_default_encoding -W error::EncodingWarning -m unittest -q
 
   update:
     runs-on: ubuntu-24.04
@@ -57,7 +57,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -B -W error::SyntaxWarning muse_update.py --version
-      - run: python -B -m unittest -q
+      - run: python -B -X warn_default_encoding -W error::EncodingWarning -m unittest -q
 
   paket:
     runs-on: ubuntu-24.04

@@ -350,13 +350,13 @@ class MailTestBasis(unittest.TestCase):
         return rc
 
     def liste(self):
-        return json.loads((self.z / "Pruefliste.json").read_text())["eintraege"]
+        return json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))["eintraege"]
 
     def entscheide(self, *paare):
         (self.z / "e.json").write_text(json.dumps([
             {"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": w, "art": a, "grund": "Test"}
             for e, w, a in paare
-        ]))
+        ]), encoding="utf-8")
         return self.lauf("entscheiden", "--datei", self.z / "e.json")
 
     def freigabe_id(self):
@@ -373,7 +373,7 @@ class Test(MailTestBasis):
         eintrag = {"instanz_id": self.liste()[0]["instanz_id"], "entscheidung": "aussortieren",
                    "art": "werbung", "grund": "Test"}
         p = self.z / "antwort.json"
-        p.write_text(json.dumps([eintrag]).replace("{", '{"entscheidung":"behalten",', 1))
+        p.write_text(json.dumps([eintrag]).replace("{", '{"entscheidung":"behalten",', 1), encoding="utf-8")
         self.assertEqual(self.lauf("entscheiden", "--datei", p), 1)
         self.assertFalse(m.lade(self.z / "Verlauf.json", {}))
 
@@ -392,13 +392,13 @@ class Test(MailTestBasis):
         # Prüfbericht 15: dieselbe Entscheidungsdatei zweimal einlesen.
         datei, p = self._arbeitskopie()
         self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 0, self.aus)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
-        lern = json.loads((self.z / "Lernregeln.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
+        lern = json.loads((self.z / "Lernregeln.json").read_text(encoding="utf-8"))
         self.assertEqual(next(iter(verlauf.values()))["anhaenge_status"], "fertig")
         self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "e.json"), 0, self.aus)
         self.assertIn("schon genauso entschieden", self.aus)
-        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text()), verlauf)
-        self.assertEqual(json.loads((self.z / "Lernregeln.json").read_text()), lern)
+        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")), verlauf)
+        self.assertEqual(json.loads((self.z / "Lernregeln.json").read_text(encoding="utf-8")), lern)
 
     def test_entscheiden_laesst_abgeschlossene_und_fertige_staende(self):
         # Prüfbericht Release 5, B3.
@@ -406,18 +406,18 @@ class Test(MailTestBasis):
         self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 0, self.aus)
         e = self.liste()[0]
         self.assertEqual(self.entscheide((e, "behalten", "vertrag")), 0, self.aus)
-        v = next(iter(json.loads((self.z / "Verlauf.json").read_text()).values()))
+        v = next(iter(json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).values()))
         self.assertEqual((v["art"], v["anhaenge_status"]), ("vertrag", "fertig"))
         self.assertTrue(v["anhaenge"])
         # Verschobene Mail: dieselbe Entscheidung aus einer alten Prüfliste setzt nichts zurück.
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         k = next(iter(verlauf))
         verlauf[k].update(entscheidung="aussortieren", art="werbung", status="verschoben",
                           ziel_ordner="Gefiltert", ziel_uid=99)
         m.schreibe(self.z / "Verlauf.json", verlauf)
         self.assertEqual(self.entscheide((e, "aussortieren", "werbung")), 1, self.aus)
         self.assertIn("bereits abgeschlossen (verschoben)", self.aus)
-        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text()), verlauf)
+        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")), verlauf)
 
     def test_entscheiden_behandelt_eintrag_eines_anderen_kontos_nicht_als_eigenen(self):
         # Prüfbericht Release 5, B2.
@@ -429,18 +429,18 @@ class Test(MailTestBasis):
             e = self.liste()[0]
             self.assertEqual(self.entscheide((e, "behalten", "rechnung")), 0, self.aus)
             self.assertNotIn("schon genauso entschieden", self.aus)
-            v = json.loads((self.z / "Verlauf.json").read_text())[e["instanz_id"]]
+            v = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))[e["instanz_id"]]
             self.assertEqual(v["konto_hash"], m._konto_hash())
         # Ein offener Transfer des anderen Kontos wird nie überschrieben.
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         verlauf[e["instanz_id"]]["transfer"] = {"phase": "vor_move"}
         m.schreibe(self.z / "Verlauf.json", verlauf)
         # Prüfbericht Release 6, M14: Prüfliste des aktiven Kontos, damit die Transfersperre greift.
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(self.entscheide((e, "behalten", "vertrag")), 1, self.aus)
         self.assertIn("Transfer ungeklärt", self.aus)
-        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text()), verlauf)
+        self.assertEqual(json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")), verlauf)
 
     def test_journalfehler_behaelt_arbeitskopie(self):
         datei, p = self._arbeitskopie()
@@ -452,7 +452,7 @@ class Test(MailTestBasis):
 
     def test_doppelte_felder_im_beleg_keine_loeschung(self):
         datei, p = self._arbeitskopie()
-        p.write_text(p.read_text().replace("{", '{"status":"unklar",', 1))
+        p.write_text(p.read_text(encoding="utf-8").replace("{", '{"status":"unklar",', 1), encoding="utf-8")
         self.assertEqual(self.lauf("anhang-fertig", "--datei", p), 1)
         self.assertTrue(datei.exists())
 
@@ -484,7 +484,7 @@ class Test(MailTestBasis):
     def test_03_passwortdatei_braucht_600(self):
         self.start()
         p = self.z / "zugang.json"
-        p.write_text(json.dumps({"icloud_app_passwort": PW}))
+        p.write_text(json.dumps({"icloud_app_passwort": PW}), encoding="utf-8")
         with mock.patch.dict(os.environ, {"ICLOUD_APP_PASSWORT": ""}):
             p.chmod(0o644); self.assertEqual(self.lauf("verbindung"), 1)
             p.chmod(0o600); self.assertEqual(self.lauf("verbindung"), 0)
@@ -565,7 +565,7 @@ class Test(MailTestBasis):
                 self.assertIn("Suche fehlgeschlagen", self.aus)
                 self.assertNotIn("Wegen markierter", self.aus)
                 self.assertFalse(self.s.ordner["Gefiltert"]["mails"])
-                v = next(iter(json.loads((self.z / "Verlauf.json").read_text()).values()))
+                v = next(iter(json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).values()))
                 self.assertEqual(v["status"], "offen")
                 self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
                 self.assertEqual(len(self.s.ordner["Gefiltert"]["mails"]), 1)
@@ -613,7 +613,7 @@ class Test(MailTestBasis):
 
     def test_11_altbestand_wird_nicht_neu_gemeldet(self):
         self.start(); roh = mail("A <a@x.test>", "alt"); self.s.neu("INBOX", roh)
-        (self.z / "Altbestand.json").write_text(json.dumps({"sha256": [m.sha(roh)]}))
+        (self.z / "Altbestand.json").write_text(json.dumps({"sha256": [m.sha(roh)]}), encoding="utf-8")
         self.lauf("pruefen"); self.assertEqual(self.liste(), [])
 
     def test_12_suchen_mit_umlaut(self):
@@ -639,10 +639,10 @@ class Test(MailTestBasis):
                 self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 2, "--ausfuehren", "--freigabe", fid), 1)
                 self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 3, "--ausfuehren", "--freigabe", fid), 1)
                 self.assertEqual(post.call_count, 1)
-            e = json.loads((self.z / "Abmeldungen.json").read_text())["eintraege"]
+            e = json.loads((self.z / "Abmeldungen.json").read_text(encoding="utf-8"))["eintraege"]
             self.assertEqual((len(e), e[0]["status"], e[0]["versandende_bestaetigt"]), (1, "angenommen", False))
             e[0]["status"] = "ausgenommen"
-            (self.z / "Abmeldungen.json").write_text(json.dumps({"eintraege": e}))
+            (self.z / "Abmeldungen.json").write_text(json.dumps({"eintraege": e}), encoding="utf-8")
             self.assertEqual(self.lauf("abmelden", "--ordner", "INBOX", "--uid", 1), 1)
             self.assertIn("ausgenommen", self.aus)
 
@@ -659,7 +659,7 @@ class Test(MailTestBasis):
         (self.z / "n.json").write_text(json.dumps([
             e("Spaet", "spaet.test"), e("Frueh", "frueh.test"), e("Ruhig", "ruhig.test"), e("Laden", "demo-laden.test"),
             e("Offen", "offen.test", "offen"), e("Konto", "spotify.com"), e("Beleg", "beleg.test"),
-        ]))
+        ]), encoding="utf-8")
         self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "n.json"), 0)
         U = "List-Unsubscribe: <https://x.test/u>\r\n"
         def dt_vor(tage): return dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=tage)
@@ -676,7 +676,7 @@ class Test(MailTestBasis):
                        (l["Anmeldung"], "behalten", "konto"), (l["Ihre Bestellung"], "behalten", "bestellung"))
         self.lauf("verschieben", "--ausfuehren")
         self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
-        b = {x["name"]: x for x in json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"]}
+        b = {x["name"]: x for x in json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))["eintraege"]}
         self.assertEqual({k: v["stand"] for k, v in b.items()}, {
             "Spaet": "TROTZ ABMELDUNG WERBUNG",
             "Frueh": "Nachzügler innerhalb 14 Tagen",
@@ -737,7 +737,7 @@ class Test(MailTestBasis):
         e = json.loads(self.aus.split("\nHinweis")[0])[0]
         self.assertEqual(Path(e["datei"]).read_bytes(), b"%PDF-1.4")
         def fertig(**k):
-            (self.z / "f.json").write_text(json.dumps([{"sha256": e["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/x.pdf", "size": 8, "content_hash": e["content_hash"], "dropbox_id": "id:abc123", **k}]))
+            (self.z / "f.json").write_text(json.dumps([{"sha256": e["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/x.pdf", "size": 8, "content_hash": e["content_hash"], "dropbox_id": "id:abc123", **k}]), encoding="utf-8")
             return self.lauf("anhang-fertig", "--datei", self.z / "f.json")
         self.assertEqual(fertig(content_hash="0" * 64), 1); self.assertEqual(fertig(size=9), 1); self.assertEqual(fertig(status="nicht_noetig"), 1)
         self.assertTrue(Path(e["datei"]).exists())
@@ -749,7 +749,7 @@ class Test(MailTestBasis):
     def test_21_anhang_liegt_schon_in_dropbox(self):
         self.start(); self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung", anhang="R.pdf"))
         self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
-        (self.z / "b.json").write_text(json.dumps({"has_more": False, "entries": [{"path_display": "/Alt/R.pdf", "size": 8, "content_hash": m.content_hash(b"%PDF-1.4")}, {".tag": "folder", "path_display": "/Ordner"}]}))
+        (self.z / "b.json").write_text(json.dumps({"has_more": False, "entries": [{"path_display": "/Alt/R.pdf", "size": 8, "content_hash": m.content_hash(b"%PDF-1.4")}, {".tag": "folder", "path_display": "/Ordner"}]}), encoding="utf-8")
         self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self.z / "b.json")
         self.assertIn("/Alt/R.pdf", self.aus); self.assertNotIn('"datei"', self.aus)
         self.lauf("anhaenge-offen"); self.assertIn("0 Mails", self.aus)
@@ -893,7 +893,7 @@ class Test(MailTestBasis):
         self.assertNotIn("482910", self.aus)
         self.assertNotIn("991234", self.aus)
         self.assertNotIn("SECRET12345", self.aus)
-        pr = (self.z / "Pruefliste.json").read_text()
+        pr = (self.z / "Pruefliste.json").read_text(encoding="utf-8")
         self.assertNotIn("482910", pr)
         self.assertNotIn("991234", pr)
         self.assertNotIn("SECRET12345", pr)
@@ -906,21 +906,21 @@ class Test(MailTestBasis):
         self.lauf("pruefen"); self.entscheide(*[(e, "behalten", "rechnung") for e in self.liste()])
         # Symlink im Zielordner wird abgelehnt
         anh = self.z / "anhaenge"; anh.mkdir()
-        target = self.z / "fremd.txt"; target.write_text("UNVERAENDERT")
+        target = self.z / "fremd.txt"; target.write_text("UNVERAENDERT", encoding="utf-8")
         h2 = m.sha(b"%PDF-1.4")
         (anh / h2[:16]).mkdir()
         (anh / h2[:16] / "evil.pdf").symlink_to(target)
         # Symlink im Zielordner muss abgelehnt werden und target bleibt unberührt
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
         self.assertIn("Symlink", self.aus)
-        self.assertEqual(target.read_text(), "UNVERAENDERT")
+        self.assertEqual(target.read_text(encoding="utf-8"), "UNVERAENDERT")
         (anh / h2[:16] / "evil.pdf").unlink()
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0)
         # Fremddatei im Arbeitsunterordner bleibt bei anhang-fertig erhalten
         e = json.loads(self.aus.split("\nHinweis")[0])[0]
         fremd_im_dir = Path(e["datei"]).parent / "fremd_behalten.txt"
-        fremd_im_dir.write_text("BLEIBT")
-        (self.z / "f.json").write_text(json.dumps([{"sha256": e["sha256"], "status": "nicht_noetig", "grund": "Test"}]))
+        fremd_im_dir.write_text("BLEIBT", encoding="utf-8")
+        (self.z / "f.json").write_text(json.dumps([{"sha256": e["sha256"], "status": "nicht_noetig", "grund": "Test"}]), encoding="utf-8")
         self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f.json"), 0)
         self.assertTrue(fremd_im_dir.exists())
         self.assertFalse(Path(e["datei"]).exists())
@@ -989,7 +989,7 @@ class Test(MailTestBasis):
                 self.s.ordner["INBOX"]["mails"].clear()
                 self.s.neu("Gefiltert", roh)
                 self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
-                v, = json.loads((self.z / "Verlauf.json").read_text()).values()
+                v, = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).values()
                 self.assertEqual((v["status"], v["ziel_ordner"], v["ziel_uid"]), ("verschoben", "Gefiltert", 1 + alte_kopie))
                 self.assertNotIn("move_versucht", v)
                 self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), 1)
@@ -1001,7 +1001,7 @@ class Test(MailTestBasis):
             self.assertEqual(self.lauf("verschieben", "--ausfuehren"), code, self.aus)
         self.s.ordner["INBOX"]["mails"].clear()  # vom Nutzer gelöscht
         self.lauf("verschieben", "--ausfuehren")
-        v, = json.loads((self.z / "Verlauf.json").read_text()).values()
+        v, = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).values()
         self.assertEqual(v["status"], "uebersprungen")
         self.assertNotIn("ziel_uid", v)
 
@@ -1014,7 +1014,7 @@ class Test(MailTestBasis):
         return self.aus
 
     def verlauf_eins(self):
-        v, = json.loads((self.z / "Verlauf.json").read_text()).items()
+        v, = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).items()
         return v
 
     def test_klaeren_ohne_offenen_vorgang(self):
@@ -1134,7 +1134,7 @@ class Test(MailTestBasis):
                         v = self.verlauf_eins()[1]
                         self.assertEqual((v["status"], v["ordner"], v["uid"], v["entscheidung"]),
                                          ("gerettet" if aktion == "retten" else "zurueckgeholt", "INBOX", 2, "behalten"))
-                        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+                        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
                     else:
                         self.assertEqual(self.lauf(aktion, "--uid", 1), 0, self.aus)
                         self.assertEqual(self.lauf(aktion, "--uid", 1, "--ausfuehren", "--freigabe", self.freigabe_id()), 0, self.aus)
@@ -1171,9 +1171,9 @@ class Test(MailTestBasis):
                         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
                         self.assertEqual([e["betreff"] for e in self.liste()], ["Bleibt da"])
                     self.assertIn("verspätet", self.aus)
-                    v, = (v for v in json.loads((self.z / "Verlauf.json").read_text()).values() if v.get("betreff") == "Wichtig")
+                    v, = (v for v in json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).values() if v.get("betreff") == "Wichtig")
                     self.assertEqual((v["status"], v["ordner"], v["uid"], v["entscheidung"]), (status, "INBOX", 2, "behalten"))
-                    self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+                    self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
                     self.assertEqual(sum(b.startswith("UID MOVE") for b in self.s.befehle), 1)
 
     def test_verspaetete_rettung_nur_mit_beleg_und_frist(self):
@@ -1189,7 +1189,7 @@ class Test(MailTestBasis):
         self.assertNotIn("verspätet", self.aus)
         del self.s.ordner["INBOX"]["mails"][doppelt[1]]
         # Nach sieben Tagen wird nicht mehr nachgesehen.
-        reg = json.loads((self.z / "Freigaben.json").read_text())
+        reg = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))
         for f in reg.values():
             f["move_versucht"]["zeit_utc"] = "2020-01-01T00:00:00+00:00"
         m.schreibe(self.z / "Freigaben.json", reg)
@@ -1247,13 +1247,13 @@ class Test(MailTestBasis):
                 fid = self.freigabe_id()
                 self.s.abbruch_bei = "move_nach"
                 self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid)
-                reg = json.loads((self.z / "Freigaben.json").read_text())
+                reg = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))
                 del reg[fid]["ziel_stand_uid"], reg[fid]["ziel_stand_val"]  # Abbruch unter Release 12
                 m.schreibe(self.z / "Freigaben.json", reg)
                 self.klaeren(1)
                 self.assertIn("widerspricht", self.klaeren(1, "--vorgang", fid, "--als", "nicht_bewegt"))
                 self.klaeren(0, "--vorgang", fid, "--als", als)
-                self.assertEqual((json.loads((self.z / "Freigaben.json").read_text()).get(fid) or {}).get("status"), status)
+                self.assertEqual((json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")).get(fid) or {}).get("status"), status)
                 self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
 
     def test_f11_bytegleiche_mails_und_gemischtes_fetch(self):
@@ -1301,7 +1301,7 @@ class Test(MailTestBasis):
             {"name": "UKShop", "domains": ["ukshop.co.uk"], "alias_domains": ["mail.ukbrand.test"],
              "list_ids": ["nl.ukshop.co.uk"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"},
             {"name": "Anbieter", "domains": ["anbieter.test"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"},
-        ]))
+        ]), encoding="utf-8")
         self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "a.json"), 0)
         # Fremder co.uk-Shop darf NICHT zugeordnet werden
         self.s.neu("INBOX", mail("Fremd <news@fremd.co.uk>", "UK Werbung", 2))
@@ -1315,7 +1315,7 @@ class Test(MailTestBasis):
         self.lauf("pruefen"); l = {x["betreff"]: x for x in self.liste()}
         self.entscheide((l["Rechnung"], "behalten", "rechnung"), (l["Werbung danach"], "aussortieren", "werbung"))
         self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
-        b = {x["name"]: x for x in json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"]}
+        b = {x["name"]: x for x in json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))["eintraege"]}
         self.assertEqual(b["UKShop"]["stand"], "neue Mail, noch zu prüfen")
         self.assertEqual(b["Anbieter"]["stand"], "TROTZ ABMELDUNG WERBUNG")
         # Rechnung mit gleicher Message-ID darf nicht als Werbung im Bericht stehen, aber sub.anbieter.test schon als zu_pruefen
@@ -1332,7 +1332,7 @@ class Test(MailTestBasis):
         (self.z / "a.json").write_text(json.dumps([
             {"name": "SpaetBerlin", "domains": ["berlin.test"], "datum": ab_datum.isoformat(),
              "status": "abgemeldet", "weg": "t", "beleg": "t"},
-        ]))
+        ]), encoding="utf-8")
         self.lauf("abmeldung-eintragen", "--datei", self.z / "a.json")
         # 15.12.2026 23:20 UTC == 16.12.2026 00:20 Europe/Berlin -> 15 Tage nach 01.12.2026!
         utc_ts = dt.datetime(2026, 12, 15, 23, 20, tzinfo=dt.timezone.utc)
@@ -1340,7 +1340,7 @@ class Test(MailTestBasis):
         self.s.neu("INBOX", raw_m, internaldate=utc_ts)
         self.lauf("pruefen"); self.entscheide((self.liste()[0], "aussortieren", "werbung"))
         self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
-        rep = json.loads((self.z / "Abmeldebericht.json").read_text())
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))
         self.assertIn("Deleted Messages", rep["fehlende_ordner"])
         self.assertEqual(rep["eintraege"][0]["stand"], "TROTZ ABMELDUNG WERBUNG")
         self.assertEqual(rep["eintraege"][0]["mails"][0]["tage_danach"], 15)
@@ -1388,7 +1388,7 @@ class Test(MailTestBasis):
         self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
         self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
         self.assertFalse(self.s.ordner["Gefiltert"]["mails"])
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertFalse([v for v in verlauf.values() if v.get("status") == "offen"])
 
     def test_korrigieren_mit_sha256_bindet_an_die_gepruefte_mail(self):
@@ -1446,24 +1446,24 @@ class Test(MailTestBasis):
         self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung", anhang="R.pdf"))
         self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
         # has_more=true wird abgelehnt
-        (self.z / "b_more.json").write_text(json.dumps({"has_more": True, "entries": []}))
+        (self.z / "b_more.json").write_text(json.dumps({"has_more": True, "entries": []}), encoding="utf-8")
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self.z / "b_more.json"), 1)
         # falscher size trotz gleichem hash zählt nicht als vorhanden
         (self.z / "b_wrong_size.json").write_text(json.dumps({"has_more": False, "entries": [
             {"path_display": "/R.pdf", "size": 999, "content_hash": m.content_hash(b"%PDF-1.4")}
-        ]}))
+        ]}), encoding="utf-8")
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self.z / "b_wrong_size.json"), 0)
         erg = json.loads(self.aus.split("\nHinweis")[0])
         self.assertEqual(erg[0]["status"], "offen")
         # anhang-fertig ohne dropbox_id/rev und in verbotenem Ordner abgelehnt
-        (self.z / "f_no_id.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"]}]))
+        (self.z / "f_no_id.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"]}]), encoding="utf-8")
         self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f_no_id.json"), 1)
-        (self.z / "f_forbid.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/Privat & Haus/Zugangsdaten/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"], "dropbox_id": "id:1"}]))
+        (self.z / "f_forbid.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/Privat & Haus/Zugangsdaten/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"], "dropbox_id": "id:1"}]), encoding="utf-8")
         self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f_forbid.json"), 1)
         # Korrekt ablegen, dann mit leerem vollständigen Bestand prüfen -> alter Ablagestatus wird wieder offen
-        (self.z / "f_ok.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"], "dropbox_id": "id:1"}]))
+        (self.z / "f_ok.json").write_text(json.dumps([{"sha256": erg[0]["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/R.pdf", "size": 8, "content_hash": erg[0]["content_hash"], "dropbox_id": "id:1"}]), encoding="utf-8")
         self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f_ok.json"), 0)
-        (self.z / "b_empty.json").write_text(json.dumps({"has_more": False, "entries": []}))
+        (self.z / "b_empty.json").write_text(json.dumps({"has_more": False, "entries": []}), encoding="utf-8")
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1, "--bestand", self.z / "b_empty.json"), 0)
         erg2 = json.loads(self.aus.split("\nHinweis")[0])
         self.assertEqual(erg2[0]["status"], "offen")
@@ -1479,7 +1479,7 @@ class Test(MailTestBasis):
         # korrigieren dreht Entscheidung auf behalten und protokolliert Lernregel
         self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 1, "--sha256", self.liste()[0]["sha256"],
                                    "--entscheidung", "behalten", "--art", "rechnung", "--grund", "War doch eine Rechnung"), 0, self.aus)
-        lern = json.loads((self.z / "Lernregeln.json").read_text())["shop.test"]
+        lern = json.loads((self.z / "Lernregeln.json").read_text(encoding="utf-8"))["shop.test"]
         self.assertEqual(lern["behalten"], 1)
         self.assertEqual(lern["aussortieren"], 0)
         self.assertEqual(len(lern["korrekturen"]), 1)
@@ -1539,7 +1539,7 @@ class Test(MailTestBasis):
         self.lauf("pruefen")
         (self.z / "e.json").write_text(json.dumps([
             {"instanz_id": e1["instanz_id"], "sha256": e1["sha256"], "entscheidung": "aussortieren", "art": "werbung", "grund": "Alt"},
-        ]))
+        ]), encoding="utf-8")
         self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "e.json"), 1, self.aus)
         self.assertIn("instanz_id steht nicht in der Prüfliste", self.aus)
 
@@ -1548,7 +1548,7 @@ class Test(MailTestBasis):
         (self.z / "dup.json").write_text(json.dumps([
             {"instanz_id": e2["instanz_id"], "sha256": e2["sha256"], "entscheidung": "behalten", "art": "vorgang", "grund": "Erst"},
             {"instanz_id": e2["instanz_id"], "sha256": e2["sha256"], "entscheidung": "aussortieren", "art": "werbung", "grund": "Dann"},
-        ]))
+        ]), encoding="utf-8")
         self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "dup.json"), 1, self.aus)
         self.assertIn("doppelte", self.aus)
 
@@ -1562,7 +1562,7 @@ class Test(MailTestBasis):
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0)
         e1 = json.loads(self.aus.split("\nHinweis")[0])[0]
         Path(e1["datei"]).write_bytes(b"FREMDE DATEI")
-        (self.z / "f1.json").write_text(json.dumps([{"sha256": e1["sha256"], "status": "nicht_noetig", "grund": "Test"}]))
+        (self.z / "f1.json").write_text(json.dumps([{"sha256": e1["sha256"], "status": "nicht_noetig", "grund": "Test"}]), encoding="utf-8")
         self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f1.json"), 1, self.aus)
         self.assertIn("verändert", self.aus)
         self.assertEqual(Path(e1["datei"]).read_bytes(), b"FREMDE DATEI")
@@ -1575,7 +1575,7 @@ class Test(MailTestBasis):
         (opfer_dir / p2.name).write_bytes(b"%PDF-1.4")
         p2.unlink(); sub_dir.rmdir()
         sub_dir.symlink_to(opfer_dir)
-        (self.z / "f2.json").write_text(json.dumps([{"sha256": e2["sha256"], "status": "nicht_noetig", "grund": "Test"}]))
+        (self.z / "f2.json").write_text(json.dumps([{"sha256": e2["sha256"], "status": "nicht_noetig", "grund": "Test"}]), encoding="utf-8")
         self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f2.json"), 1, self.aus)
         self.assertTrue((opfer_dir / p2.name).exists())
 
@@ -1665,7 +1665,7 @@ class Test(MailTestBasis):
         ab = (HEUTE - dt.timedelta(days=20)).isoformat()
         (self.z / "ab.json").write_text(json.dumps([
             {"name": "Shop", "domains": ["shop.test"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"}
-        ]))
+        ]), encoding="utf-8")
         self.lauf("abmeldung-eintragen", "--datei", self.z / "ab.json")
         self.s.neu("INBOX", mail("Shop <rechnung@shop.test>", "Alte Rechnung", 5, mid="shared-mid"))
         self.s.neu("INBOX", mail("Shop <news@shop.test>", "Neue Werbung", 1, mid="shared-mid"))
@@ -1674,7 +1674,7 @@ class Test(MailTestBasis):
         re_e = [x for x in self.liste() if x["betreff"] == "Alte Rechnung"][0]
         self.entscheide((re_e, "behalten", "rechnung"))
         self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
-        rep = json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"][0]
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))["eintraege"][0]
         self.assertEqual(rep["stand"], "neue Mail, noch zu prüfen")
         self.assertEqual([x["betreff"] for x in rep["mails"]], ["Neue Werbung"])
 
@@ -1708,7 +1708,7 @@ class Test(MailTestBasis):
         self.s.neu("INBOX", mail("Auth <no@x.test>", "Ihr Bestätigungscode lautet: 123456. Vom 2026-12-16",
                                  text="Code: 1234-5678, Login-Code: ab12cd34 am 2026-12-16."))
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
-        pr = (self.z / "Pruefliste.json").read_text()
+        pr = (self.z / "Pruefliste.json").read_text(encoding="utf-8")
         for geheim in ("123456", "1234-5678", "5678", "ab12cd34"):
             self.assertNotIn(geheim, self.aus)
             self.assertNotIn(geheim, pr)
@@ -1765,9 +1765,9 @@ class Test(MailTestBasis):
         self.lauf("pruefen"); self.entscheide((self.liste()[0], "behalten", "rechnung"))
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 2), 0)
         e2 = json.loads(self.aus.split("\nHinweis")[0])[0]
-        (self.z / "f.json").write_text(json.dumps([{"sha256": e2["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/ok.pdf", "size": 8, "content_hash": e2["content_hash"], "dropbox_id": "id:1"}]))
+        (self.z / "f.json").write_text(json.dumps([{"sha256": e2["sha256"], "status": "abgelegt", "dropbox_pfad": "/Rechnungen/ok.pdf", "size": 8, "content_hash": e2["content_hash"], "dropbox_id": "id:1"}]), encoding="utf-8")
         self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "f.json"), 0)
-        (self.z / "leer.json").write_text(json.dumps({"has_more": False, "entries": []}))
+        (self.z / "leer.json").write_text(json.dumps({"has_more": False, "entries": []}), encoding="utf-8")
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 2, "--bestand", self.z / "leer.json"), 0)
         self.lauf("anhaenge-offen"); self.assertIn("Sauber", self.aus)
 
@@ -1786,13 +1786,13 @@ class Test(MailTestBasis):
         self.start()
         (self.z / "a.json").write_text(json.dumps([
             {"name": "Mitternacht", "domains": ["mitternacht.test"], "datum": "2026-12-16", "status": "abgemeldet", "weg": "t", "beleg": "t"}
-        ]))
+        ]), encoding="utf-8")
         self.lauf("abmeldung-eintragen", "--datei", self.z / "a.json")
         utc_ts = dt.datetime(2026, 12, 15, 23, 20, tzinfo=dt.timezone.utc)
         self.s.neu("INBOX", mail("M <n@mitternacht.test>", "Um 00:20 Berlin", extra="List-Unsubscribe: <https://x.test/u>\r\n"), internaldate=utc_ts)
         self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
         self.assertIn("SINCE 15-Dec-2026", " ".join(self.s.befehle))
-        rep = json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"][0]
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))["eintraege"][0]
         self.assertEqual(rep["stand"], "neue Mail, noch zu prüfen")
 
     def test_r2_38_mock_uid_expunge_braucht_deleted(self):
@@ -1812,14 +1812,14 @@ class Test(MailTestBasis):
         for fehler in ([], {}, {"entries": []}, {"has_more": False},
                        {"entries": [{"path_display": "/A.pdf", "size": 1, "content_hash": "zz"}], "has_more": False},
                        {"entries": [eintrag, dict(eintrag, size=9)], "has_more": False}):
-            f.write_text(json.dumps(fehler))
+            f.write_text(json.dumps(fehler), encoding="utf-8")
             with self.subTest(fehler=fehler), self.assertRaises(m.Stopp):
                 m._lade_bestand(f)
-        f.write_text(json.dumps({"has_more": False, "entries": [eintrag]}))
+        f.write_text(json.dumps({"has_more": False, "entries": [eintrag]}), encoding="utf-8")
         self.assertEqual(m._lade_bestand(f), {(m.content_hash(b"a"), 1): "/A.pdf"})
         # Patch 16.12. abends (Runde 5): Eintrag OHNE content_hash wird geladen
         # (Connector liefert keinen), landet aber nur in der Verdachtsliste.
-        f.write_text(json.dumps({"has_more": False, "entries": [{"path_display": "/A.pdf", "size": 1}]}))
+        f.write_text(json.dumps({"has_more": False, "entries": [{"path_display": "/A.pdf", "size": 1}]}), encoding="utf-8")
         b = m._lade_bestand(f)
         self.assertEqual(b, {})
         self.assertEqual(b.ohne_hash, ((1, "a.pdf", "/A.pdf"),))
@@ -2196,7 +2196,7 @@ class TestBestandOhneHash(MailTestBasis):
 
     def _bestand(self, eintraege):
         f = self.z / "b_hashlos.json"
-        f.write_text(json.dumps({"has_more": False, "entries": eintraege}))
+        f.write_text(json.dumps({"has_more": False, "entries": eintraege}), encoding="utf-8")
         return f
 
     def test_r5_hashlos_ohne_treffer_wird_bereitgelegt(self):
@@ -2251,7 +2251,7 @@ class TestBestandOhneHash(MailTestBasis):
                      dropbox_pfad="/Test/Abgelegt.pdf", content_hash=e["content_hash"])
         beleg.update(metadaten)
         datei = self.z / "beleg.json"
-        datei.write_text(json.dumps([beleg]))
+        datei.write_text(json.dumps([beleg]), encoding="utf-8")
         return self.lauf("anhang-fertig", "--datei", datei, *args)
 
     def test_r5_alle_kandidaten_und_identischer_hinter_fremdem(self):
@@ -2929,7 +2929,7 @@ class TestBestandsvertrag(unittest.TestCase):
         return r["request"], self.pages/r["seite"]
 
     def save(self, request, name, entries, more=False, **kw):
-        name.write_text(json.dumps({"request":request,"entries":entries,"has_more":more, **kw}))
+        name.write_text(json.dumps({"request":request,"entries":entries,"has_more":more, **kw}), encoding="utf-8")
 
     def test_seiten_und_unterordner_vor_zugriff_filtern(self):
         a, pa = self.request()
@@ -2946,7 +2946,7 @@ class TestBestandsvertrag(unittest.TestCase):
         self.assertEqual((c["folder"], c["folder_id"], c["cursor"]), (self.top+"/"+parent, parent, None))
         self.save(c, pc, [folder(parent+"/"+child), {self.spec.path:c["folder"]+"/b", "kind":"file", "size":4}])
         self.assertEqual(self.cli(*self.args), 0, self.stderr)
-        raw = json.loads(self.dest.read_text())
+        raw = json.loads(self.dest.read_text(encoding="utf-8"))
         self.assertEqual((raw["pages"], len(raw["entries"])), (3,3))
         self.assertIs(raw["has_more"], False)
         self.assertIsNone(raw["entries"][-1]["rev"])
@@ -2955,7 +2955,7 @@ class TestBestandsvertrag(unittest.TestCase):
         self.assertEqual(len(result.ohne_hash), 2)
         self.assertEqual(result.versionen[self.entry[self.spec.path]]["rev"], "r1")
         self.assertEqual(self.cli(*self.args), 1)
-        self.assertEqual(json.loads(self.dest.read_text()), raw)
+        self.assertEqual(json.loads(self.dest.read_text(encoding="utf-8")), raw)
 
     def test_keine_fremde_seite_keine_endlosschleife(self):
         a, pa = self.request()
@@ -2995,7 +2995,7 @@ class TestBestandsvertrag(unittest.TestCase):
         for other in ({"id":"b", path:self.top+"/A.txt"}, {path:self.top+"/b"}):
             self.save(a, pa, [self.entry, self.entry | other])
             self.assertEqual(self.cli(*self.args), 1)
-        pa.write_text('{"entries":[],"has_more":true,"has_more":false}')
+        pa.write_text('{"entries":[],"has_more":true,"has_more":false}', encoding="utf-8")
         self.assertEqual(self.cli(*self.args), 1)
         self.assertFalse(self.dest.exists())
 
@@ -3018,7 +3018,7 @@ class TestBestandsvertrag(unittest.TestCase):
         self.assertEqual(self.cli(*self.args), 0)
         self.before, self.after = self.root/"before.json", self.root/"after.json"
         for p in (self.before, self.after):
-            p.write_text(json.dumps(self.meta))
+            p.write_text(json.dumps(self.meta), encoding="utf-8")
         self.new = self.root/"new.json"
         self.check = ["bestand-hash", "--bestand", self.dest, "--ausgabe", self.new,
                       "--datei", self.data, "--vorher", self.before, "--nachher", self.after]
@@ -3045,11 +3045,11 @@ class TestBestandsvertrag(unittest.TestCase):
         self.setup_download()
         for change in ({"id":None}, {"id":"b"}, {"rev":"new"}, {"size":0}, {"content_hash":"0"*64},
                        {self.spec.path:self.top+"/other"}):
-            self.after.write_text(json.dumps(dict(self.meta, entry=self.entry | change)))
+            self.after.write_text(json.dumps(dict(self.meta, entry=self.entry | change)), encoding="utf-8")
             self.assertEqual(self.cli(*self.check), 1, change)
-        self.after.write_text(json.dumps(dict(self.meta, provider="other")))
+        self.after.write_text(json.dumps(dict(self.meta, provider="other")), encoding="utf-8")
         self.assertEqual(self.cli(*self.check), 1)
-        self.after.write_text(json.dumps(self.meta))
+        self.after.write_text(json.dumps(self.meta), encoding="utf-8")
         self.assertEqual(self.cli(*self.check[:-1], self.before), 1)
         self.data.write_bytes(b"other")
         self.assertEqual(self.cli(*self.check), 1)
@@ -3096,6 +3096,7 @@ class TestVorab(unittest.TestCase):
             self.assertEqual(m.main(["--vorab"]), 0)
             self.assertIn("6/6", out.getvalue())
             self.assertIn(m.VERSION, out.getvalue())
+            self.assertTrue(out.getvalue().isascii())  # Der Updater ruft das in jeder Umgebung auf.
 
     def test_vorab_fehlende_leere_oder_veraenderte_daten(self):
         with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stderr(io.StringIO()):
@@ -3156,13 +3157,13 @@ class TestVorab(unittest.TestCase):
                 "ICLOUD_APP_PASSWORT": "", "ICLOUD_ALLOW_PASSWORD_FILE": ""}):
             root = Path(td)
             p = root/"zugang.json"
-            p.write_text(json.dumps({"icloud_app_passwort": PW}))
+            p.write_text(json.dumps({"icloud_app_passwort": PW}), encoding="utf-8")
             p.chmod(0o600)
 
             self.assertEqual(m.passwort(root), PW)
             # Die Klartext-Datei ist dabei verschlüsselt ersetzt worden und bleibt lesbar.
-            self.assertNotIn(PW, p.read_text())
-            self.assertIn("app_kennwort_verschluesselt", p.read_text())
+            self.assertNotIn(PW, p.read_text(encoding="utf-8"))
+            self.assertIn("app_kennwort_verschluesselt", p.read_text(encoding="utf-8"))
             self.assertEqual(m.passwort(root), PW)
             alias = root/"alias"
             os.link(p, alias)
@@ -3536,7 +3537,7 @@ class TestMoveNachweis(MailTestBasis):
         self.bleibt_gesperrt()
         p.unlink()
         alias.rename(p)
-        p.write_text('{"append_uid": 30, ' + p.read_text()[1:])
+        p.write_text('{"append_uid": 30, ' + p.read_text(encoding="utf-8")[1:], encoding="utf-8")
         self.bleibt_gesperrt()
 
 
@@ -3841,7 +3842,7 @@ class TestUpdateBereit(unittest.TestCase):
 
     def test_laufsperre_wird_nicht_genommen(self):
         import fcntl
-        with open(self.z / "lauf.sperre", "a") as f:
+        with open(self.z / "lauf.sperre", "a", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             code, text = self.lauf()
         self.assertEqual(code, 0, text)
@@ -4094,7 +4095,7 @@ class TestAppleRelayAnhaenge(MailTestBasis):
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
         e = self.liste()[0]
         self.assertEqual(self.entscheide((e, "behalten", "rechnung")), 0, self.aus)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         return e, next(iter(verlauf.values()))
 
     def test_relay_anhaenge_fuer_beide_domains(self):
@@ -4112,7 +4113,7 @@ class TestAppleRelayAnhaenge(MailTestBasis):
                 self.assertEqual(self.lauf("anhaenge-offen"), 0, self.aus)
                 self.assertIn("1 Mails mit offenen Anhängen", self.aus)
                 # Keine Lernregel für die nicht belegte Absenderdomain
-                lern = json.loads((self.z / "Lernregeln.json").read_text()) if (self.z / "Lernregeln.json").exists() else {}
+                lern = json.loads((self.z / "Lernregeln.json").read_text(encoding="utf-8")) if (self.z / "Lernregeln.json").exists() else {}
                 self.assertEqual(lern, {})
                 self.doCleanups()
 
@@ -4142,17 +4143,17 @@ class TestAppleRelayAnhaenge(MailTestBasis):
         # Vor .21 entschiedene Relay-Mails stehen mit „gesperrt“ im Verlauf. Erneutes „behalten“ bewertet neu.
         self.behalten(self.roh("private.icloud.com"))
         pfad = self.z / "Verlauf.json"
-        verlauf = json.loads(pfad.read_text())
+        verlauf = json.loads(pfad.read_text(encoding="utf-8"))
         for v in verlauf.values():
             v["anhaenge_status"] = "gesperrt"
-        pfad.write_text(json.dumps(verlauf))
+        pfad.write_text(json.dumps(verlauf), encoding="utf-8")
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 1)
         self.assertEqual(self.lauf("korrigieren", "--ordner", "INBOX", "--uid", 1, "--entscheidung", "behalten",
                                    "--art", "rechnung", "--grund", "Anhang sichern",
                                    "--sha256", next(iter(verlauf.values()))["sha256"]), 0, self.aus)
-        self.assertEqual(next(iter(json.loads(pfad.read_text()).values()))["anhaenge_status"], "offen")
+        self.assertEqual(next(iter(json.loads(pfad.read_text(encoding="utf-8")).values()))["anhaenge_status"], "offen")
         self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", 1), 0, self.aus)
-        lern = json.loads((self.z / "Lernregeln.json").read_text()) if (self.z / "Lernregeln.json").exists() else {}
+        lern = json.loads((self.z / "Lernregeln.json").read_text(encoding="utf-8")) if (self.z / "Lernregeln.json").exists() else {}
         self.assertEqual(lern, {})
 
     def test_unbekannter_beleg_sperrt_anhaenge(self):
@@ -4178,11 +4179,11 @@ class TestPruefbericht6(MailTestBasis):
     """Prüfbericht Release 6 (ChatGPT): Mail-Befunde M2 bis M16."""
 
     def _verlauf(self):
-        return json.loads((self.z / "Verlauf.json").read_text())
+        return json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
 
     def _lern(self):
         p = self.z / "Lernregeln.json"
-        return json.loads(p.read_text()) if p.exists() else {}
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
 
     def _moves(self):
         return [b for b in self.s.befehle if b.startswith("UID MOVE")]
@@ -4242,7 +4243,7 @@ class TestPruefbericht6(MailTestBasis):
     def test_m3_altes_journal_ohne_konto_hash_bleibt_beim_ersten_konto(self):
         # Antigravity zu Release 9, Befund 4: Journaleinträge aus .23 tragen noch kein konto_hash.
         datei, p = self._arbeitskopie()
-        journal = json.loads((self.z / "AnhangJournal.json").read_text())
+        journal = json.loads((self.z / "AnhangJournal.json").read_text(encoding="utf-8"))
         for j in journal.values():
             j.pop("konto_hash", None)
         m.schreibe(self.z / "AnhangJournal.json", journal)
@@ -4335,19 +4336,19 @@ class TestPruefbericht6(MailTestBasis):
         self.s.neu("Junk", mail("Amt <bescheid@amt.test>", "Rechnung"))
         self.assertEqual(self.lauf("retten", "--uid", 1), 0, self.aus)
         fid = self.freigabe_id()
-        konto = json.loads((self.z / "Freigaben.json").read_text())[fid]["konto"]
+        konto = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))[fid]["konto"]
         with mock.patch.object(m, "KONTO", "anderes@example.invalid"):
             self.assertEqual(self.lauf("freigabe-verwerfen", "--freigabe", fid), 1, self.aus)
-        self.assertIn(fid, json.loads((self.z / "Freigaben.json").read_text()))
+        self.assertIn(fid, json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")))
         self.assertEqual(self.lauf("freigabe-verwerfen", "--freigabe", fid), 0, self.aus)
-        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
         self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 1, self.aus)
         self.assertFalse(self._moves())
         # Eine begonnene Aktion lässt sich nicht verwerfen.
         reg = {"x": {"konto": konto, "aktion": "retten", "status": "in_arbeit"}}
         m.schreibe(self.z / "Freigaben.json", reg)
         self.assertEqual(self.lauf("freigabe-verwerfen", "--freigabe", "x"), 1, self.aus)
-        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), reg)
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), reg)
 
     def test_m8_abgeschlossene_rettung_sperrt_nicht(self):
         self.start()
@@ -4358,11 +4359,11 @@ class TestPruefbericht6(MailTestBasis):
         with mock.patch.object(m, "_verbrauche_freigabe", side_effect=OSError("Platte voll")):
             self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 1, self.aus)
         self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
-        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text())[fid]["status"], "in_arbeit")
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))[fid]["status"], "in_arbeit")
         self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
         self.assertEqual(self.lauf("retten", "--uid", 2), 0, self.aus)
         fid2 = self.freigabe_id()
-        self.assertNotIn(fid, json.loads((self.z / "Freigaben.json").read_text()))
+        self.assertNotIn(fid, json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")))
         self.assertEqual(self.lauf("retten", "--uid", 2, "--ausfuehren", "--freigabe", fid2), 0, self.aus)
         self.assertEqual(len(self._moves()), 2)
         # Eine nicht abgeschlossene Rettung sperrt weiter.
@@ -4387,7 +4388,7 @@ class TestPruefbericht6(MailTestBasis):
         self.start()
         self.s.neu("Junk", mail("Amt <bescheid@amt.test>", "x"))
         self.assertEqual(self.lauf("retten", "--uid", 1), 0, self.aus)
-        konto = json.loads((self.z / "Freigaben.json").read_text())[self.freigabe_id()]["konto"]
+        konto = json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))[self.freigabe_id()]["konto"]
         abm = {"eintraege": [{"id": "example.invalid", "name": "Liste", "domains": ["example.invalid"],
                               "status": "ausgenommen", "datum": "2026-01-01", "weg": "x", "beleg": "x"}]}
         m.schreibe(self.z / "Abmeldungen.json", abm)
@@ -4399,15 +4400,15 @@ class TestPruefbericht6(MailTestBasis):
             "neu": {**basis_f, "domain": "example.test", "name": "Info"},
         })
         self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", "fremd", "--als", "angenommen"), 1, self.aus)
-        self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text()), abm)
+        self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text(encoding="utf-8")), abm)
         # Antigravity zu Release 9, Befund 3: Eine alte Freigabe ohne Domain lässt sich als angenommen klären.
         # Abmeldungen.json bleibt unverändert, der Absender kommt getrennt über abmeldung-eintragen.
         self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", "alt", "--als", "angenommen"), 0, self.aus)
         self.assertIn("abmeldung-eintragen", self.aus)
-        self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text()), abm)
-        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text())["alt"]["status"], "geklaert_angenommen")
+        self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text(encoding="utf-8")), abm)
+        self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))["alt"]["status"], "geklaert_angenommen")
         self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", "neu", "--als", "angenommen"), 0, self.aus)
-        eintraege = {e["id"]: e for e in json.loads((self.z / "Abmeldungen.json").read_text())["eintraege"]}
+        eintraege = {e["id"]: e for e in json.loads((self.z / "Abmeldungen.json").read_text(encoding="utf-8"))["eintraege"]}
         self.assertEqual(eintraege["example.invalid"]["status"], "ausgenommen")
         self.assertEqual(eintraege["example.test"]["status"], "angenommen")
 
@@ -4416,12 +4417,12 @@ class TestPruefbericht6(MailTestBasis):
         p = self.z / "abm.json"
         eintrag = {"name": "Shop", "domains": "example.test", "datum": "2026-12-01", "status": "ausgenommen",
                    "weg": "Browser", "beleg": "x"}
-        p.write_text(json.dumps(eintrag))
+        p.write_text(json.dumps(eintrag), encoding="utf-8")
         self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", p), 1, self.aus)
         self.assertFalse((self.z / "Abmeldungen.json").exists())
-        p.write_text(json.dumps({**eintrag, "domains": ["Example.test"]}))
+        p.write_text(json.dumps({**eintrag, "domains": ["Example.test"]}), encoding="utf-8")
         self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", p), 0, self.aus)
-        self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text())["eintraege"][0]["domains"], ["example.test"])
+        self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text(encoding="utf-8"))["eintraege"][0]["domains"], ["example.test"])
 
     def test_abmeldung_eintragen_nennt_den_fehler(self):
         self.start()
@@ -4433,7 +4434,7 @@ class TestPruefbericht6(MailTestBasis):
                                (json.dumps({**gut, "datum": "gestern"}), "JJJJ-MM-TT"),
                                (json.dumps([gut, {**gut, "datum": 5}]), "JJJJ-MM-TT")):
             with self.subTest(text[:30]):
-                p.write_text(text)
+                p.write_text(text, encoding="utf-8")
                 self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", p), 1)
                 self.assertIn(erwartet, self.aus)
                 self.assertFalse((self.z / "Abmeldungen.json").exists())
@@ -4474,10 +4475,10 @@ class TestPruefbericht6(MailTestBasis):
             self.assertIn("Noch ohne Entscheidung: 1", self.aus)
             p = self.z / "abm.json"
             p.write_text(json.dumps({"name": "Shop", "domains": ["shop.test"], "status": "abgemeldet", "weg": "Browser",
-                                     "datum": (dt.date.today() - dt.timedelta(days=5)).isoformat(), "beleg": "x"}))
+                                     "datum": (dt.date.today() - dt.timedelta(days=5)).isoformat(), "beleg": "x"}), encoding="utf-8")
             self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", p), 0, self.aus)
             self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
-        zeile = json.loads((self.z / "Abmeldebericht.json").read_text())["eintraege"][0]
+        zeile = json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))["eintraege"][0]
         self.assertEqual(zeile["zu_pruefen"], 1)
         self.assertEqual([x["uid"] for x in zeile["mails"]], [1])
 
@@ -4514,15 +4515,15 @@ class TestThemenordner(MailTestBasis):
         """(Eintrag, Ordner) entscheiden. Ohne Ordner fehlt das Feld ganz."""
         (self.z / "e.json").write_text(json.dumps([
             {"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": wie, "art": art, "grund": "Test",
-             **({"zielordner": t[0]} if t else {})} for e, *t in paare]))
+             **({"zielordner": t[0]} if t else {})} for e, *t in paare]), encoding="utf-8")
         return self.lauf("entscheiden", "--datei", self.z / "e.json")
 
     def vormerken(self, *paare):
-        (self.z / "v.json").write_text(json.dumps([{"instanz_id": i, "zielordner": t} for i, t in paare]))
+        (self.z / "v.json").write_text(json.dumps([{"instanz_id": i, "zielordner": t} for i, t in paare]), encoding="utf-8")
         return self.lauf("vormerken", "--datei", self.z / "v.json")
 
     def verlauf(self, e=None):
-        d = json.loads((self.z / "Verlauf.json").read_text())
+        d = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         return d[e["instanz_id"]] if e else d
 
     def moves(self):
@@ -4566,11 +4567,11 @@ class TestThemenordner(MailTestBasis):
         self.start()
         for liste in ("Haus", [3], [""], [" Haus"], ["a/b"], ["Haus", "haus"], ["Notes"], ["INBOX"], ["Gefiltert"],
                       ["x" * 65], ['a"b'], ["a\nb"], [f"o{i}" for i in range(51)]):
-            (self.z / "a.json").write_text(json.dumps({"themenordner": liste}))
+            (self.z / "a.json").write_text(json.dumps({"themenordner": liste}), encoding="utf-8")
             self.assertEqual(self.lauf("einrichten", "--speichern", self.z / "a.json"), 1, liste)
             self.assertFalse((self.z / "einstellungen.json").exists())
             m.THEMENORDNER = ()
-        (self.z / "a.json").write_text(json.dumps({"themenordner": ["Konto & Sicherheit", "Persönliches"]}))
+        (self.z / "a.json").write_text(json.dumps({"themenordner": ["Konto & Sicherheit", "Persönliches"]}), encoding="utf-8")
         self.assertEqual(self.lauf("einrichten", "--speichern", self.z / "a.json"), 0, self.aus)
         self.assertEqual(self.lauf("einrichten", "--zeigen"), 0)
         self.assertEqual(json.loads(self.aus)["themenordner"], ["Konto & Sicherheit", "Persönliches"])
@@ -4862,7 +4863,7 @@ class TestThemenordner(MailTestBasis):
         self.bereit()
         e, = self.lege(ordner="Junk")
         self.assertEqual(self.ziel((e, "Haus")), 0, self.aus)
-        lern = (self.z / "Lernregeln.json").read_text()
+        lern = (self.z / "Lernregeln.json").read_text(encoding="utf-8")
         with mock.patch.object(m, "zerlege", side_effect=ValueError("kaputt")):
             self.assertEqual(self.lauf("pruefen"), 0, self.aus)
         e, = self.liste()
@@ -4874,7 +4875,7 @@ class TestThemenordner(MailTestBasis):
         e, = self.liste()
         self.assertEqual(self.ziel((e,)), 0, self.aus)
         self.assertNotIn("nicht_lesbar", self.verlauf(e))
-        self.assertEqual((self.z / "Lernregeln.json").read_text(), lern)
+        self.assertEqual((self.z / "Lernregeln.json").read_text(encoding="utf-8"), lern)
         self.assertEqual(self.vormerken((e["instanz_id"], "Haus")), 0, self.aus)
 
     def test_gerettete_nicht_lesbare_mail_bleibt_gesperrt(self):
@@ -4882,7 +4883,7 @@ class TestThemenordner(MailTestBasis):
         self.s.neu("Junk", b"From: Fremd <a@fremd.test>\r\nSubject: Tief\r\nMIME-Version: 1.0\r\n"
                    + b"Content-Type: message/rfc822\r\n\r\n" * 40 + b"Subject: Ende\r\n\r\nx")
         self.assertEqual(self.lauf("retten", "--uid", 1), 0, self.aus)
-        fid = next(iter(json.loads((self.z / "Freigaben.json").read_text())))
+        fid = next(iter(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8"))))
         self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
         (iid, v), = self.verlauf().items()
         self.assertEqual((v["status"], v["nicht_lesbar"]), ("gerettet", True))
@@ -4948,11 +4949,11 @@ class TestThemenordner(MailTestBasis):
         e, = self.lege()
         lern = self.z / "Lernregeln.json"
         self.ziel((e,))
-        stand = lern.read_text()
+        stand = lern.read_text(encoding="utf-8")
         self.assertIn("amt.test", stand)
         self.ziel((e, "Haus"))
         self.assertEqual(self.verlauf(e)["zielordner"], "Haus")
-        self.assertEqual(lern.read_text(), stand)       # keine Zuordnung gelernt
+        self.assertEqual(lern.read_text(encoding="utf-8"), stand)       # keine Zuordnung gelernt
         self.assertEqual(self.ziel((e,)), 0)            # Feld fehlt: bleibt
         self.assertIn("schon genauso", self.aus)
         self.assertEqual(self.verlauf(e)["zielordner"], "Haus")
@@ -5085,7 +5086,7 @@ class TestFehlerfall(MailTestBasis):
             yield
 
     def pruefliste(self):
-        return json.loads((self.z / "Pruefliste.json").read_text())
+        return json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))
 
     def test_maskierung_blendet_dasselbe_aus_wie_bisher(self):
         # Die Fassung bis .27 als Vergleich. Nur für kurze Texte geeignet.
@@ -5140,7 +5141,7 @@ class TestFehlerfall(MailTestBasis):
         self.assertEqual(self.entscheide((gift, "aussortieren", "werbung")), 1)
         self.assertIn("Echtheit auffällig", self.aus)
         self.assertEqual(self.entscheide((gift, "behalten", "sonstiges")), 0, self.aus)
-        verlauf = json.loads((self.z / "Verlauf.json").read_text())
+        verlauf = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8"))
         self.assertEqual(verlauf[gift["instanz_id"]]["anhaenge_status"], "gesperrt")
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
         self.assertEqual([e["uid"] for e in self.liste()], [2])
@@ -5150,7 +5151,7 @@ class TestFehlerfall(MailTestBasis):
         roh = self.verschachtelt().replace(b"Subject: Test", b"Subject: Ihr Code lautet: 471108")
         self.s.neu("INBOX", roh)
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
-        self.assertNotIn("471108", self.aus + (self.z / "Pruefliste.json").read_text())
+        self.assertNotIn("471108", self.aus + (self.z / "Pruefliste.json").read_text(encoding="utf-8"))
 
     def test_vom_server_nicht_gelieferte_mail_verdeckt_die_anderen_nicht(self):
         for art in ("nein", "groesse"):
@@ -5241,8 +5242,8 @@ class TestFehlerfall(MailTestBasis):
                 with mock.patch.object(m, "verschiebe", beobachtet), mock.patch.object(m, "zerlege", verboten):
                     self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
                 self.assertEqual((len(self.s.ordner["INBOX"]["mails"]), len(self.s.ordner["Junk"]["mails"])), (1, 0))
-                self.assertEqual(json.loads((self.z / "Freigaben.json").read_text()), {})
-                eintrag, = json.loads((self.z / "Verlauf.json").read_text()).values()
+                self.assertEqual(json.loads((self.z / "Freigaben.json").read_text(encoding="utf-8")), {})
+                eintrag, = json.loads((self.z / "Verlauf.json").read_text(encoding="utf-8")).values()
                 self.assertEqual((eintrag["status"], eintrag.get("anhaenge_status")), ("gerettet", status))
 
 
@@ -5282,7 +5283,7 @@ class TestEingabegrenzen(MailTestBasis):
             self.assertLess(time.monotonic() - start, 1.0)
         self.assertIs(signal.getsignal(signal.SIGALRM), vorher)
         self.assertEqual(self.liste(), [])
-        ng, = json.loads((self.z / "Pruefliste.json").read_text())["nicht_geliefert"]
+        ng, = json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))["nicht_geliefert"]
         self.assertIn("Zeitlimit", ng["grund"])
         self.assertEqual(self.lauf("pruefen"), 0, self.aus)
         e, = self.liste()
@@ -5517,7 +5518,7 @@ class TestAlltagUndGrenzen(MailTestBasis):
         with mock.patch.object(m, "MAX_LESEZEIT", 0.15), \
                 mock.patch.object(m._Text, "feed", side_effect=lambda *_: time.sleep(0.5)):
             self.assertEqual(self.lauf("pruefen"), 0, self.aus)
-        pl = json.loads((self.z / "Pruefliste.json").read_text())
+        pl = json.loads((self.z / "Pruefliste.json").read_text(encoding="utf-8"))
         self.assertFalse(any(x["uid"] == 2 for x in pl["eintraege"]))
         ng = [x for x in pl["nicht_geliefert"] if x["uid"] == 2]
         self.assertEqual(len(ng), 1)
@@ -5554,12 +5555,12 @@ class TestAlltagUndGrenzen(MailTestBasis):
         ab = (HEUTE - dt.timedelta(days=20)).isoformat()
         (self.z / "abm.json").write_text(json.dumps([
             {"name": "Shop", "domains": ["shop.test"], "datum": ab, "status": "abgemeldet", "weg": "t", "beleg": "t"},
-        ]))
+        ]), encoding="utf-8")
         self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", self.z / "abm.json"), 0, self.aus)
         self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
         self.assertIn("UNVOLLSTÄNDIG", self.aus)
         self.assertIn("INBOX UID 4", self.aus)
-        rep = json.loads((self.z / "Abmeldebericht.json").read_text())
+        rep = json.loads((self.z / "Abmeldebericht.json").read_text(encoding="utf-8"))
         self.assertFalse(rep["vollstaendig"])
         self.assertEqual([u["uid"] for u in rep["uebersprungen"]], [4])
         self.assertEqual(rep["eintraege"][0]["zu_pruefen"], 3)
@@ -5836,7 +5837,7 @@ class TestRunde2B8(MailTestBasis):
         self.assertTrue(fremd.exists())
 
         # Aktive .zugang.sperre: laufende Umstellung nicht stören.
-        with open(self.z / ".zugang.sperre", "a") as f:
+        with open(self.z / ".zugang.sperre", "a", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with m.sperre(self.z):
                 pass

@@ -31,7 +31,7 @@ Prüfe außerdem, ob schon eine Installation da ist, also `~/workspace/icloud-ma
 2. Mail, im Ordner `mail/`, mit Python 3.12:
    ```
    python3.12 -B icloud_mail.py --version
-   python3.12 -B icloud_mail.py --vorab        → Headervergleich 6/6 OK (offline)
+   python3.12 -B icloud_mail.py --vorab        → … - Headervergleich 6/6 OK (offline)
    python3.12 -B -m unittest -q                → OK
    ```
 3. Kalender, im Ordner `kalender/`, mit Python ab 3.9:

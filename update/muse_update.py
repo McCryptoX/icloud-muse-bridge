@@ -43,6 +43,7 @@ AENDERUNGEN = """1.4.0
   neuen, nur dafür erzeugten Schlüsseln. Der bisherige Schlüssel gilt nicht mehr. Manifest und Signaturen
   kommen in einer Datei (release/v2/STAND.json), die Prüfsummen sind SHA-512.
   Ein harter Abbruch beim Anlegen oder Löschen des Arbeitsordners blockiert die nächste Installation nicht.
+  Unbekannte Inhalte dort werden nie gelöscht. Paketprüfungen laufen immer mit UTF-8.
   status nennt ein nicht fertig installiertes Release und nachträglich geänderte Dateien.
 1.3.1
   Eine volle Platte wird als Grund genannt und sperrt das Release nicht mehr für die Automatik. Die Dateien
@@ -514,6 +515,11 @@ ARBEIT_MARKE = ".icloud-update-arbeit"
 SICHERUNG_NAME = re.compile(r"\d{8}T\d{6}Z-r\d+(?:-\d{1,3})?")
 
 
+def _ordner_kennung(pfad):
+    st = os.lstat(str(pfad))
+    return st.st_dev, st.st_ino
+
+
 def _versions_schluessel(version):
     """Vergleichbare Form einer Paketversion (2026-12-18.21, 1.7.2). None, wenn unbekannt."""
     if not version or not re.fullmatch(r"[0-9]+(?:[.-][0-9]+)*", version):
@@ -717,9 +723,9 @@ class Updater:
         with tempfile.TemporaryDirectory(prefix="icloud-update-test-") as heim:
             for befehl, erwartet in plan:
                 try:
-                    r = subprocess.run([python, "-B", "-E"] + befehl, cwd=str(ordner), env=self._umgebung(heim),
-                                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                       timeout=TEST_ZEIT)
+                    r = subprocess.run([python, "-B", "-E", "-X", "utf8"] + befehl, cwd=str(ordner),
+                                       env=self._umgebung(heim), stdin=subprocess.DEVNULL, capture_output=True,
+                                       encoding="utf-8", errors="replace", timeout=TEST_ZEIT)
                 except (OSError, subprocess.TimeoutExpired) as ex:
                     if _platte_voll(ex):
                         raise Spaeter(PLATTE_VOLL) from None
@@ -758,9 +764,10 @@ class Updater:
             heim = Path(tmp) / "heim"
             heim.mkdir(mode=0o700)
             try:
-                r = subprocess.run([python, "-B", "-E", PAKETE["mail"][1], "--zustand", str(zustand),
+                r = subprocess.run([python, "-B", "-E", "-X", "utf8", PAKETE["mail"][1], "--zustand", str(zustand),
                                     "update-bereit"], cwd=str(ordner), env=self._umgebung(str(heim)),
-                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+                                   stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                                   errors="replace", timeout=120)
             except (OSError, subprocess.TimeoutExpired) as ex:
                 if _platte_voll(ex):
                     raise Spaeter(PLATTE_VOLL) from None
@@ -982,22 +989,31 @@ class Updater:
             (arbeit / ARBEIT_MARKE).unlink()
         arbeit.rmdir()
 
+    @staticmethod
+    def _nur_pakete(eintraege):
+        """Der Updater legt in zustand/arbeit außer der Marke nur Paketordner an."""
+        return all(e.name in PAKETE and e.is_dir() and not e.is_symlink() for e in eintraege)
+
     def _arbeit_uebernehmen(self, arbeit):
-        """Rest eines abgebrochenen Laufs wegräumen. Fremde Inhalte werden nie gelöscht."""
+        """Rest eines abgebrochenen Laufs wegräumen. Gelöscht wird nur, was sicher vom Updater stammt."""
         fremd = UpdateFehler("zustand/arbeit gehört nicht dem Updater. Nichts geändert.")
         if arbeit.is_symlink() or not arbeit.is_dir():
             raise fremd
-        if (arbeit / ARBEIT_MARKE).is_file():
+        eintraege = list(arbeit.iterdir())
+        marke = arbeit / ARBEIT_MARKE
+        markiert = marke in eintraege and not marke.is_symlink() and _lies_regulaer(marke) == b""
+        inhalt = [e for e in eintraege if not (markiert and e == marke)]
+        eigen = self._nur_pakete(inhalt)
+        if markiert and eigen:
             self._arbeit_entfernen(arbeit)
             return
-        eintraege = list(arbeit.iterdir())
-        if not eintraege:
+        if not inhalt and not markiert:
             arbeit.rmdir()  # Abbruch zwischen Anlegen und Marke. rmdir löscht nur einen leeren Ordner.
             return
-        if not all(e.name in PAKETE and e.is_dir() and not e.is_symlink() for e in eintraege):
+        if not markiert and not eigen:
             raise fremd
-        # Updater bis 1.3.x löschten die Marke unter Umständen zuerst. Der Rest sieht nach eigener Arbeit aus,
-        # sicher ist es nicht: beiseitelegen statt löschen.
+        # Entweder fehlt die Marke (Updater bis 1.3.x löschten sie unter Umständen zuerst) oder daneben liegt
+        # etwas Unbekanntes. Beiseitelegen statt löschen.
         for n in range(1, 1000):
             ziel = arbeit.with_name(f"arbeit-rest-{n}")
             if not ziel.exists() and not ziel.is_symlink():
@@ -1066,6 +1082,7 @@ class Updater:
         if arbeit.exists() or arbeit.is_symlink():
             self._arbeit_uebernehmen(arbeit)
         arbeit.mkdir(mode=0o700)
+        kennung = _ordner_kennung(arbeit)
         try:
             (arbeit / ARBEIT_MARKE).write_bytes(b"")
         except OSError:
@@ -1168,8 +1185,11 @@ class Updater:
             raise UpdateFehler(f"{ex}{rest}") from None
         finally:
             # Was sich nicht löschen lässt, räumt der nächste Lauf weg. Das Ergebnis steht trotzdem fest.
+            # Ein inzwischen ausgetauschter Ordner oder unbekannter Inhalt bleibt unberührt.
             with contextlib.suppress(OSError):
-                self._arbeit_entfernen(arbeit)
+                if _ordner_kennung(arbeit) == kennung and self._nur_pakete(
+                        e for e in arbeit.iterdir() if e.name != ARBEIT_MARKE):
+                    self._arbeit_entfernen(arbeit)
         self._abschluss(d, m, marke, erledigt, vollstaendig=True)
         return erledigt
 
@@ -1433,6 +1453,10 @@ def _sperre_updater(upd):
 
 
 def main(argv=None):
+    # Eine Ausgabe mit Umlaut darf auf einem Rechner ohne UTF-8 keine Installation abbrechen.
+    for strom in (sys.stdout, sys.stderr):
+        if hasattr(strom, "reconfigure"):
+            strom.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--zustand", default=str(Path(__file__).resolve().parent / "zustand"))
