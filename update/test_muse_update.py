@@ -623,6 +623,26 @@ class Pruefbericht(Ablauf):
         self.assertIn(2, z["fehlgeschlagen"])
         self.assertIn("ZURUECKGESETZT: mail 1", self.ok("zurueck"))
 
+    def test_volle_platte_sperrt_das_release_nicht(self):
+        import errno
+        original = u._schreibe_atomar
+        ziel = (self.inst["kalender"] / HAUPT["kalender"]).resolve()
+        voll = [True]
+
+        def schreiben(pfad, daten, rechte=0o600):
+            if voll and Path(pfad).resolve() == ziel:
+                raise OSError(errno.ENOSPC, "voll")
+            return original(pfad, daten, rechte)
+        self.veroeffentlichen(2, {"kalender": "2"})
+        with mock.patch.object(u, "_schreibe_atomar", schreiben):
+            text = self.stopp("installieren", "--release", "2")
+            self.assertIn("Kein freier Speicherplatz", text)
+            self.assertEqual(self.version("kalender"), "1")
+            self.assertNotIn(2, self.zustand().get("fehlgeschlagen", []))
+            voll.clear()
+            self.ok("installieren", "--release", "2")
+        self.assertEqual(self.version("kalender"), "2")
+
     def test_11_beschaedigte_sicherung_wird_nicht_zurueckgeschrieben(self):
         self.veroeffentlichen(2, {"kalender": "2"})
         self.ok("installieren", "--release", "2")

@@ -1,4 +1,4 @@
-# Updatebetrieb · 1.3.0
+# Updatebetrieb · 1.3.1
 
 Diese Anleitung ist für dich, Muse. `muse_update.py` hält Mail und Kalender aktuell. Es installiert nur Releases, die mit dem Release-Schlüssel des Projekts signiert sind. Vorher prüft es jede Datei gegen ihre signierte Prüfsumme und lässt alle Offline-Tests laufen. Python ab 3.9, nur Standardbibliothek.
 
@@ -53,6 +53,8 @@ Danach die Mail- und Kalenderläufe wie gewohnt fortsetzen.
 4. Mail: Ein Lauf darf nicht aktiv sein, und `update-bereit` darf keinen Vorgang mitten in einer Aktion melden. Sonst Abbruch, nichts geändert. `update-bereit` läuft aus einer frischen Kopie genau der eben geprüften Dateien, mit leerem Ersatz-Profil und ohne `ICLOUD_`-Variablen.
 5. Bisherige Programmdateien mit Prüfsummen nach `zustand/sicherungen/` sichern. Neue Dateien nur einsetzen, wenn sie unmittelbar vorher noch der signierten Prüfsumme entsprechen. Tests am Zielort wiederholen und danach jede Datei erneut gegen das Manifest prüfen. Scheitert etwas, auch ein lokaler Schreibfehler, wird dieses Paket sofort zurückgesetzt. Schon fertige Pakete bleiben installiert und lassen sich mit `zurueck` zurücksetzen.
 6. Der Rückweg steht in `update.json`, bevor die erste Datei eines Pakets ersetzt wird. Scheitert danach auch das sofortige Zurücksetzen, meldet das Programm „Gemischter Stand“. Dann dem Nutzer berichten und nach Behebung der Ursache, mit seinem Ja, `zurueck` ausführen. Ein zweiter Versuch desselben Releases behält die Sicherungen des ersten Versuchs. Scheitert er, setzt er das Paket auf den Stand vor dem ersten Versuch zurück. `zurueck` bringt alle Pakete auf den Stand vor dem ersten Versuch. Ein Paket, dessen Dateien schon stimmen, das aber noch nicht vollständig installiert wurde, wird erneut getestet.
+7. Nach einem Stromausfall oder harten Abbruch während `installieren` können alte und neue Programmdateien gemischt sein. Vor dem nächsten Mail- oder Kalenderlauf deshalb zuerst `installieren` für dasselbe Release wiederholen. Gelingt das nicht, dem Nutzer berichten und mit seinem Ja `zurueck` ausführen. Beides stellt einen vollständigen Stand her.
+8. „Kein freier Speicherplatz“ gilt als vorübergehend. Das Release bleibt installierbar, sobald wieder Platz ist.
 
 Kein Paket wird auf eine ältere Version gesetzt, auch nicht nach einer Teilinstallation. Das kann nur `zurueck`.
 

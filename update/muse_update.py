@@ -35,8 +35,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.3.0"
-AENDERUNGEN = """1.3.0
+VERSION = "1.3.1"
+AENDERUNGEN = """1.3.1
+  Eine volle Platte wird als Grund genannt und sperrt das Release nicht mehr für die Automatik.
+1.3.0
   Nach dem Antigravity-Bericht zu Release 9: zurueck fragt update-bereit nur bei einem Mailprogramm, das
   zum installierten Manifest passt, sonst beim gesicherten alten Programm. Ein zweiter Versuch desselben
   Releases stellt bei einem Fehler die Sicherung vor dem ersten Versuch her. Release-Nummern unter 1
@@ -108,7 +110,14 @@ class MailAbsturz(UpdateFehler):
 
 
 class Spaeter(UpdateFehler):
-    """Vorübergehend nicht möglich (Netz, aktiver Lauf, offener Mailvorgang). Kein Fehlschlag des Releases."""
+    """Vorübergehend nicht möglich (Netz, aktiver Lauf, offener Mailvorgang, volle Platte). Kein Fehlschlag des Releases."""
+
+
+PLATTE_VOLL = "Kein freier Speicherplatz. Platz schaffen, dann erneut versuchen."
+
+
+def _platte_voll(ex):
+    return isinstance(ex, OSError) and ex.errno in (errno.ENOSPC, errno.EDQUOT)
 
 
 # ---------- ECDSA P-521 und SSH-Signaturen (PROTOCOL.sshsig), nur Prüfung ----------
@@ -981,7 +990,9 @@ class Updater:
                 ausgabe(f"INSTALLIERT: {paket} {m['pakete'][paket]['version']}")
         except (UpdateFehler, OSError) as ex:
             # Lokale Schreibfehler enden wie ein Testfehler: Teilerfolg mit Sicherung festhalten.
-            if not isinstance(ex, UpdateFehler):
+            if _platte_voll(ex):
+                ex = Spaeter(PLATTE_VOLL)
+            elif not isinstance(ex, UpdateFehler):
                 ex = UpdateFehler(f"Lokaler Dateifehler ({type(ex).__name__}).")
             # Vorübergehende Gründe sperren das Release nicht, ein automatischer Lauf versucht es später erneut.
             if not isinstance(ex, Spaeter) and m["release"] not in d.setdefault("fehlgeschlagen", []):
@@ -1270,7 +1281,8 @@ def main(argv=None):
     except UpdateFehler as ex:
         print(f"GESTOPPT: {ex}", file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError) as ex:
-        print(f"GESTOPPT: technischer Fehler ({type(ex).__name__})", file=sys.stderr)
+        print(f"GESTOPPT: {PLATTE_VOLL}" if _platte_voll(ex) else
+              f"GESTOPPT: technischer Fehler ({type(ex).__name__})", file=sys.stderr)
     return 1
 
 
