@@ -924,6 +924,11 @@ class HttpSchicht(unittest.TestCase):
             erg, _ = self.ablauf([self.echte_antwort(b"x" * 101)], methode="PUT", url=HOST + HOME + "home/a.ics",
                                  koerper=b"x", kopf={"If-None-Match": "*"})
             self.assertEqual(erg[0], 207)
+        # Bestätigt, dann Abbruch im ungenutzten Text: nie ein zweites Mal senden.
+        for methode, kopf in (("PUT", {"If-None-Match": "*"}), ("DELETE", {"If-Match": '"abc"'})):
+            erg, aufrufe = self.ablauf([self.echte_antwort(b"<halb", 50), self.fehler(412)], methode=methode,
+                                       url=HOST + HOME + "home/a.ics", koerper=b"x", kopf=kopf)
+            self.assertEqual((erg[0], len(aufrufe)), (207, 1), methode)
         # Abbruch mitten in der Antwort: zweiter Versuch, nie die halbe Antwort liefern.
         erg, aufrufe = self.ablauf([self.echte_antwort(b"<halb", 50), self.echte_antwort(b"<ok/>")])
         self.assertEqual((erg[2], len(aufrufe)), (b"<ok/>", 2))
@@ -948,12 +953,23 @@ class Parser(unittest.TestCase):
             "Jahr 1 östlich": self.termin("x", "DTSTART;TZID=Asia/Tokyo:00010101T000000\r\n"),
             "ohne Beginn": self.termin("x", ""),
             "ohne Ende": self.termin("x", b, ende=""),
+            "fremdes Ende": self.termin("x", b + "BEGIN:VALARM\r\nSTATUS:CANCELLED\r\nEND:VLOCATION\r\n"),
             "Erinnerung offen": self.termin("x", b + "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\n"),
         }.items():
             for text in (schlecht + gut, gut + schlecht):
                 with self.subTest(name, zuerst=text[:20]):
                     termine, defekt = k._ics_auswerten(f"BEGIN:VCALENDAR\r\n{text}END:VCALENDAR\r\n", "K")
                     self.assertEqual(([t["id"] for t in termine], defekt), (["gut"], 1))
+
+    def test_feldname_wie_interner_speicher_stoert_nicht(self):
+        # Prüfbericht Runde 4, K1.
+        alarm = "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n"
+        for feld in ("_ALARME", "_alarme", "_Alarme"):
+            for text, minuten in ((f"{feld}:x\r\n" + alarm, [5]), (alarm + f"{feld};A=B:x\r\n", [5]), (f"{feld}:x\r\n", None)):
+                with self.subTest(text[:20]):
+                    termine, defekt = k._ics_auswerten(self.termin("x", self.BEGINN + text) + self.termin("gut", self.BEGINN), "K")
+                    self.assertEqual(([t["id"] for t in termine], defekt), (["x", "gut"], 0))
+                    self.assertEqual(termine[0].get("erinnerungen_min"), minuten)
 
     def test_unsinnige_erinnerung_laesst_termin_lesbar(self):
         text = self.termin("x", self.BEGINN + "BEGIN:VALARM\r\nTRIGGER:-P99999999999D\r\nEND:VALARM\r\n"

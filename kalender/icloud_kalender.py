@@ -706,8 +706,12 @@ class Sitzung:
             stoerung: Fehler
             try:
                 with urllib.request.urlopen(req, timeout=TIMEOUT_S) as ant:
+                    if methode in ("PUT", "DELETE") and 200 <= ant.status < 300:
+                        # Der Status bestätigt das Schreiben. Den ungenutzten Text nicht lesen: Ein Abbruch
+                        # dort würde sonst eine schon ausgeführte Aktion wiederholen.
+                        return ant.status, ant.headers.get("Location", ""), b""
                     daten = ant.read(MAX_ANTWORT + 1)
-                    if len(daten) > MAX_ANTWORT and methode not in ("PUT", "DELETE"):
+                    if len(daten) > MAX_ANTWORT:
                         raise Fehler(f"Antwort des Servers ist größer als {MAX_ANTWORT // 1048576} MB. "
                                      "Kürzeren Zeitraum oder weniger Kalender abfragen.", "server")
                     if len(daten) <= MAX_ANTWORT and getattr(ant, "length", None):
@@ -1058,22 +1062,23 @@ def _ics_auswerten(text: str, kalendername: str) -> tuple[list[dict], int]:
                 try:
                     # Bei offener Unterkomponente (VALARM ohne Ende) können Angaben fehlen, etwa die Absage.
                     termin = None if stapel else _termin_bauen(props, kalendername)
-                except (ValueError, KeyError, OverflowError):
+                except Exception:  # Ein einzelner Termin darf nie die ganze Abfrage beenden.
                     termin = None
                 if termin is not None:
                     ergebnisse.append(termin)
                 else:
                     defekt += 1
                 props = None
-            elif stapel:
-                stapel.pop()
+            elif stapel and stapel[-1] == wert.strip().upper():
+                stapel.pop()  # Ein unpassendes END lässt die Unterkomponente offen, der Termin zählt dann als defekt.
             continue
         if props is None:
             continue
         if not stapel and name not in props:
             props[name] = (wert, param)
         elif stapel == ["VALARM"] and name == "TRIGGER":
-            props.setdefault("_ALARME", []).append((wert, param))
+            # Feldnamen aus dem Text sind immer groß geschrieben, dieser Schlüssel ist von außen nie belegbar.
+            props.setdefault("_alarme", []).append((wert, param))
     if props is not None:
         defekt += 1  # Text endet mitten im Termin
     return ergebnisse, defekt
@@ -1123,7 +1128,7 @@ def _termin_bauen(props: dict, kalendername: str) -> dict | None:
         # nicht das Datum im abgefragten Zeitraum.
         termin["serie_nicht_expandiert"] = True
     minuten = []
-    for wert, param in props.get("_ALARME", []):
+    for wert, param in props.get("_alarme", []):
         if (param.get("VALUE", "").upper() == "DATE-TIME"
                 or param.get("RELATED", "START").upper() != "START"):
             continue  # nur "x Minuten vor Beginn" auswerten
