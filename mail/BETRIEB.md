@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-30.28
+# Mailbetrieb · 2026-12-30.29
 
 ## Persönliche Einstellungen
 
@@ -13,7 +13,7 @@ Konto, Anzeigename, Schutzlisten und das Verhalten beim Aussortieren stehen nich
 | `sortieren` | `aus` (nur lesen und berichten), `vorschlagen` (Vorschläge vormerken, Verschieben nur einzeln mit `--nur-instanz` nach Freigabe) oder `automatisch` (vorgemerkte Mails im Lauf verschieben). Fehlt der Schlüssel, gilt `automatisch` wie in früheren Fassungen. |
 | `aussortieren` | Arten, die aussortiert werden dürfen: `werbung`, `newsletter`, `umfrage`, `gewinnspiel`, `social`, `spam`, `code`, `sonstiges`. Rechnungen, Verträge, Behördenpost und andere Behalten-Arten sind nie wählbar. Fehlt der Schlüssel, sind alle wählbaren Arten erlaubt. |
 | `zielordner` | Ordner für aussortierte Post, Standard `Gefiltert`. Nur ein Ordner auf oberster Ebene, 1–64 Zeichen aus Buchstaben (auch Umlaute), Ziffern, Leerzeichen, `-` und `_`. Systemordner sind gesperrt. Jederzeit änderbar, solange nichts vorgemerkt ist (siehe unten). |
-| `themenordner` | Liste der Ordner, in die behaltene Mails einsortiert werden dürfen (siehe „Themenordner“). Standard: leer, behaltene Mails bleiben liegen. Regeln wie bei `zielordner`, zusätzlich ist `&` erlaubt. Höchstens 50, jeder nur einmal, nicht zugleich aktueller oder früherer Zielordner. |
+| `themenordner` | Liste der Ordner, in die behaltene Mails einsortiert werden dürfen (siehe „Themenordner“). Standard: leer, behaltene Mails bleiben liegen. Auch Unterordner als Pfad mit `/`, z. B. `Finanzen/Rechnungen`, höchstens 8 Ebenen. Je Ebene Regeln wie bei `zielordner`, zusätzlich ist `&` erlaubt. Systemordner sind auf oberster Ebene gesperrt, `Zugangsdaten` auf jeder. Höchstens 50, jeder nur einmal und immer in derselben Schreibweise, nicht zugleich aktueller oder früherer Zielordner und nicht darunter. |
 | `testordner`, `fruehere_zielordner` | `testordner` trägt `einrichten` ein, wenn der Zielordner nach dem MOVE-Test wechselt; `zielordner --umziehen` entfernt ihn wieder. `fruehere_zielordner` ergänzt `einrichten` bei jedem Wechsel des Zielordners, mit oder ohne MOVE-Nachweis (höchstens 20). Beide nicht von Hand setzen. |
 
 Beim Umstieg von einer Fassung mit fest eingetragenen Werten die bisherigen Werte genau so übernehmen. Der Kontowert fließt in die Bindung offener MOVE-Nachweise ein und muss deshalb unverändert bleiben.
@@ -51,7 +51,7 @@ python3.12 -B icloud_mail.py themenordner                     # erlaubte Ordner 
 python3.12 -B icloud_mail.py sortieren                        # Vorschau, ohne Anmeldung
 python3.12 -B icloud_mail.py sortieren --ausfuehren           # vorgemerkte Mails einsortieren
 python3.12 -B icloud_mail.py vormerken --datei V.json         # für schon behaltene Mails nachtragen
-python3.12 -B icloud_mail.py themenordner --bestaetigen NAME  # ersetzten oder entfernten Ordner bestätigen
+python3.12 -B icloud_mail.py themenordner --bestaetigen NAME  # ersetzten oder entfernten Ordner bestätigen, fehlenden Unterordner anlegen
 ```
 
 Entscheidung mit Themenordner:
@@ -64,11 +64,23 @@ Entscheidung mit Themenordner:
 - `zielordner` ist nur bei `behalten` erlaubt. Ein Ordner außerhalb der Liste oder ein `zielordner` bei `aussortieren` lehnt diese Entscheidung ganz ab (Exit 1), die übrigen der Datei gelten. Fehlt das Feld bei einer erneuten Entscheidung, bleibt eine frühere Vormerkung. `null` hebt sie auf.
 - `vormerken` nimmt eine Liste aus `instanz_id` (aus `Verlauf.json`) und `zielordner`. `null` hebt die Vormerkung auf. Stimmt ein Eintrag nicht, wird nichts übernommen.
 - Die Einstellung `sortieren` gilt auch hier. `aus`: kein Einsortieren. `vorschlagen`: nur einzeln mit `sortieren --nur-instanz ID --ausfuehren` nach Freigabe. `automatisch`: im Lauf.
-- Fehlt ein Themenordner, legt ihn `sortieren --ausfuehren` beim ersten Gebrauch an und merkt sich seine UIDVALIDITY in `zustand/ThemenKennungen.json`. Fehlt ein schon benutzter Ordner später oder hat er eine andere Kennung, stoppt der Befehl vor der ersten Bewegung. Nach Prüfung durch den Nutzer bestätigt `themenordner --bestaetigen NAME` den Ordner. Fehlt er, legt ihn der nächste Lauf neu an.
+- Fehlt ein Themenordner auf oberster Ebene, legt ihn `sortieren --ausfuehren` beim ersten Gebrauch an und merkt sich seine UIDVALIDITY in `zustand/ThemenKennungen.json`. Fehlt ein schon benutzter Ordner später oder hat er eine andere Kennung, stoppt der Befehl vor der ersten Bewegung. Nach Prüfung durch den Nutzer bestätigt `themenordner --bestaetigen NAME` den Ordner. Fehlt er, legt ihn der nächste Lauf neu an. Für Unterordner gilt der nächste Abschnitt.
 - Mails mit `\Flagged` oder `\Deleted` bleiben liegen und werden beim nächsten Lauf erneut geprüft. Auffällige Mails dürfen einsortiert werden, ihre Anhänge bleiben gesperrt. Nicht lesbare Mails (`nicht_lesbar`) bleiben liegen.
 - **Höchstgrenze:** `verschieben` und `sortieren` bewegen zusammen höchstens 20 Mails je Lauf. Ein Lauf beginnt mit `pruefen` (`zustand/Lauf.json`). Weitere Aufrufe ohne neues `pruefen` zählen weiter.
 - **Nach einem Abbruch** klärt `sortieren --ausfuehren` den begonnenen Transfer zuerst und nur lesend. Liegt die Mail nur noch im Themenordner, gilt sie als einsortiert. Liegt sie nur in der Quelle, fand der MOVE nicht statt und sie bleibt vorgemerkt. Alles andere bleibt `in_arbeit`, sperrt auch `verschieben` und wird mit `klaeren` abgeschlossen (siehe „Nach einem Abbruch“). Kein MOVE wird blind wiederholt.
 - Im Verlauf stehen `zielordner`, `sortierung` (`offen`, `in_arbeit`, `einsortiert`, `zurueckgelegt`, `nicht_gefunden`) und nach dem Einsortieren `ziel_ordner`, `ziel_uidvalidity` und `ziel_uid`. `zurueckholen` gilt nur für aussortierte Post, nicht für Themenordner.
+
+### Unterordner
+
+Ein Pfad wie `Finanzen/Rechnungen` in `themenordner` erlaubt genau diesen Unterordner, nicht den Oberordner und nichts darunter. Beide lassen sich zusätzlich eintragen. In `zielordner` steht derselbe Pfad, Zeichen für Zeichen.
+
+- **Trennzeichen:** In Einstellungen und Entscheidungen immer `/`. Welches Zeichen das Postfach verwendet, liest das Programm aus der Ordnerliste des Servers und setzt den Pfad damit um. Kennt der Server keine Unterordner oder nennt er verschiedene Trennzeichen, stoppen Pfade mit einer Meldung.
+- **Name mit Trennzeichen:** Enthält ein Ordnername selbst das Trennzeichen, wird er nicht unterstützt und gemeldet. Das gilt auch für Ordner auf oberster Ebene. Ein Ordner, der nur so aussieht wie der eingestellte, etwa durch einen fehlerhaft kodierten Namen, ist nie Ziel.
+- **Anlegen nur nach dem Ja des Nutzers:** `sortieren` legt nie einen Unterordner an. Fehlt einer, den eine vorgemerkte Mail braucht, stoppt es vor der ersten Bewegung und nennt ihn. Auch die übrigen Mails warten dann. `themenordner --bestaetigen Finanzen/Rechnungen` legt ihn samt fehlenden Oberordnern an und bewegt nichts. Bricht das Anlegen ab, denselben Befehl wiederholen. Soll der Ordner nicht angelegt werden, die Vormerkung mit `vormerken` ändern oder aufheben.
+- **Kennung:** Gemerkt wird die UIDVALIDITY je vollständigem Pfad. `Finanzen/Belege` und `Reisen/Belege` sind getrennt.
+- **Schutz:** Ordner unter einem Systemordner, reine Behälter ohne Mails und `Zugangsdaten` auf jeder Ebene sind nie Ziel. Themenordner und ihre Unterordner sind nie Quelle.
+- **Übersicht:** `themenordner` zeigt je Pfad `vorhanden`, `in Ordnung`, `ERSETZT`, `fehlt` (mit den Oberordnern, die auch angelegt würden) oder `NICHT NUTZBAR` mit Grund. Bei `NICHT NUTZBAR` endet der Befehl mit Exit 1.
+- **Vor einem Zurücksetzen** auf Mail 2026-12-30.28 oder älter die Pfade aus `themenordner` entfernen. Ältere Fassungen lehnen die Einstellungen sonst ab, bis `einrichten --speichern` sie ohne Pfade neu schreibt.
 
 ## Offline aktualisieren
 

@@ -21,7 +21,8 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   verschieben [--nur-instanz ID] [--ausfuehren]  aussortierte Mails in den Zielordner verschieben
   sortieren [--nur-instanz ID] [--ausfuehren]  behaltene Mails in den je Mail genannten Themenordner bewegen
   vormerken --datei D            Themenordner für schon behaltene Mails nachtragen oder aufheben
-  themenordner [--bestaetigen O] erlaubte Themenordner mit ihrem Stand auf dem Server zeigen, ersetzten Ordner bestätigen
+  themenordner [--bestaetigen O] erlaubte Themenordner mit ihrem Stand auf dem Server zeigen, ersetzten Ordner bestätigen,
+                                 fehlenden Unterordner (Pfad wie Finanzen/Rechnungen) anlegen
   zurueckholen [--ordner O] --uid N [--ausfuehren --freigabe ID]  aus dem aktuellen oder früheren Ziel in die INBOX
   retten --uid N [--ausfuehren --freigabe ID]        eine Mail aus "Junk" in die INBOX retten
   abmelden --ordner O --uid N [--ausfuehren --freigabe ID]  One-Click-Abmeldung (RFC 8058); nur auf ausdrücklichen Zuruf
@@ -36,6 +37,7 @@ Sicherheit:
   Kein COPY, STORE, CLOSE oder EXPUNGE zum Verschieben.
 - Themenordner wählt der Assistent je Mail nach dem Inhalt (zielordner in entscheiden). Dieses Programm kennt dafür
   keine Stichwort-, Absender- oder Betreffregeln und lernt nichts. Es prüft nur die Liste "themenordner".
+  Unterordner legt nur themenordner --bestaetigen an, nie sortieren. „Zugangsdaten“ ist nie Ziel.
 - Der Papierkorb wird nie geleert. Beim Aussortieren bleiben markierte (\\Flagged), gelöschte (\\Deleted) und auffällige Mails liegen.
 - Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
   Es wird nie ausgegeben oder protokolliert.
@@ -51,8 +53,15 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-30.28"
-AENDERUNGEN = """2026-12-30.28
+VERSION = "2026-12-30.29"
+AENDERUNGEN = """2026-12-30.29
+  Unterordner als Themenordner. Einträge in themenordner dürfen Pfade sein, zum Beispiel Finanzen/Rechnungen,
+  in den Einstellungen immer mit „/“. Das Trennzeichen des Postfachs kommt aus der Ordnerliste des Servers.
+  Ein Name, der es selbst enthält oder fehlerhaft kodiert ist, wird gemeldet und nie zugeordnet. Fehlende Unterordner legt nur
+  themenordner --bestaetigen an, mit allen fehlenden Oberordnern. sortieren stoppt vorher, ohne etwas zu
+  bewegen. Die Kennung gilt je vollständigem Pfad. themenordner nennt das Trennzeichen und je Pfad, was fehlt.
+  „Zugangsdaten“ ist als Themenordner gesperrt, auch als Teil eines Pfads. Einfache Ordner wie bisher.
+2026-12-30.28
   Robuster im Fehlerfall. Das Ausblenden von Anmeldecodes braucht auch bei ungewöhnlichem Text nur noch
   Zeit im Verhältnis zur Länge, vorher konnte eine kleine Mail den Lauf aufhalten. pruefen sichert jede
   Mail einzeln ab: Eine nicht lesbare Mail steht als auffälliger Eintrag mit nicht_lesbar in der
@@ -280,6 +289,12 @@ _RESERVIERTE_ORDNER = {"inbox", "junk", "spam", "deleted messages", "trash", "pa
                        "archiv", "notes", "notizen", "outbox"}
 
 
+PFAD = "/"               # Trennzeichen in Einstellungen und Entscheidungen. Das des Servers kommt aus LIST.
+MAX_EBENEN = 8
+_NIE_THEMA = {"zugangsdaten"}  # nie Themenordner, auf keiner Ebene eines Pfads
+_ORDNERNAME = re.compile(r"[0-9A-Za-zÄÖÜäöüß_-](?:[0-9A-Za-zÄÖÜäöüß _-]{0,62}[0-9A-Za-zÄÖÜäöüß_-])?")
+
+
 def testordner():
     """Der MOVE-Nachweis bleibt an den Ordner gebunden, in dem die Testmail liegt."""
     return TESTORDNER or ZIEL
@@ -289,7 +304,7 @@ def zielname_pruefen(name):
     """Nur einfache Ordner auf oberster Ebene: Buchstaben, Ziffern, Leerzeichen, - und _."""
     if not isinstance(name, str):
         raise Stopp("zielordner muss ein Text sein.")
-    if not re.fullmatch(r"[0-9A-Za-zÄÖÜäöüß_-](?:[0-9A-Za-zÄÖÜäöüß _-]{0,62}[0-9A-Za-zÄÖÜäöüß_-])?", name):
+    if not _ORDNERNAME.fullmatch(name):
         raise Stopp("zielordner: 1 bis 64 Zeichen, nur Buchstaben, Ziffern, Leerzeichen, - und _, "
                     "ohne Unterordner und ohne Leerzeichen am Anfang oder Ende.")
     if name.casefold() in _RESERVIERTE_ORDNER:
@@ -298,18 +313,29 @@ def zielname_pruefen(name):
 
 
 def themennamen_pruefen(liste):
-    """Wie zielname_pruefen, zusätzlich mit „&“. Jeder Name nur einmal, höchstens 50."""
+    """Ordnernamen oder Pfade mit „/“. Je Ebene wie zielname_pruefen, zusätzlich mit „&“. Höchstens 50."""
     if not isinstance(liste, list) or len(liste) > 50 or not all(isinstance(n, str) for n in liste):
         raise Stopp("themenordner muss eine Liste mit höchstens 50 Ordnernamen sein.")
     namen = tuple(unicodedata.normalize("NFC", n) for n in liste)
+    schreibweise = {}
     for n in namen:
-        try:
-            zielname_pruefen(n.replace("&", "-"))
-        except Stopp:
+        teile = n.split(PFAD)
+        # Systemordner gibt es nur auf oberster Ebene. Darunter schützen die Merkmale des Servers.
+        if (len(teile) > MAX_EBENEN or not all(_ORDNERNAME.fullmatch(t.replace("&", "-")) for t in teile)
+                or teile[0].casefold() in _RESERVIERTE_ORDNER):
             raise Stopp(f"themenordner: „{n}“ ist kein zulässiger Name (1 bis 64 Zeichen, nur Buchstaben, Ziffern, "
-                        "Leerzeichen, -, _ und &, kein Unterordner, kein Systemordner).") from None
+                        "Leerzeichen, -, _ und &, kein Systemordner). Unterordner als Pfad mit „/“, "
+                        f"höchstens {MAX_EBENEN} Ebenen.")
+        if any(t.casefold() in _NIE_THEMA for t in teile):
+            raise Stopp(f"themenordner: „{n}“ ist gesperrt. „Zugangsdaten“ ist nie Ziel, auch nicht als Teil eines Pfads.")
     if len({n.casefold() for n in namen}) != len(namen):
         raise Stopp("themenordner nennt einen Ordner doppelt.")
+    for n in namen:
+        teile = n.split(PFAD)
+        for i in range(1, len(teile) + 1):
+            stufe = PFAD.join(teile[:i])
+            if schreibweise.setdefault(stufe.casefold(), stufe) != stufe:
+                raise Stopp(f"themenordner nennt „{stufe}“ in zwei Schreibweisen.")
     return namen
 
 
@@ -468,8 +494,9 @@ def einstellungen_anwenden(daten):
         UEBERWACHT = tuple(dict.fromkeys(("INBOX", "Junk", ZIEL, "Deleted Messages", testordner(), *FRUEHERE_ZIEL)))
     if "themenordner" in daten:
         THEMENORDNER = themennamen_pruefen(daten["themenordner"])
-    if {n.casefold() for n in THEMENORDNER} & {n.casefold() for n in (ZIEL, testordner(), *FRUEHERE_ZIEL)}:
-        raise Stopp("Ein Themenordner darf nicht zugleich aktueller oder früherer Zielordner für Aussortiertes sein.")
+    if {n.split(PFAD)[0].casefold() for n in THEMENORDNER} & {n.casefold() for n in (ZIEL, testordner(), *FRUEHERE_ZIEL)}:
+        raise Stopp("Ein Themenordner darf nicht zugleich aktueller oder früherer Zielordner für Aussortiertes sein "
+                    "und nicht darunter liegen.")
     if "sortieren" in daten:
         if daten["sortieren"] not in SORTIER_MODI:
             raise Stopp("sortieren muss " + ", ".join(SORTIER_MODI) + " sein.")
@@ -1809,14 +1836,48 @@ def utf7_schreiben(text):
 LISTE = re.compile(rb'^\(([^)]*)\) (NIL|"(?:[^"\\]|\\.)*") (.+)$')
 
 
+class Ordnerliste(dict):
+    """{lesbarer Name: (Name auf der Leitung, Flags)}, dazu die Angaben des Servers zur Hierarchie."""
+
+    def __init__(self):
+        super().__init__()
+        self.trenner = set()  # alle gemeldeten Trennzeichen, ohne NIL
+        self.teile = {}       # lesbarer Name -> Ordnernamen je Ebene
+
+
+def _trennzeichen(feld):
+    """Trennzeichen aus einer LIST-Zeile. None bei NIL oder unlesbarer Angabe, dann gibt es keine Pfade."""
+    zeichen = re.sub(rb"\\(.)", rb"\1", feld[1:-1]) if feld and feld != b"NIL" else b""
+    return zeichen if len(zeichen) == 1 and 0x20 <= zeichen[0] <= 0x7e else None
+
+
+def _namensteile(roh, trenner):
+    """Ebenen eines Ordners. Getrennt wird auf der Leitung: Ein kodiertes Trennzeichen gehört zum Namen."""
+    teile = [b""]
+    for stueck in re.findall(rb"&[^-]*-|[\s\S]", roh):
+        if stueck == trenner:
+            teile.append(b"")
+        else:
+            teile[-1] += stueck
+    return tuple(unicodedata.normalize("NFC", utf7_lesen(t)) for t in teile)
+
+
+def _sauber_kodiert(roh):
+    """Steht jeder kodierte Abschnitt für genau die Zeichen, die er anzeigt? Sonst sieht ein fremder Name gleich aus."""
+    for z in re.findall(rb"&([^-]+)-", roh):
+        z = z.replace(b",", b"/")
+        if base64.b64encode(base64.b64decode(z + b"=" * (-len(z) % 4))).rstrip(b"=") != z:
+            return False
+    return True
+
+
 def ordnerliste(c):
-    """{lesbarer Name: (Name auf der Leitung, Flags)}"""
-    erg = {}
+    erg = Ordnerliste()
     for zeile in ok(c.list(), "Ordnerliste"):
         if zeile is None or zeile == b"":
             continue
         if isinstance(zeile, tuple):
-            m, roh = re.match(rb'^\(([^)]*)\)', zeile[0]), zeile[1]
+            m, roh = re.match(rb'^\(([^)]*)\)(?: (NIL|"(?:[^"\\]|\\.)*"))?', zeile[0]), zeile[1]
         else:
             m = LISTE.fullmatch(zeile)
             roh = m[3] if m else b""
@@ -1826,7 +1887,11 @@ def ordnerliste(c):
             raise Stopp("Ordnerliste nicht lesbar.")
         if utf7_lesen(roh) in erg:
             raise Stopp("Mehrdeutige Ordnerliste.")
-        erg[utf7_lesen(roh)] = (roh, set(m[1].lower().split()))
+        name, trenner = utf7_lesen(roh), _trennzeichen(m[2])
+        erg[name] = (roh, set(m[1].lower().split()))
+        erg.teile[name] = _namensteile(roh, trenner)
+        if trenner:
+            erg.trenner.add(trenner.decode("ascii"))
     return erg
 
 
@@ -1856,13 +1921,15 @@ def pruefe_ziel(o):
     pruefe_ordner(o, ZIEL)
 
 
+_SYSTEMMERKMALE = {b"\\junk", b"\\trash", b"\\sent", b"\\drafts", b"\\archive", b"\\all", b"\\flagged", b"\\important"}
+
+
 def pruefe_ordner(o, target):
     if any(n != target and n.casefold() == target.casefold() for n in o):
         raise Stopp(f"Ordner „{target}“ hat eine uneindeutige Schreibweise.")
     if target in o:
         flags = o[target][1]
-        if flags & {b"\\noselect", b"\\junk", b"\\trash", b"\\sent", b"\\drafts",
-                    b"\\archive", b"\\all", b"\\flagged", b"\\important"}:
+        if flags & {b"\\noselect", *_SYSTEMMERKMALE}:
             raise Stopp("Ein Systemordner darf nicht als Filterziel verwendet werden.")
 
 
@@ -4712,8 +4779,9 @@ def _einrichtung_fragen(move_nachweis):
         {"schluessel": "themenordner", "typ": "liste", "standard": [],
          "nur_wenn": {"sortieren": ["vorschlagen", "automatisch"]}, "aenderbar": True,
          "frage": "In welche Themenordner darf ich behaltene Mails einsortieren? Den Ordner wähle ich je Mail nach "
-                  "dem Inhalt, im Zweifel bleibt sie im Posteingang. Fehlende Ordner lege ich beim ersten Gebrauch "
-                  "an. Leer lassen, wenn behaltene Mails immer liegen bleiben sollen."},
+                  "dem Inhalt, im Zweifel bleibt sie im Posteingang. Unterordner als Pfad, z. B. "
+                  "Finanzen/Rechnungen. Fehlende Ordner lege ich beim ersten Gebrauch an, fehlende Unterordner erst "
+                  "nach deinem Ja. Leer lassen, wenn behaltene Mails immer liegen bleiben sollen."},
         {"schluessel": "immer_behalten", "typ": "liste", "standard": list(IMMER_BEHALTEN_STANDARD),
          "frage": "Welche Absender sollen nie aussortiert werden? Teile der Absenderdomain, z. B. finanzamt "
                   "oder der Name deiner Bank."},
@@ -5186,15 +5254,84 @@ def _erlaubtes_thema(name):
     return name if name in THEMENORDNER else None
 
 
-def _finde_thema(o, name):
-    """Name auf dem Server (Umlaute können dort zerlegt sein) oder None."""
-    treffer = [n for n in o if unicodedata.normalize("NFC", n).casefold() == name.casefold()]
+def _pruefe_trennzeichen(o, name):
+    """Lässt sich der Name mit dem Trennzeichen dieses Servers eindeutig ausdrücken? Sonst Stopp."""
+    teile = name.split(PFAD)
+    if len(teile) > 1 and len(o.trenner) != 1:
+        raise Stopp(f"„{name}“: Der Server " + ("nennt mehrere Trennzeichen" if o.trenner else "kennt keine Unterordner")
+                    + ". Pfade sind hier nicht möglich. Nichts verschoben.")
+    for t in teile:
+        for x in o.trenner:
+            if x in t:
+                raise Stopp(f"„{name}“: „{t}“ enthält „{x}“, das Trennzeichen des Servers. Dieser Name wird nicht "
+                            "unterstützt. Nichts verschoben.")
+
+
+def _finde_stufe(o, teile):
+    """Servername des Ordners mit genau diesen Ebenen oder None. Umlaute können dort zerlegt sein."""
+    name, gesucht = PFAD.join(teile), [t.casefold() for t in teile]
+    treffer = [n for n in o if [t.casefold() for t in o.teile[n]] == gesucht]
+    if any(n not in treffer and unicodedata.normalize("NFC", n).casefold() == name.casefold() for n in o):
+        raise Stopp(f"Im Postfach gibt es einen Ordner, der „{name}“ heißt und das Zeichen „{PFAD}“ im Namen trägt. "
+                    "Er ist kein Unterordner und wird nicht unterstützt. Bitte umbenennen. Nichts verschoben.")
     if not treffer:
         return None
-    if len(treffer) > 1 or unicodedata.normalize("NFC", treffer[0]) != name:
+    if len(treffer) > 1 or PFAD.join(o.teile[treffer[0]]) != name:
         raise Stopp(f"Ordner „{name}“ hat eine uneindeutige Schreibweise. Nichts verschoben.")
-    pruefe_ordner(o, treffer[0])
+    if not _sauber_kodiert(o[treffer[0]][0]):
+        raise Stopp(f"Im Postfach sieht ein Ordner aus wie „{name}“, sein Name ist aber fehlerhaft kodiert. "
+                    "Bitte umbenennen. Nichts verschoben.")
     return treffer[0]
+
+
+def _finde_thema(o, name):
+    """Name auf dem Server oder None. Prüft auch alle Oberordner."""
+    _pruefe_trennzeichen(o, name)
+    teile = name.split(PFAD)
+    for i in range(1, len(teile)):
+        ober = _finde_stufe(o, teile[:i])
+        if ober is not None and o[ober][1] & _SYSTEMMERKMALE:
+            raise Stopp(f"„{name}“ liegt unter dem Systemordner „{ober}“. Nichts verschoben.")
+    real = _finde_stufe(o, teile)
+    if real is not None:
+        if o[real][1] & {b"\\noselect", b"\\nonexistent"}:
+            raise Stopp(f"„{name}“ enthält nur Unterordner und kann keine Mails aufnehmen. Nichts verschoben.")
+        pruefe_ordner(o, real)
+    return real
+
+
+def _fehlende_stufen(o, name):
+    teile = name.split(PFAD)
+    return [PFAD.join(teile[:i]) for i in range(1, len(teile) + 1) if _finde_stufe(o, teile[:i]) is None]
+
+
+def _pfad_anlegen(c, o, name):
+    """Fehlenden Unterordner samt Oberordnern anlegen, von oben nach unten. Nur nach themenordner --bestaetigen."""
+    trenner, = o.trenner
+    for stufe in _fehlende_stufen(o, name):
+        *oben, letzter = stufe.split(PFAD)
+        roh = utf7_schreiben(letzter)
+        if oben:
+            ober = _finde_stufe(o, oben)
+            if b"\\noinferiors" in o[ober][1]:
+                raise Stopp(f"„{ober}“ erlaubt keine Unterordner. „{stufe}“ nicht angelegt.")
+            roh = o[ober][0] + trenner.encode("ascii") + roh
+        ok(c.create(zitat(roh)), f"Ordner {stufe} anlegen")
+        o = ordnerliste(c)
+        if _finde_stufe(o, stufe.split(PFAD)) is None:
+            raise Stopp(f"Ordner „{stufe}“ angelegt, aber nicht in der Ordnerliste. Nichts verschoben.")
+        print(f"Ordner „{stufe}“ angelegt.")
+    return o
+
+
+def _pruefe_pfade(o, namen, kennungen):
+    """Stoppt, wenn ein Unterordner fehlt. Vor jeder Bewegung und bevor ein einfacher Ordner angelegt wird."""
+    fehlt = [n for n in dict.fromkeys(namen) if PFAD in n and _finde_thema(o, n) is None]
+    if fehlt:
+        raise Stopp("Themenordner fehlt im Postfach: "
+                    + ", ".join(f"„{n}“" + (" (war schon in Gebrauch)" if n in kennungen else "") for n in fehlt)
+                    + ". sortieren legt keine Unterordner an. Nichts verschoben. "
+                      "Nach dem Ja des Nutzers mit themenordner --bestaetigen anlegen.")
 
 
 def _themen_kennungen(z):
@@ -5207,9 +5344,10 @@ def _themen_kennungen_speichern(z, kennungen):
 
 
 def _thema_bereit(c, o, z, name):
-    """(Ordnerliste, Servername, UIDVALIDITY). Legt einen noch nie benutzten Ordner an. Stoppt, wenn ein
-    benutzter fehlt oder ersetzt wurde. Der Ordner ist danach lesend geöffnet."""
+    """(Ordnerliste, Servername, UIDVALIDITY). Legt einen noch nie benutzten einfachen Ordner an, nie einen
+    Unterordner. Stoppt, wenn ein benutzter fehlt oder ersetzt wurde. Der Ordner ist danach lesend geöffnet."""
     kennungen = _themen_kennungen(z)
+    _pruefe_pfade(o, [name], kennungen)
     real = _finde_thema(o, name)
     if real is None:
         if name in kennungen:
@@ -5438,6 +5576,7 @@ def cmd_sortieren(a, z):
                 print(f"{_GRENZE_ERREICHT} {len(offen)} offen.")
                 return 1 if fehler else 0
             frist_erreicht = False
+            _pruefe_pfade(o, [v["zielordner"] for _, v in offen], _themen_kennungen(z))
             # Alle Zielordner prüfen, bevor die erste Mail bewegt wird.
             for name in dict.fromkeys(v["zielordner"] for _, v in offen[:frei]):
                 if _frist_abgelaufen(c):
@@ -5518,8 +5657,29 @@ def cmd_vormerken(a, z):
     return 0
 
 
+def _thema_stand(c, o, name, kennungen):
+    """(Text, nutzbar) für die Übersicht."""
+    try:
+        real = _finde_thema(o, name)
+    except Stopp as ex:
+        return f"NICHT NUTZBAR. {ex}", False
+    if real is None:
+        stand = "FEHLT, war schon in Gebrauch" if name in kennungen else "fehlt, wird bei Bedarf angelegt"
+        if PFAD in name:
+            stand = "FEHLT, war schon in Gebrauch" if name in kennungen else "fehlt"
+            stand += ", wird erst mit themenordner --bestaetigen angelegt"
+            ober = _fehlende_stufen(o, name)[:-1]
+            if ober:
+                stand += " (samt " + ", ".join(f"„{x}“" for x in ober) + ")"
+        return stand, True
+    if name not in kennungen:
+        return "vorhanden, noch nicht benutzt", True
+    return "in Ordnung" if oeffne(c, o, real) == kennungen[name] else "ERSETZT", True
+
+
 def cmd_themenordner(a, z):
-    """Erlaubte Themenordner und ihr Stand auf dem Server. Bewegt nichts und legt nichts an."""
+    """Erlaubte Themenordner und ihr Stand auf dem Server. Bewegt nichts. Legt nur mit --bestaetigen an, und nur
+    einen fehlenden Unterordner samt Oberordnern."""
     if a.bestaetigen is not None and _erlaubtes_thema(a.bestaetigen) is None:
         raise Stopp("Dieser Ordner steht nicht in der Einstellung themenordner.")
     if not THEMENORDNER:
@@ -5532,22 +5692,24 @@ def cmd_themenordner(a, z):
                 raise Stopp("Begonnene Einsortierung ungeklärt. Erst sortieren --ausfuehren.")
             name = _erlaubtes_thema(a.bestaetigen)
             real = _finde_thema(o, name)
+            if real is None and PFAD in name:
+                o = _pfad_anlegen(c, o, name)
+                real = _finde_thema(o, name)
             kennungen.pop(name, None)
             if real is not None:
                 kennungen[name] = oeffne(c, o, real)
             _themen_kennungen_speichern(z, kennungen)
             print(f"„{name}“ bestätigt" + ("." if real is not None else ". Er fehlt und wird beim nächsten Einsortieren angelegt."))
             return 0
+        if any(PFAD in n for n in THEMENORDNER):
+            print("Trennzeichen laut Server: " + (", ".join(f"„{x}“" for x in sorted(o.trenner)) or "keines")
+                  + f". Pfade stehen hier immer mit „{PFAD}“.")
+        alle_nutzbar = True
         for name in THEMENORDNER:
-            real = _finde_thema(o, name)
-            if real is None:
-                stand = "FEHLT, war schon in Gebrauch" if name in kennungen else "fehlt, wird bei Bedarf angelegt"
-            elif name not in kennungen:
-                stand = "vorhanden, noch nicht benutzt"
-            else:
-                stand = "in Ordnung" if oeffne(c, o, real) == kennungen[name] else "ERSETZT"
+            stand, nutzbar = _thema_stand(c, o, name, kennungen)
+            alle_nutzbar &= nutzbar
             print(f"  {name}: {stand}")
-    return 0
+    return 0 if alle_nutzbar else 1
 
 
 # ---------- Abgebrochene Bewegungen klären ----------

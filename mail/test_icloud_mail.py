@@ -85,6 +85,8 @@ class Server(socketserver.ThreadingTCPServer):
         self.abbruch_bei, self.hook, self.gemischtes_fetch = abbruch_bei, hook, gemischtes_fetch
         self.login_ablehnen, self.ohne_flags = login_ablehnen, ohne_flags
         self.nachgereicht_flags, self.list_literal = nachgereicht_flags, list_literal
+        self.trenner = '"/"'     # Hierarchie-Trennzeichen in LIST, je Ordner mit "trenner" überschreibbar
+        self.create_nein = ()    # Diese Ordner legt der Server nicht an.
         self.befehle = []
         threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
 
@@ -151,11 +153,12 @@ class Sitzung(socketserver.StreamRequestHandler):
                     aus(t + (" OK angemeldet" if PW in rest else " NO falsch"))
             elif b == "LIST":
                 for n, info in s.ordner.items():
+                    tr = info.get("trenner", s.trenner)
                     if s.list_literal and n == s.list_literal:
                         nb = n.encode("ascii")
-                        aus(f'* LIST ({" ".join(info["attrs"])}) "/" {{{len(nb)}}}\r\n'.encode() + nb)
+                        aus(f'* LIST ({" ".join(info["attrs"])}) {tr} {{{len(nb)}}}\r\n'.encode() + nb)
                     else:
-                        aus(f'* LIST ({" ".join(info["attrs"])}) "/" "{n}"')
+                        aus(f'* LIST ({" ".join(info["attrs"])}) {tr} "{n}"')
                 aus(t + " OK fertig")
             elif b == "APPEND":
                 angabe = re.fullmatch(r'APPEND "([^"]+)" \(\\Seen\) \{(\d+)\}', rest)
@@ -172,7 +175,10 @@ class Sitzung(socketserver.StreamRequestHandler):
                 response = getattr(s, "append_response", f"[APPENDUID {s.ordner[ziel]['val']} {uid}]")
                 aus(f"{t} OK {response} fertig")
             elif b == "CREATE":
-                s.ordner[re.search(r'"(.+)"', rest)[1]] = {"val": 99, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren"], "mails": {}}
+                n = re.search(r'"(.+)"', rest)[1]
+                if n in s.ordner or n in s.create_nein:
+                    aus(t + " NO nicht angelegt"); continue
+                s.ordner[n] = {"val": 99, "next": 1, "modseq": 1, "attrs": ["\\HasNoChildren"], "mails": {}}
                 aus(t + " OK fertig")
             elif b in ("SELECT", "EXAMINE"):
                 n = re.search(r'"(.+)"', rest)[1]
@@ -4595,7 +4601,7 @@ class TestThemenordner(MailTestBasis):
 
     def test_einstellung_wird_geprueft(self):
         self.start()
-        for liste in ("Haus", [3], [""], [" Haus"], ["a/b"], ["Haus", "haus"], ["Notes"], ["INBOX"], ["Gefiltert"],
+        for liste in ("Haus", [3], [""], [" Haus"], ["a//b"], ["Haus", "haus"], ["Notes"], ["INBOX"], ["Gefiltert"],
                       ["x" * 65], ['a"b'], ["a\nb"], [f"o{i}" for i in range(51)]):
             (self.z / "a.json").write_text(json.dumps({"themenordner": liste}), encoding="utf-8")
             self.assertEqual(self.lauf("einrichten", "--speichern", self.z / "a.json"), 1, liste)
@@ -5069,6 +5075,359 @@ class TestThemenordner(MailTestBasis):
         self.assertEqual(self.vormerken((iid, "Haus")), 0, self.aus)
         self.ausfuehren()
         self.assertEqual(len(self.s.ordner["Haus"]["mails"]), 1)
+
+
+class TestUnterordner(MailTestBasis):
+    """Themenordner als Pfad. In Einstellungen und Entscheidungen immer mit „/“, auf der Leitung wie LIST es nennt."""
+    setUp, bereit, stelle_ein, lege = (TestThemenordner.setUp, TestThemenordner.bereit, TestThemenordner.stelle_ein,
+                                       TestThemenordner.lege)
+    ziel, vormerken, verlauf = TestThemenordner.ziel, TestThemenordner.vormerken, TestThemenordner.verlauf
+    moves, ausfuehren = TestThemenordner.moves, TestThemenordner.ausfuehren
+
+    def ordner(self, *namen, val=7, attrs=("\\HasNoChildren",), **mehr):
+        for n in namen:
+            self.s.ordner[n] = {"val": val, "next": 1, "modseq": 1, "attrs": list(attrs), "mails": {}, **mehr}
+
+    def angelegt(self):
+        return [re.search(r'"(.+)"', b)[1] for b in self.s.befehle if b.startswith("CREATE")]
+
+    def anzahl(self, name):
+        return len(self.s.ordner[name]["mails"])
+
+    def kennungen(self):
+        return m.lade(self.z / "ThemenKennungen.json", {}).get("ordner", {})
+
+    def einsortieren(self, *namen, code=0):
+        """Je Ordner eine neue Mail entscheiden und den Lauf ausführen."""
+        paare = list(zip(self.lege(len(namen)), namen))
+        self.assertEqual(self.ziel(*paare), 0, self.aus)
+        return self.ausfuehren(code)
+
+    # U1: vorhandene Unterordner
+    def test_vorhandene_unterordner_zweistufig_und_tiefer(self):
+        self.bereit("Haus", "Finanzen/Rechnungen", "Finanzen/Steuer/2025/Belege")
+        self.ordner("Finanzen", "Finanzen/Rechnungen", "Finanzen/Steuer", "Finanzen/Steuer/2025",
+                    "Finanzen/Steuer/2025/Belege")
+        self.einsortieren("Finanzen/Rechnungen", "Finanzen/Steuer/2025/Belege", "Haus")
+        self.assertEqual([self.anzahl(n) for n in ("Finanzen", "Finanzen/Rechnungen", "Finanzen/Steuer",
+                                                   "Finanzen/Steuer/2025", "Finanzen/Steuer/2025/Belege", "Haus")],
+                         [0, 1, 0, 0, 1, 1])
+        self.assertEqual(self.angelegt(), ["Haus"])  # nur der einfache Ordner, wie bisher
+        self.assertEqual(self.kennungen(), {"Finanzen/Rechnungen": 7, "Finanzen/Steuer/2025/Belege": 7, "Haus": 99})
+        self.assertEqual({v["ziel_ordner"] for v in self.verlauf().values()},
+                         {"Finanzen/Rechnungen", "Finanzen/Steuer/2025/Belege", "Haus"})
+
+    def test_oberordner_und_unterordner_sind_getrennte_ziele(self):
+        self.bereit("Finanzen", "Finanzen/Rechnungen")
+        self.ordner("Finanzen", val=11)
+        self.ordner("Finanzen/Rechnungen", val=12)
+        self.einsortieren("Finanzen", "Finanzen/Rechnungen", "Finanzen/Rechnungen")
+        self.assertEqual((self.anzahl("Finanzen"), self.anzahl("Finanzen/Rechnungen")), (1, 2))
+        self.assertEqual(self.kennungen(), {"Finanzen": 11, "Finanzen/Rechnungen": 12})
+
+    def test_umlaute_kaufmanns_und_und_list_literal(self):
+        self.bereit("Persönliches/Ämter & Co")
+        ober = m.utf7_schreiben(unicodedata.normalize("NFD", "Persönliches")).decode()
+        name = ober + "/" + m.utf7_schreiben("Ämter & Co").decode()
+        self.ordner(ober)
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Persönliches/Ämter & Co"), 0, self.aus)
+        self.assertEqual(self.angelegt(), [name])  # unter dem vorhandenen, zerlegt geschriebenen Oberordner
+        self.s.list_literal = name
+        self.einsortieren("Persönliches/Ämter & Co")
+        self.assertEqual(self.anzahl(name), 1)
+
+    # U2: fehlende Unterordner
+    def test_fehlender_unterordner_stoppt_und_wird_nie_beim_sortieren_angelegt(self):
+        self.bereit("Haus", "Finanzen/Steuer/2025")
+        aus = self.einsortieren("Haus", "Finanzen/Steuer/2025", code=1)
+        self.assertIn("„Finanzen/Steuer/2025“", aus)
+        self.assertIn("themenordner --bestaetigen", aus)
+        self.assertEqual((self.moves(), self.angelegt()), ([], []))
+        self.assertEqual({v["sortierung"] for v in self.verlauf().values()}, {"offen"})
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Steuer/2025"), 0, self.aus)
+        self.assertEqual(self.angelegt(), ["Finanzen", "Finanzen/Steuer", "Finanzen/Steuer/2025"])
+        self.assertEqual(self.moves(), [])
+        self.assertEqual(self.kennungen(), {"Finanzen/Steuer/2025": 99})
+        self.ausfuehren()
+        self.assertEqual((self.anzahl("Finanzen/Steuer/2025"), self.anzahl("Haus")), (1, 1))
+
+    def test_nur_fehlende_stufen_werden_angelegt(self):
+        self.bereit("Finanzen/Steuer/2025")
+        self.ordner("Finanzen", val=11)
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Steuer/2025"), 0, self.aus)
+        self.assertEqual(self.angelegt(), ["Finanzen/Steuer", "Finanzen/Steuer/2025"])
+        self.assertEqual(self.s.ordner["Finanzen"]["val"], 11)
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Steuer/2025"), 0, self.aus)
+        self.assertEqual(len(self.angelegt()), 2)
+
+    def test_abbruch_beim_anlegen_ist_wiederholbar(self):
+        self.bereit("Finanzen/Steuer/2025")
+        self.s.create_nein = ("Finanzen/Steuer/2025",)
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Steuer/2025"), 1)
+        self.assertIn("Ordner „Finanzen/Steuer“ angelegt.", self.aus)
+        self.assertIn("Finanzen/Steuer/2025 anlegen fehlgeschlagen", self.aus)
+        self.assertEqual(self.kennungen(), {})
+        self.s.create_nein = ()
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Steuer/2025"), 0, self.aus)
+        self.assertEqual(self.angelegt().count("Finanzen/Steuer"), 1)
+
+    def test_fehlender_pfad_blockiert_auch_hinter_der_hoechstgrenze(self):
+        self.bereit("Haus", "Finanzen/Rechnungen")
+        with mock.patch.object(m, "MAX_VERSCHIEBEN", 2):
+            self.einsortieren("Haus", "Haus", "Finanzen/Rechnungen", code=1)
+            self.assertEqual(self.moves(), [])
+
+    def test_unterordner_verschwindet_waehrend_des_laufs(self):
+        self.bereit("Haus", "Finanzen/Rechnungen")
+        self.ordner("Finanzen", "Finanzen/Rechnungen")
+        # Beim Anlegen von „Haus“ liest der Lauf die Ordnerliste neu. Der Unterordner ist dann schon weg.
+        self.s.hook = lambda b, rest, s, name, akt: b == "CREATE" and s.ordner.pop("Finanzen/Rechnungen", None)
+        self.assertIn("„Finanzen/Rechnungen“", self.einsortieren("Haus", "Finanzen/Rechnungen", code=1))
+        self.assertEqual((self.moves(), self.angelegt()), ([], ["Haus"]))
+
+    def test_nicht_freigegebener_pfad_wird_nicht_angelegt(self):
+        self.bereit("Finanzen/Rechnungen")
+        for name in ("Finanzen", "Finanzen/Steuer", "Finanzen/Rechnungen/2025", "finanzen/rechnungen"):
+            self.assertEqual(self.lauf("themenordner", "--bestaetigen", name), 1, name)
+        self.assertEqual(self.angelegt(), [])
+
+    # U3: Trennzeichen
+    def test_trennzeichen_kommt_vom_server(self):
+        for angabe, zeichen in (('"."', "."), ('"\\\\"', "\\\\")):
+            with self.subTest(zeichen):
+                self.bereit("Finanzen/Rechnungen", "Haus")
+                self.s.trenner = angabe
+                self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Rechnungen"), 0, self.aus)
+                self.assertEqual(self.angelegt(), ["Finanzen", f"Finanzen{zeichen}Rechnungen"])
+                if zeichen == ".":  # Der Testserver liest Backslashs in Ordnernamen nicht zurück.
+                    self.einsortieren("Finanzen/Rechnungen", "Haus")
+                    self.assertEqual((self.anzahl("Finanzen.Rechnungen"), self.anzahl("Haus")), (1, 1))
+                    self.assertEqual(self.kennungen(), {"Finanzen/Rechnungen": 99, "Haus": 99})
+                    self.assertEqual(self.lauf("themenordner"), 0)
+                    self.assertIn("Trennzeichen laut Server: „.“", self.aus)
+
+    def test_name_mit_trennzeichen_wird_gemeldet(self):
+        for name in ("Haus-Garten", "Finanzen/Rechnungen-Alt"):
+            with self.subTest(name):
+                self.bereit(name)
+                self.s.trenner = '"-"'
+                self.ordner(name.replace("/", "-"))  # auf diesem Server ein verschachtelter Ordner
+                self.assertIn("Trennzeichen des Servers", self.einsortieren(name, code=1))
+                self.assertEqual(self.lauf("themenordner", "--bestaetigen", name), 1)
+                self.assertEqual((self.moves(), self.angelegt()), ([], []))
+
+    def test_kodierter_schraegstrich_ist_kein_unterordner(self):
+        # Der Server zeigt einen Ordner, dessen Name selbst „/“ enthält. Lesbar sieht er aus wie der Pfad.
+        for trenner in ('"/"', '"."'):
+            with self.subTest(trenner):
+                self.bereit("Finanzen/Rechnungen")
+                self.s.trenner = trenner
+                self.ordner("Finanzen", "Finanzen&AC8-Rechnungen")
+                self.assertIn("kein Unterordner", self.einsortieren("Finanzen/Rechnungen", code=1))
+                self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Rechnungen"), 1)
+                self.assertEqual((self.moves(), self.angelegt()), ([], []))
+                self.assertEqual(self.anzahl("Finanzen&AC8-Rechnungen"), 0)
+
+    def test_kodierung_auf_der_leitung_ist_kein_trennzeichen(self):
+        # Prüfbericht Runde 12: „ö“ und „&“ stehen auf der Leitung als „&APY-“ und „&-“. Der Name enthält kein „-“.
+        self.bereit("Persönliches", "Konto & Co", "Haus/Persönliches")
+        self.s.trenner = '"-"'
+        self.ordner("Pers&APY-nliches", "Konto &- Co", "Haus")
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Haus/Persönliches"), 0, self.aus)
+        self.assertEqual(self.angelegt(), ["Haus-Pers&APY-nliches"])
+        self.einsortieren("Persönliches", "Konto & Co", "Haus/Persönliches")
+        self.assertEqual([self.anzahl(n) for n in ("Pers&APY-nliches", "Konto &- Co", "Haus-Pers&APY-nliches", "Haus")],
+                         [1, 1, 1, 0])
+
+    def test_fehlerhaft_kodierter_name_ist_nie_ziel(self):
+        # Prüfbericht Runde 12: Lesbar heißt der Ordner wie das Ziel, auf der Leitung ist er ein anderer.
+        for name, roh in (("Haus", "Haus&!!!!-"), ("Haus/Garten", "Haus/Garten&!!!!-"), ("Haus/Garten", "Haus&!!!!-/Garten"),
+                          ("Persönliches", "Pers&APZ-nliches")):
+            with self.subTest(roh):
+                self.bereit(name)
+                self.ordner(roh)
+                self.assertIn("fehlerhaft kodiert", self.einsortieren(name, code=1))
+                self.assertEqual((self.moves(), self.angelegt()), ([], []))
+        self.bereit("Ä & Ö")  # Mehrere Zeichen in einem Abschnitt sind unüblich, aber eindeutig.
+        self.ordner("&AMQAIAAmACAA1g-")
+        self.einsortieren("Ä & Ö")
+        self.assertEqual(self.anzahl("&AMQAIAAmACAA1g-"), 1)
+
+    def test_server_ohne_oder_mit_mehreren_trennzeichen(self):
+        self.bereit("Haus", "Finanzen/Rechnungen")
+        self.s.trenner = "NIL"
+        self.assertIn("kennt keine Unterordner", self.einsortieren("Finanzen/Rechnungen", code=1))
+        self.s.trenner = '"/"'
+        self.s.ordner["Junk"]["trenner"] = '"."'
+        self.assertIn("mehrere Trennzeichen", self.ausfuehren(1))
+        self.assertEqual((self.moves(), self.angelegt()), ([], []))
+        self.s.ordner["Junk"]["trenner"] = "NIL"  # INBOX oder Junk ohne Hierarchie stört nicht
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Rechnungen"), 0, self.aus)
+        self.ausfuehren()
+
+    def test_einfache_ordner_brauchen_kein_trennzeichen(self):
+        for angabe in ("NIL", '""', '"ab"'):
+            with self.subTest(angabe):
+                self.bereit("Haus")
+                self.s.trenner = angabe
+                self.einsortieren("Haus")
+                self.assertEqual(self.anzahl("Haus"), 1)
+
+    # U4: Kennung je vollständigem Pfad
+    def test_ersetzter_unterordner_stoppt_vor_jeder_bewegung(self):
+        self.bereit("Finanzen/Belege", "Reisen/Belege")
+        self.ordner("Finanzen", "Reisen", "Finanzen/Belege", "Reisen/Belege")
+        self.einsortieren("Finanzen/Belege", "Reisen/Belege")
+        self.s.ordner["Reisen/Belege"]["val"] = 77
+        aus = self.einsortieren("Finanzen/Belege", "Reisen/Belege", code=1)
+        self.assertIn("„Reisen/Belege“ wurde ersetzt", aus)
+        self.assertEqual(len(self.moves()), 2)
+        self.assertEqual(self.lauf("themenordner"), 0)
+        self.assertIn("Finanzen/Belege: in Ordnung", self.aus)
+        self.assertIn("Reisen/Belege: ERSETZT", self.aus)
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Reisen/Belege"), 0)
+        self.assertEqual(self.kennungen(), {"Finanzen/Belege": 7, "Reisen/Belege": 77})
+        self.ausfuehren()
+        self.assertEqual((self.anzahl("Finanzen/Belege"), self.anzahl("Reisen/Belege")), (2, 2))
+
+    def test_verschwundener_unterordner(self):
+        self.bereit("Finanzen/Belege")
+        self.ordner("Finanzen", "Finanzen/Belege")
+        self.einsortieren("Finanzen/Belege")
+        self.s.ordner["Geld"], self.s.ordner["Geld/Belege"] = (self.s.ordner.pop("Finanzen"),
+                                                               self.s.ordner.pop("Finanzen/Belege"))
+        self.assertIn("war schon in Gebrauch", self.einsortieren("Finanzen/Belege", code=1))
+        self.assertEqual(self.lauf("themenordner"), 0)
+        self.assertIn("Finanzen/Belege: FEHLT, war schon in Gebrauch", self.aus)
+        self.assertEqual((len(self.moves()), self.angelegt()), (1, []))
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Belege"), 0, self.aus)
+        self.ausfuehren()
+        self.assertEqual((self.anzahl("Finanzen/Belege"), self.anzahl("Geld/Belege")), (1, 1))
+
+    # U5: Schutzregeln
+    def test_einstellung_prueft_pfade(self):
+        self.start()
+        for liste in (["/Haus"], ["Haus/"], ["Haus//Garten"], ["Haus/ Garten"], ["Haus /Garten"], ["Haus/../Garten"],
+                      ["INBOX/Haus"], ["Junk/Haus"], ["Archive/2025"], ["Papierkorb/Alt"], ["Gefiltert/Haus"],
+                      ["gefiltert/Haus"], ["Zugangsdaten"], ["Zugangsdaten/Bank"], ["Haus/zugangsdaten"],
+                      ["Haus/ZUGANGSDATEN/Alt"], ["Haus/Garten", "Haus/garten"], ["Haus/Garten", "haus/Keller"],
+                      ["haus", "Haus/Garten"], ["Haus/" + "x" * 65], ["/".join("abcdefghi")], ["Haus\\Garten"]):
+            (self.z / "a.json").write_text(json.dumps({"themenordner": liste}), encoding="utf-8")
+            self.assertEqual(self.lauf("einrichten", "--speichern", self.z / "a.json"), 1, liste)
+            self.assertFalse((self.z / "einstellungen.json").exists())
+            m.THEMENORDNER = ()
+        gut = ["Haus", "Haus/Garten", "Haus/Archiv", "/".join("abcdefgh"), "Konto & Sicherheit/Persönliches"]
+        (self.z / "a.json").write_text(json.dumps({"themenordner": gut}), encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", self.z / "a.json"), 0, self.aus)
+        self.assertEqual(json.loads((self.z / "einstellungen.json").read_text(encoding="utf-8"))["themenordner"], gut)
+
+    def test_entscheiden_und_vormerken_nur_exakte_pfade(self):
+        self.bereit("Finanzen/Rechnungen")
+        e, = self.lege()
+        for name in ("Finanzen", "Rechnungen", "finanzen/Rechnungen", "Finanzen/Rechnungen/2025", "Finanzen.Rechnungen",
+                     "Finanzen/Rechnungen/", "Zugangsdaten"):
+            self.assertEqual(self.ziel((e, name)), 1, name)
+        self.assertEqual(self.ziel((e,)), 0)
+        self.assertEqual(self.vormerken((e["instanz_id"], "Finanzen")), 1)
+        self.assertEqual(self.vormerken((e["instanz_id"], "Finanzen/Rechnungen")), 0, self.aus)
+        self.assertEqual(self.verlauf(e)["zielordner"], "Finanzen/Rechnungen")
+
+    def test_systemordner_und_behaelter_im_pfad(self):
+        for attr in ("\\Junk", "\\Trash", "\\Archive"):
+            with self.subTest(attr):
+                self.bereit("Alt/Haus")
+                if attr == "\\Junk":
+                    del self.s.ordner["Junk"]
+                self.ordner("Alt", attrs=(attr,))
+                self.ordner("Alt/Haus")
+                self.assertIn("unter dem Systemordner", self.einsortieren("Alt/Haus", code=1))
+                self.assertEqual(self.moves(), [])
+        self.bereit("Alt/Haus")
+        self.ordner("Alt", attrs=("\\Noselect",))   # Ein reiner Behälter ist als Oberordner in Ordnung,
+        self.ordner("Alt/Haus")
+        self.einsortieren("Alt/Haus")
+        self.assertEqual(self.anzahl("Alt/Haus"), 1)
+        self.s.ordner["Alt/Haus"]["attrs"] = ["\\Noselect"]  # als Ziel nicht.
+        self.assertIn("keine Mails aufnehmen", self.einsortieren("Alt/Haus", code=1))
+
+    def test_oberordner_ohne_unterordner(self):
+        self.bereit("Finanzen/Rechnungen")
+        self.ordner("Finanzen", attrs=("\\Noinferiors",))
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Rechnungen"), 1)
+        self.assertIn("erlaubt keine Unterordner", self.aus)
+        self.assertEqual(self.angelegt(), [])
+
+    def test_oberordner_in_anderer_schreibweise(self):
+        self.bereit("Finanzen/Rechnungen")
+        self.ordner("finanzen")
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Finanzen/Rechnungen"), 1)
+        self.assertIn("uneindeutige Schreibweise", self.aus)
+        self.assertEqual(self.angelegt(), [])
+
+    def test_unterordner_ist_nie_quelle(self):
+        self.bereit("Finanzen/Rechnungen", "Finanzen/Steuer")
+        self.ordner("Finanzen", "Finanzen/Rechnungen", "Finanzen/Steuer")
+        roh = mail("Amt <post@amt.test>", "Vorgang")
+        uid = self.s.neu("Finanzen/Rechnungen", roh)
+        e, = self.lege()
+        self.ziel((e,))
+        v = self.verlauf()
+        h = m.sha(roh)
+        iid = m.instanz_id("Finanzen/Rechnungen", 7, uid, h)
+        v[iid] = {**v[e["instanz_id"]], "sha256": h, "ordner": "Finanzen/Rechnungen", "uidvalidity": 7, "uid": uid,
+                  "zielordner": "Finanzen/Steuer", "sortierung": "offen"}
+        m.schreibe(self.z / "Verlauf.json", v)
+        self.assertIn("Quellordner ist weder INBOX", self.ausfuehren(1))
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Finanzen/Rechnungen", "--uid", uid), 1)
+        self.assertEqual((self.moves(), self.anzahl("Finanzen/Rechnungen")), ([], 1))
+
+    def test_gemeinsame_grenze_gilt_auch_fuer_pfade(self):
+        self.bereit("Haus", "Finanzen/Rechnungen")
+        self.ordner("Finanzen", "Finanzen/Rechnungen")
+        self.ziel(*zip(self.lege(22), ["Finanzen/Rechnungen", "Haus"] * 11))
+        self.ausfuehren()
+        self.assertEqual(len(self.moves()), 20)
+        self.assertIn("Höchstgrenze", self.ausfuehren())
+        self.assertEqual(len(self.moves()), 20)
+
+    # U6: Übersicht
+    def test_uebersicht_kennzeichnet_vorhandene_und_fehlende_pfade(self):
+        self.bereit("Haus", "Finanzen/Rechnungen", "Finanzen/Steuer", "Reisen/2025/Tickets")
+        self.ordner("Finanzen", "Finanzen/Rechnungen")
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("themenordner"), 0, self.aus)
+        for zeile in ("Trennzeichen laut Server: „/“", "  Haus: fehlt, wird bei Bedarf angelegt\n",
+                      "  Finanzen/Rechnungen: vorhanden, noch nicht benutzt\n",
+                      "  Finanzen/Steuer: fehlt, wird erst mit themenordner --bestaetigen angelegt\n",
+                      "  Reisen/2025/Tickets: fehlt, wird erst mit themenordner --bestaetigen angelegt "
+                      "(samt „Reisen“, „Reisen/2025“)\n"):
+            self.assertIn(zeile, self.aus)
+        self.assertEqual((self.moves(), self.angelegt()), ([], []))
+
+    def test_uebersicht_zeigt_auch_neben_nicht_nutzbaren_pfaden(self):
+        self.bereit("Alt/Haus", "Finanzen/Rechnungen")
+        self.ordner("Alt", attrs=("\\Archive",))
+        self.ordner("Finanzen", "Finanzen/Rechnungen")
+        self.assertEqual(self.lauf("themenordner"), 1)
+        self.assertIn("Alt/Haus: NICHT NUTZBAR", self.aus)
+        self.assertIn("Finanzen/Rechnungen: vorhanden", self.aus)
+
+    # U7: Abbruch
+    def test_abbruch_nach_move_in_unterordner(self):
+        for befehl in (("sortieren", "--ausfuehren"), ("klaeren",)):
+            with self.subTest(befehl[0]):
+                self.bereit("Finanzen/Rechnungen")
+                self.s.trenner = '"."'
+                self.ordner("Finanzen", "Finanzen.Rechnungen")
+                (self.z / "Verlauf.json").unlink(missing_ok=True)
+                (self.z / "ThemenKennungen.json").unlink(missing_ok=True)
+                self.s.abbruch_bei = "move_nach"
+                self.einsortieren("Finanzen/Rechnungen", code=1)
+                self.assertEqual(self.lauf(*befehl), 0, self.aus)
+                v, = self.verlauf().values()
+                self.assertEqual((v["status"], v["ziel_ordner"], v["ziel_uidvalidity"]),
+                                 ("einsortiert", "Finanzen/Rechnungen", 7))
+                self.assertEqual(len(self.moves()), 1)
 
 
 class TestFehlerfall(MailTestBasis):
