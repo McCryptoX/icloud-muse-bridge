@@ -850,7 +850,7 @@ class HttpSchicht(unittest.TestCase):
         def __exit__(self, *a):
             return False
 
-        def read(self):
+        def read(self, n=-1):
             return b"<ok/>"
 
     def ablauf(self, folge, methode="REPORT", url="https://p42-caldav.icloud.com/a/b/", **kw):
@@ -904,7 +904,72 @@ class HttpSchicht(unittest.TestCase):
         self.assertEqual((erg[0], len(aufrufe)), (412, 2))
 
 
+    def echte_antwort(self, inhalt, laenge=None):
+        """HTTPResponse der Standardbibliothek, ohne Netz."""
+        class Buchse:
+            def makefile(self, *a, **kw):
+                return io.BytesIO(b"HTTP/1.1 207 X\r\nContent-Length: %d\r\n\r\n" % (laenge or len(inhalt)) + inhalt)
+        ant = k.http.client.HTTPResponse(Buchse())
+        ant.begin()
+        return ant
+
+    def test_antwort_mit_grenze_und_abbruch(self):
+        with mock.patch.object(k, "MAX_ANTWORT", 100):
+            erg, aufrufe = self.ablauf([self.echte_antwort(b"x" * 100)])
+            self.assertEqual((erg[2], len(aufrufe)), (b"x" * 100, 1))
+            erg, aufrufe = self.ablauf([self.echte_antwort(b"x" * 101)])
+            self.assertEqual((erg.art, len(aufrufe)), ("server", 1))
+            self.assertIn("größer als", str(erg))
+            # Nach einem PUT zählt nur der Status, der Termin ist schon gespeichert.
+            erg, _ = self.ablauf([self.echte_antwort(b"x" * 101)], methode="PUT", url=HOST + HOME + "home/a.ics",
+                                 koerper=b"x", kopf={"If-None-Match": "*"})
+            self.assertEqual(erg[0], 207)
+        # Abbruch mitten in der Antwort: zweiter Versuch, nie die halbe Antwort liefern.
+        erg, aufrufe = self.ablauf([self.echte_antwort(b"<halb", 50), self.echte_antwort(b"<ok/>")])
+        self.assertEqual((erg[2], len(aufrufe)), (b"<ok/>", 2))
+
+
 class Parser(unittest.TestCase):
+    BEGINN = "DTSTART:20261231T100000Z\r\n"
+
+    @staticmethod
+    def termin(uid, inhalt, ende="END:VEVENT\r\n"):
+        return f"BEGIN:VEVENT\r\nUID:{uid}\r\n{inhalt}{ende}"
+
+    def test_defekter_termin_verdeckt_keinen_anderen(self):
+        b, gut = self.BEGINN, self.termin("gut", self.BEGINN)
+        for name, schlecht in {
+            "Dauer in Tagen": self.termin("x", b + "DURATION:P99999999999D\r\n"),
+            "Dauer in Wochen": self.termin("x", b + "DURATION:-P999999999999W\r\n"),
+            "Ende über Datumsbereich": self.termin("x", b + "DURATION:P9999999D\r\n"),
+            "Beginn 9999": self.termin("x", "DTSTART:99991231T235900Z\r\n"),
+            "DTEND 9999": self.termin("x", b + "DTEND:99991231T235900Z\r\n"),
+            "ganztägig 9999": self.termin("x", "DTSTART;VALUE=DATE:99991231\r\nDURATION:P1D\r\n"),
+            "Jahr 1 östlich": self.termin("x", "DTSTART;TZID=Asia/Tokyo:00010101T000000\r\n"),
+            "ohne Beginn": self.termin("x", ""),
+            "ohne Ende": self.termin("x", b, ende=""),
+            "Erinnerung offen": self.termin("x", b + "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\n"),
+        }.items():
+            for text in (schlecht + gut, gut + schlecht):
+                with self.subTest(name, zuerst=text[:20]):
+                    termine, defekt = k._ics_auswerten(f"BEGIN:VCALENDAR\r\n{text}END:VCALENDAR\r\n", "K")
+                    self.assertEqual(([t["id"] for t in termine], defekt), (["gut"], 1))
+
+    def test_unsinnige_erinnerung_laesst_termin_lesbar(self):
+        text = self.termin("x", self.BEGINN + "BEGIN:VALARM\r\nTRIGGER:-P99999999999D\r\nEND:VALARM\r\n"
+                           "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n")
+        (t,), defekt = k._ics_auswerten(text, "K")
+        self.assertEqual((t["erinnerungen_min"], defekt), ([5], 0))
+
+    def test_entfalten_ist_linear(self):
+        # Linear unter 0,1 s, quadratisch weit über 10 s. Rechenzeit statt Uhrzeit, damit Last nicht stört.
+        import time as uhr
+        text = "DESCRIPTION:a" + "\n bbbbbbbbbb" * 300_000
+        beginn = uhr.process_time()
+        zeile, = k._entfalten(text)
+        self.assertLess(uhr.process_time() - beginn, 5)
+        self.assertEqual(zeile, "DESCRIPTION:a" + "bbbbbbbbbb" * 300_000)
+
     def test_escapes_hin_und_zurueck(self):
         text = "Treffen; Raum 3, 2. OG\nBitte pünktlich \\ danke"
         self.assertEqual(k._text_dekodieren(k._ics_escape(text)), text)

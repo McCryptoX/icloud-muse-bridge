@@ -95,10 +95,11 @@ SCHREIB_KALENDER: set[str] = set()    # aus einstellungen.json "schreiben"
 VORSCHAU_TAGE: dict[str, int] = {}    # aus "vorschau_tage", z. B. {"Abfallkalender": 2}
 EINSTELLUNGS_SCHLUESSEL = ("lesen", "schreiben", "vorschau_tage")
 NS = {"D": "DAV:", "C": "urn:ietf:params:xml:ns:caldav"}
-VERSION = "1.8.2"
+VERSION = "1.8.3"
 USER_AGENT = f"icloud-kalender/{VERSION}"
 PRODID = "-//icloud-kalender//Muse//DE"
 TIMEOUT_S = 20
+MAX_ANTWORT = 32 * 1024 * 1024  # Bytes je Serverantwort
 WIEDERHOLEN_NACH_S = 2
 WOCHENTAGE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag",
               "Freitag", "Samstag", "Sonntag"]
@@ -705,7 +706,14 @@ class Sitzung:
             stoerung: Fehler
             try:
                 with urllib.request.urlopen(req, timeout=TIMEOUT_S) as ant:
-                    return ant.status, ant.headers.get("Location", ""), ant.read()
+                    daten = ant.read(MAX_ANTWORT + 1)
+                    if len(daten) > MAX_ANTWORT and methode not in ("PUT", "DELETE"):
+                        raise Fehler(f"Antwort des Servers ist größer als {MAX_ANTWORT // 1048576} MB. "
+                                     "Kürzeren Zeitraum oder weniger Kalender abfragen.", "server")
+                    if len(daten) <= MAX_ANTWORT and getattr(ant, "length", None):
+                        # read(n) meldet einen Abbruch mitten in der Antwort nicht selbst, read() schon.
+                        raise http.client.IncompleteRead(daten, ant.length)
+                    return ant.status, ant.headers.get("Location", ""), daten
             except urllib.error.HTTPError as e:
                 e.close()
                 if e.code in (301, 302, 307, 308):
@@ -902,13 +910,13 @@ def kalender_ermitteln(sitzung: Sitzung, benutzer: str,
 # ---------------------------------------------------------------- iCalendar --
 
 def _entfalten(text: str) -> list[str]:
-    zeilen: list[str] = []
+    zeilen: list[list[str]] = []  # Stücke erst am Ende verbinden, sonst quadratische Laufzeit
     for roh in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if roh.startswith((" ", "\t")) and zeilen:
-            zeilen[-1] += roh[1:]
+            zeilen[-1].append(roh[1:])
         elif roh.strip():
-            zeilen.append(roh)
-    return zeilen
+            zeilen.append([roh])
+    return ["".join(stuecke) for stuecke in zeilen]
 
 
 def _zeile_zerlegen(zeile: str) -> tuple[str, dict[str, str], str] | None:
@@ -1025,7 +1033,9 @@ def _termine_auswerten(wurzel, kalendername: str) -> tuple[list[dict], int]:
 
 
 def _ics_auswerten(text: str, kalendername: str) -> tuple[list[dict], int]:
-    """Liefert (Termine, Anzahl nicht lesbarer Termine) aus iCalendar-Text."""
+    """Liefert (Termine, Anzahl nicht lesbarer Termine) aus iCalendar-Text.
+
+    Jeder begonnene Termin wird entweder geliefert oder als nicht lesbar gezählt."""
     ergebnisse: list[dict] = []
     defekt = 0
     props: dict | None = None
@@ -1036,23 +1046,27 @@ def _ics_auswerten(text: str, kalendername: str) -> tuple[list[dict], int]:
             continue
         name, param, wert = teil
         if name == "BEGIN":
-            if wert.strip().upper() == "VEVENT" and props is None:
+            if wert.strip().upper() == "VEVENT":
+                if props is not None:
+                    defekt += 1  # voriger Termin ohne Ende
                 props, stapel = {}, []
             elif props is not None:
                 stapel.append(wert.strip().upper())
             continue
         if name == "END" and props is not None:
-            if stapel:
-                stapel.pop()
-                continue
             if wert.strip().upper() == "VEVENT":
                 try:
-                    termin = _termin_bauen(props, kalendername)
-                    if termin is not None:
-                        ergebnisse.append(termin)
-                except (ValueError, KeyError):
+                    # Bei offener Unterkomponente (VALARM ohne Ende) können Angaben fehlen, etwa die Absage.
+                    termin = None if stapel else _termin_bauen(props, kalendername)
+                except (ValueError, KeyError, OverflowError):
+                    termin = None
+                if termin is not None:
+                    ergebnisse.append(termin)
+                else:
                     defekt += 1
                 props = None
+            elif stapel:
+                stapel.pop()
             continue
         if props is None:
             continue
@@ -1060,6 +1074,8 @@ def _ics_auswerten(text: str, kalendername: str) -> tuple[list[dict], int]:
             props[name] = (wert, param)
         elif stapel == ["VALARM"] and name == "TRIGGER":
             props.setdefault("_ALARME", []).append((wert, param))
+    if props is not None:
+        defekt += 1  # Text endet mitten im Termin
     return ergebnisse, defekt
 
 
@@ -1111,7 +1127,10 @@ def _termin_bauen(props: dict, kalendername: str) -> dict | None:
         if (param.get("VALUE", "").upper() == "DATE-TIME"
                 or param.get("RELATED", "START").upper() != "START"):
             continue  # nur "x Minuten vor Beginn" auswerten
-        td = _dauer(wert)
+        try:
+            td = _dauer(wert)
+        except OverflowError:
+            continue  # unsinnige Erinnerung, der Termin selbst bleibt lesbar
         if td is not None and td <= timedelta(0):
             minuten.append(int(-td.total_seconds() // 60))
     if minuten:

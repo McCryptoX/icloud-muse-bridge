@@ -1,4 +1,4 @@
-# Kalenderbetrieb · 1.8.2
+# Kalenderbetrieb · 1.8.3
 
 Lesen, Anlegen, Ändern/Verschieben und Löschen von iCloud-Terminen per CalDAV. Nur Python-Standardbibliothek, Python ≥ 3.9 mit Zeitzonendaten (`tzdata`).
 
@@ -49,6 +49,7 @@ S loeschen --kalender K --id ID [--probe]
 
 - Beim Anlegen ohne `--von` entsteht ein ganztägiger Termin. `--tage` gilt dabei für die Dauer in Tagen. Ein Termin mit Uhrzeit dauert standardmäßig 60 Minuten. `--ganztaegig` und `--von` schließen sich aus. Nicht existierende oder doppelte Berliner Ortszeiten werden bei der Zeiteingabe abgelehnt. Minuten zählen als verstrichene Zeit.
 - Bei `termine` ohne `--tage` gilt `vorschau_tage` nur für genau einen angefragten Kalender. Sonst gilt ein Tag.
+- `termine_nicht_lesbar` nennt die Zahl der Termine, die das Programm nicht auswerten konnte (kaputte oder unsinnige Zeitangaben, abgeschnittener Text). Die übrigen Termine stimmen. Dem Nutzer sagen, dass etwas fehlt und er in der Kalender-App nachsehen soll. Den Tag dann nie als frei melden.
 - Beim Verschieben bleiben Uhrzeit und Dauer erhalten, wenn sie nicht angegeben werden. Erinnerungen, Notizen und unbekannte Felder bleiben unverändert.
 - Die `id` stammt aus der Ausgabe von `termine` (oder `anlegen`). Eine Kennung mit Leerzeichen am Rand gibt das Programm nicht als `id` aus, sondern setzt `hinweis_id`. Sonst sähen zwei verschiedene Termine gleich aus. Solche Termine nur in der Kalender-App ändern.
 - Bei `aendern --notiz` zeigt die Ausgabe (auch mit `--probe`) unter `notiz` die alte und die neue Notiz. `null` heißt keine Notiz.
