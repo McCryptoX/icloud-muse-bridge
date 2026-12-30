@@ -5322,5 +5322,59 @@ class TestRunde2B7(MailTestBasis):
                 self.assertNotIn("geheim", self.aus)
 
 
+class TestRunde2B8(MailTestBasis):
+    def test_b8_raeumt_nur_eigene_regulaere_tmp_dateien_auf(self):
+        self.start()
+        m.schreibe(self.z / "Verlauf.json", {})
+        rest = self.z / ".tmp-alt"
+        rest.write_text("privat", encoding="utf-8")
+        behalten = self.z / "behalten.txt"
+        behalten.write_text("ok", encoding="utf-8")
+        ziel = self.z / "extern.txt"
+        ziel.write_text("UNVERAENDERT", encoding="utf-8")
+        link = self.z / ".tmp-link"
+        link.symlink_to(ziel)
+        ordner = self.z / ".tmp-dir"
+        ordner.mkdir()
+
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertFalse(rest.exists())
+        self.assertTrue(behalten.exists())
+        self.assertEqual(m.lade(self.z / "Verlauf.json", None), {})
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(ziel.read_text(encoding="utf-8"), "UNVERAENDERT")
+        self.assertTrue(ordner.is_dir())
+
+    def test_b8_laesst_fremde_tmp_datei_und_aktive_zugangssperre_in_ruhe(self):
+        import fcntl
+        self.start()
+        fremd = self.z / ".tmp-fremd"
+        fremd.write_text("fremd", encoding="utf-8")
+        echt_lstat = os.lstat
+
+        def fake_lstat(pfad, *a, **kw):
+            st = echt_lstat(pfad, *a, **kw)
+            if os.path.basename(os.fspath(pfad)) == ".tmp-fremd":
+                return mock.Mock(st_mode=st.st_mode, st_uid=os.getuid() + 1)
+            return st
+
+        with mock.patch("os.lstat", side_effect=fake_lstat):
+            with m.sperre(self.z):
+                pass
+        self.assertTrue(fremd.exists())
+
+        # Aktive .zugang.sperre: laufende Umstellung nicht stören.
+        with open(self.z / ".zugang.sperre", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with m.sperre(self.z):
+                pass
+        self.assertTrue(fremd.exists())
+
+        # Ohne fremden Besitzer und ohne Zugangssperre wird sie entfernt.
+        with m.sperre(self.z):
+            pass
+        self.assertFalse(fremd.exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

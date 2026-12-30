@@ -374,6 +374,32 @@ def schreibe(pfad, inhalt):
             os.unlink(tmp)
 
 
+def _raeume_tmp_auf(zustand):
+    """Entfernt verwaiste eigene reguläre .tmp-*-Dateien unter der Laufsperre (keine Symlinks)."""
+    try:
+        zfd = os.open(zustand / ".zugang.sperre", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    try:
+        try:
+            fcntl.flock(zfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        uid = os.getuid()
+        with os.scandir(zustand) as eintraege:
+            for eintrag in eintraege:
+                if not eintrag.name.startswith(".tmp-"):
+                    continue
+                try:
+                    info = os.lstat(eintrag.path)
+                    if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and info.st_uid == uid:
+                        os.unlink(eintrag.path)
+                except OSError:
+                    continue
+    finally:
+        os.close(zfd)
+
+
 @contextlib.contextmanager
 def sperre(zustand):
     with os.fdopen(os.open(zustand / "lauf.sperre", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a") as f:
@@ -381,6 +407,7 @@ def sperre(zustand):
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Stopp("Ein anderer Lauf ist bereits aktiv. Nichts geändert.")
+        _raeume_tmp_auf(zustand)
         yield
 
 
