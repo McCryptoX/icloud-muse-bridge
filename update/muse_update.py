@@ -84,8 +84,50 @@ NAMENSRAUM = b"icloud-muse-bridge-release-v2"
 # Öffentliche Release-Schlüssel. Installiert wird nur, was mit BEIDEN passenden privaten Schlüsseln
 # signiert ist. Neue Schlüssel kommen nur über ein Release, das die bisherigen signiert haben.
 # Leer heißt: noch nicht eingetragen. Dann wird kein Release angenommen und keines gebaut.
-RELEASE_SCHLUESSEL_P521 = ""     # "ecdsa-sha2-nistp521 AAAA…", ohne Kommentar
-RELEASE_SCHLUESSEL_MLDSA87 = ""  # 2592 Byte nach FIPS 204, Base64
+# "ecdsa-sha2-nistp521 AAAA…", ohne Kommentar
+RELEASE_SCHLUESSEL_P521 = (
+    "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBADPkjGtYsMLOenUHUfABhVSRYsx"
+    "QQbdrYWq5CkxbEwKRpiRSbaAN5QUx1yUp2eMhVLnditAw+jdrpQus42pLinM1gDFbdoPB92+DZb/PZEnbubvXZawvOubML5Pzw4Y"
+    "HMQVwY1RTFWyIY/VPpQ35I/JqwDbOmcBkji+kZjzBvrBLwgecw=="
+)
+# 2592 Byte nach FIPS 204, Base64
+RELEASE_SCHLUESSEL_MLDSA87 = (
+    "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"
+)
 # Das letzte Release, das auch noch unter der alten Adresse mit dem alten Schlüssel liegt. Ein älterer
 # Updater kommt nur darüber zu allen späteren.
 UEBERGANG_RELEASE = 13
