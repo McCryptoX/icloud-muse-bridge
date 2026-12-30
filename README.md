@@ -22,6 +22,7 @@ Beide Teile haben eigene Ordner, private Zustandsdateien und Tests. Standardmä�
 # Offline prüfen – ohne Konto, ohne Netz
 cd mail && python3.12 -B icloud_mail.py --vorab && python3.12 -B -m unittest -q && cd ..
 cd kalender && python3 -B -m unittest -q && cd ..
+cd update && python3 -B -m unittest -q && cd ..
 ```
 
 **Zugang:** eine Datei `zugang.json` mit `{"apple_id": "…", "app_kennwort": "…"}` anlegen, zippen und mit `zugang --einlesen DATEI` in beide Teile übernehmen. Das ist der einzige Handgriff von Hand. Das Passwort wird verschlüsselt abgelegt, der Schlüssel getrennt in `~/.config/icloud-muse-bridge/`.
@@ -50,6 +51,7 @@ Erzeugt in `dist/` je ein Paket `icloud-mail-<version>.zip`, `icloud-kalender-<v
 
 - IMAP und CalDAV verwenden TLS zu den vorgesehenen Apple-Servern. Eine separat freigegebene One-Click-Abmeldung sendet einen HTTPS-POST an den jeweiligen Anbieter.
 - Mail liest ohne Gelesen-Markierung und verschiebt per UID MOVE. Beim Aussortieren bleiben markierte und auffällige Mails liegen. Rettung und Rückholung sind separate Freigaben.
+- Bricht eine Bewegung ab, sieht das Programm auf dem Server nach, statt sie zu wiederholen. Bleibt der Stand unklar, hilft `klaeren`. Nicht lesbare Mails erscheinen als auffälliger Eintrag und verschwinden nicht.
 - Kalender: Schreiben nur bedingt (`If-None-Match`/`If-Match`), nie Serien oder Einladungen mit Teilnehmern, Konflikte brechen ab statt zu überschreiben.
 - `zustand/`, Schlüssel, Uploads und Arbeitsdateien privat halten. [Hinweise zu Zugang, Sperren und Grenzen](SECURITY.md) beachten.
 
