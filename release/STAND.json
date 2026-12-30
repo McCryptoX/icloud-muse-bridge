@@ -1,45 +1,70 @@
 {
  "format": 1,
- "release": 12,
- "datum": "2026-12-23",
- "commit": "8687703298e9a9f4674ae54da287e30b96e076a2",
+ "release": 13,
+ "datum": "2026-12-30",
+ "commit": "f1ff687fa9db66b88177a52603800597642b8144",
  "pakete": {
   "mail": {
-   "version": "2026-12-23.27",
+   "version": "2026-12-30.28",
    "dateien": {
-    "icloud_mail.py": "736d5cf9325aef7a720afbfe1d4ea7e997dcabe09710078d09a5f7aff699ea51",
     "bestand.py": "c616a95a876d933bd4e6a70e96f13b1eef8e7c0a9606268d0c5cdf17821e254a",
     "header_fixtures.json": "f8a3828bb210117e704cda280372731e7730b4cca08e3e72e8c435c5bc829ee2",
-    "test_icloud_mail.py": "338e448d4e5ff940ff0bbfd4347ab692930735dc0932778eb0c24f96664896dc",
-    "test_icloud_realistisch.py": "9ae379af2af822e0da1a908cfe12abe8bb8ccd2900022668f742a28cb1796913",
-    "BETRIEB.md": "4e8fa2202ea4a2fd33e6c80caa2f22313757c01b2e8f68c0544af6a9b3ef2e79",
+    "test_icloud_mail.py": "45431209ceecb433047554af1363ffde93856d671f04084f0c1f50043d7f0a4b",
+    "test_icloud_realistisch.py": "458fccc6b9df8115791e761d5e4f2573b4a8439c62165ea230e8b8719fcd53f8",
+    "BETRIEB.md": "fe3a78ba5d7e370525c5f26f6ee8b0d646177b5530792a8a2669574f07628b59",
     "MUSE-PROMPT.txt": "580fb57cec0836ffab0198540f92a4a64a5c4338b1fc34be57df7511977e1d08",
-    "einstellungen.example.json": "58a2c590daf327453d57611119b7fe55a0d9bfb33944fe6742b777e55e897c03"
+    "einstellungen.example.json": "58a2c590daf327453d57611119b7fe55a0d9bfb33944fe6742b777e55e897c03",
+    "icloud_mail.py": "226451444ecccee63929cfb811d66b404ba4184cf13f40c4d578fcfda2030568"
    }
   },
   "kalender": {
-   "version": "1.8.2",
+   "version": "1.8.3",
    "dateien": {
-    "icloud_kalender.py": "e87e48f6b4db84d624434eba2e47360ad164fbc580b589cce0b902bad2e1c8f8",
-    "test_icloud_kalender.py": "774c938166393bb38b96d128e5a9ed66380dd8b31f7d09087aeb82ddbbb07e82",
-    "BETRIEB.md": "96656fce55009d8c96a214b35bf51a55a5ca2acc4e9330c335a40ddaa1a682d7",
+    "test_icloud_kalender.py": "8d33d152c2ece3cb644136de68e748b5c383734a444b7c89f5004b9604a1b8bf",
+    "BETRIEB.md": "96f61becaa7de2df1aa9061dc77a8fe17dbca84133297c416863fd311ad5a001",
     "MUSE-PROMPT.txt": "8bd49e339517a68f5f916e39eb38b7ecfcc3fc45012a1060db24bb7a91b2fcc6",
     "einstellungen.example.json": "bb21aab6e5a1fdef4d90217e49348bc094679af8f15ff7cc64f4419a0f613118",
-    "zugang.example.json": "3b71c98ecf8456b354b41521dee6d69d209c0941949b54bf33da7a55a3ed7099"
+    "zugang.example.json": "3b71c98ecf8456b354b41521dee6d69d209c0941949b54bf33da7a55a3ed7099",
+    "icloud_kalender.py": "4ca504aed79fafb51fb74082c9f5aba89fc648f238df712efca4c06716a35c88"
    }
   },
   "update": {
-   "version": "1.3.0",
+   "version": "1.4.0",
    "dateien": {
-    "muse_update.py": "8af3920048a4d28935a55dff8eb7e90ff0977a59118b52e70838de0474f86f45",
-    "test_muse_update.py": "68f791f03c67b40bda7c99c9b70df6ac9b3c326cdf7d07643a85a9f692e1b39e",
-    "BETRIEB.md": "e65453ce2cbdf9676efbf2adcbb089ff35b71e9cb8811b80d6c741ade716be3b"
+    "mldsa87.py": "345f04c7622b41ed625a467f0aeb955192d6dd72f5ca5b1ef525752acaeab647",
+    "mldsa87_vektoren.json": "30a44b995867925f8ae4be9ad7f6ab240407c56393fd247c314aa93dbdb4cbf1",
+    "test_muse_update.py": "b2a3d47a641e626196824fd7eab6f5e12dc7cf5785498c120a3aa679e57e659e",
+    "test_mldsa87.py": "7eb3dcb0e6652833960e535e6933eec4a07876bf7fd649ae9a5cd06f36f21c08",
+    "BETRIEB.md": "019c404da95a208e2e4ea675ad4d979d9a90f1b910940dbc1dc7d23c16640e82",
+    "muse_update.py": "dca253bb062aaa284145b73da0e02e359a451fc694723f391d4ffd5f364ffc4b"
    }
   }
  },
  "aenderungen": [
-  "Mail .27: Behaltene Mails lassen sich in Themenordner einsortieren (sortieren, vormerken, themenordner). Den Ordner wählt der Assistent je Mail nach dem Inhalt, erlaubt sind nur Ordner aus der neuen Einstellung themenordner (Standard: keine).",
-  "Mail .27: Mails mit offenen Anhängen, markierte und als gelöscht markierte bleiben beim Einsortieren liegen.",
-  "Mail .27: Die Höchstgrenze von 20 Bewegungen gilt für verschieben und sortieren zusammen, ab dem letzten pruefen statt je Aufruf."
+  "Neu, Update: Jedes Release braucht zwei gültige Signaturen, ML-DSA-87 (quantensicher) und ECDSA P-521, mit neuen, nur dafür erzeugten Schlüsseln. Prüfsummen sind jetzt SHA-512.",
+  "Neu, Mail: Der Befehl klaeren schließt abgebrochene Bewegungen ab. Er liest nur und fragt bei unklarem Stand nach.",
+  "Neu, Update: status nennt ein nicht fertig installiertes Release und nachträglich geänderte Dateien.",
+  "Behoben, Mail: Eine kleine Mail mit ungewöhnlichem Text konnte den Lauf minutenlang aufhalten.",
+  "Behoben, Mail: Eine nicht lesbare Mail verhinderte die ganze Prüfliste. Jetzt steht sie als auffälliger Eintrag darin, ihre Anhänge sind gesperrt.",
+  "Behoben, Mail: Lieferte der Server eine Mail nicht sauber, stoppte alles. Eine leere Antwort ließ die Mail sogar unbemerkt verschwinden. Beides wird jetzt gemeldet und erneut versucht.",
+  "Behoben, Mail: Nicht lesbare Mails ließen sich in Themenordner einsortieren und konnten so übersehen werden.",
+  "Behoben, Mail: Nach einem Fehler beim Auswerten hing eine gerettete oder zurückgeholte Mail fest, obwohl sie schon verschoben war.",
+  "Behoben, Mail: Brach die Verbindung beim Verschieben ab, blieb der Vorgang dauerhaft gesperrt. Der nächste Lauf klärt ihn jetzt durch Nachsehen, ohne ein zweites Mal zu verschieben.",
+  "Behoben, Mail: Führte der Server eine Verschiebung erst verspätet aus, galt eine gerettete Mail wieder als neu und konnte erneut aussortiert werden.",
+  "Behoben, Mail: Viele unentschiedene oder defekte alte Mails verdrängten neue Post aus der Prüfliste.",
+  "Behoben, Mail: Ein sehr langsamer Server konnte einen Lauf unbegrenzt aufhalten. Jetzt gilt eine Gesamtfrist, bereits Gelesenes bleibt erhalten.",
+  "Behoben, Mail: Eine einzelne Mail mit tausenden Teilen, riesigen Kopfzeilen oder aufwendigem HTML konnte Prüfliste und Speicher aufblähen.",
+  "Behoben, Mail: Nach einem harten Abbruch blieben temporäre Dateien mit privatem Inhalt liegen.",
+  "Behoben, Mail: Fehlermeldungen zu defekten Dateien nennen jetzt Datei und nächsten Schritt. Ein defekter Zwischenspeicher wird neu aufgebaut.",
+  "Behoben, Mail: Ein falscher Eintrag ließ entscheiden den ganzen Stapel ablehnen. suchen zeigte Anmeldecodes, die im Absender standen.",
+  "Behoben, Kalender: Ein defekter Termin oder eine offene Erinnerung konnte andere Termine verdecken oder die ganze Abfrage abbrechen.",
+  "Behoben, Kalender: Ein bereits bestätigtes Speichern oder Löschen konnte nach einem Verbindungsfehler ein zweites Mal gesendet werden.",
+  "Behoben, Kalender: Sehr große Termine brauchten unverhältnismäßig lange. Antworten sind jetzt auf 32 MB begrenzt, abgebrochene Antworten werden erkannt.",
+  "Behoben, Update: Eine volle Platte sperrte das Release dauerhaft für die Automatik und konnte das Zurücksetzen verhindern.",
+  "Behoben, Update: Ein Abbruch im falschen Moment konnte jede weitere Installation blockieren.",
+  "Behoben, Update: Fremde Dateien im Arbeitsordner des Updaters konnten gelöscht werden.",
+  "Behoben, Update: Auf Rechnern ohne UTF-8 scheiterten die Prüfungen vor der Installation.",
+  "Behoben, Update: Auf langsamen Rechnern konnten Zeitgrenzen in den Tests eine Installation verhindern.",
+  "Behoben, Update: Nach einem abgebrochenen zurueck blieben temporäre Programmdateien liegen."
  ]
 }
