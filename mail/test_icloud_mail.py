@@ -5250,5 +5250,77 @@ class TestRunde2B5(MailTestBasis):
         self.assertIn("3 weitere", self.aus)
 
 
+class TestRunde2B7(MailTestBasis):
+    def test_b7_defekte_verlauf_nennt_datei_ohne_inhalt(self):
+        self.start()
+        for kaputt in ('{"a": "GEHEIMER_INHALT"', '[]', '{"k": "GEHEIMER_INHALT"}'):
+            with self.subTest(kaputt=kaputt):
+                p = self.z / "Verlauf.json"
+                p.write_text(kaputt, encoding="utf-8")
+                self.assertEqual(self.lauf("pruefen"), 1)
+                self.assertIn("Verlauf.json", self.aus)
+                self.assertIn("nicht löschen", self.aus)
+                self.assertNotIn("GEHEIMER_INHALT", self.aus)
+                self.assertEqual(p.read_text(encoding="utf-8"), kaputt)
+
+    def test_b7_weitere_defekte_zustandsdateien(self):
+        self.start()
+        faelle = [
+            ("Pruefliste.json", '{"eintraege": "GEHEIMER_INHALT"}', ("update-bereit",), "pruefen"),
+            ("AnhangJournal.json", '{"a": "GEHEIMER_INHALT"', ("anhaenge-offen",), "nicht löschen"),
+            ("Freigaben.json", '{"a": "GEHEIMER_INHALT"', ("update-bereit",), "nicht löschen"),
+            ("Abmeldungen.json", '{"eintraege": "GEHEIMER_INHALT"}', ("abmeldungen",), "nicht löschen"),
+        ]
+        for datei, inhalt, befehl, schritt in faelle:
+            with self.subTest(datei=datei):
+                if datei == "Pruefliste.json":
+                    self.s.neu("INBOX", mail("Shop <a@shop.test>", "Test", mid="b7p"))
+                    self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                    p = self.z / datei
+                    p.write_text(inhalt, encoding="utf-8")
+                    (self.z / "e.json").write_text("[]", encoding="utf-8")
+                    self.assertEqual(self.lauf("entscheiden", "--datei", self.z / "e.json"), 1)
+                else:
+                    p = self.z / datei
+                    p.write_text(inhalt, encoding="utf-8")
+                    self.assertEqual(self.lauf(*befehl), 1)
+                self.assertIn(datei, self.aus)
+                self.assertIn(schritt, self.aus)
+                self.assertNotIn("GEHEIMER_INHALT", self.aus)
+                self.assertEqual(p.read_text(encoding="utf-8"), inhalt)
+                p.unlink()
+
+    def test_b7_uidindex_wird_neu_aufgebaut_symlink_gesperrt(self):
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Schon da", mid="b7u1"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.entscheide((self.liste()[0], "behalten", "rechnung")), 0, self.aus)
+        p = self.z / "UidIndex.json"
+        for kaputt in ('{"a":', '[]', '{"INBOX|1|1": 123}'):
+            with self.subTest(kaputt=kaputt):
+                p.write_text(kaputt, encoding="utf-8")
+                self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                self.assertEqual(self.liste(), [])
+                neu = json.loads(p.read_text(encoding="utf-8"))
+                self.assertIsInstance(neu, dict)
+                self.assertIn("INBOX|1|1", neu)
+        # Symlink bleibt unzulässig
+        ziel = self.z / "fremd.json"
+        ziel.write_text("{}", encoding="utf-8")
+        p.unlink()
+        p.symlink_to(ziel)
+        self.assertEqual(self.lauf("pruefen"), 1)
+        self.assertIn("UidIndex.json", self.aus)
+        self.assertIn("Symlink", self.aus)
+
+    def test_b7_main_faengt_indexerror_und_memoryerror(self):
+        self.start()
+        for err in (IndexError("geheim"), MemoryError("geheim")):
+            with self.subTest(err=type(err).__name__), mock.patch.object(m, "cmd_verbindung", side_effect=err):
+                self.assertEqual(self.lauf("verbindung"), 1)
+                self.assertIn(f"technischer Fehler ({type(err).__name__})", self.aus)
+                self.assertNotIn("geheim", self.aus)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -313,10 +313,43 @@ class ZielErsetzt(Stopp):
 
 
 # ---------- Dateien ----------
+def _zustandsfehler(pfad, grund="ist beschädigt oder nicht lesbar"):
+    """Fehlermeldung mit Dateiname und nächstem Schritt, ohne Dateiinhalte auszugeben."""
+    name = pfad.name
+    if name == "Pruefliste.json":
+        schritt = "Mit pruefen neu erstellen."
+    elif name == "einstellungen.json":
+        schritt = "Datei prüfen oder mit einrichten --speichern neu schreiben."
+    elif name == "zugang.json":
+        schritt = "Zugangsdatei prüfen oder mit zugang --einlesen neu übernehmen."
+    else:
+        schritt = f"Datei manuell prüfen oder aus Sicherung wiederherstellen, {name} nicht löschen."
+    return Stopp(f"{name} {grund}. {schritt}")
+
+
 def lade(pfad, ersatz):
     if pfad.is_symlink():
-        raise Stopp("Symlink im Zustand nicht zulässig.")
-    return inventar.read(pfad) if pfad.exists() else ersatz
+        raise _zustandsfehler(pfad, "darf kein Symlink sein")
+    if not pfad.exists():
+        return ersatz
+    try:
+        daten = inventar.read(pfad)
+    except (OSError, ValueError, inventar.Fehler):
+        raise _zustandsfehler(pfad) from None
+    if isinstance(ersatz, dict):
+        if not isinstance(daten, dict):
+            raise _zustandsfehler(pfad, "hat kein gültiges JSON-Objekt")
+        if pfad.name in ("Verlauf.json", "Freigaben.json", "AnhangJournal.json", "Lernregeln.json"):
+            if not all(isinstance(v, dict) for v in daten.values()):
+                raise _zustandsfehler(pfad, "hat ein ungültiges Format")
+        elif pfad.name in ("Pruefliste.json", "Abmeldungen.json"):
+            if (not isinstance(daten.get("eintraege", []), list)
+                    or not all(isinstance(x, dict) for x in daten.get("eintraege", []))):
+                raise _zustandsfehler(pfad, "hat ein ungültiges Format")
+        elif pfad.name == "Altbestand.json":
+            if not isinstance(daten.get("sha256", []), list):
+                raise _zustandsfehler(pfad, "hat ein ungültiges Format")
+    return daten
 
 
 def schreibe(pfad, inhalt):
@@ -406,7 +439,7 @@ def einstellungen_laden(zustand):
         try:
             einstellungen_anwenden(json.loads(pfad.read_text(encoding="utf-8")))
         except ValueError:
-            raise Stopp("einstellungen.json ist kein gültiges JSON.") from None
+            raise Stopp("einstellungen.json ist kein gültiges JSON. Datei prüfen oder mit einrichten --speichern neu schreiben.") from None
     if os.environ.get("ICLOUD_KONTO"):
         einstellungen_anwenden({"konto": os.environ["ICLOUD_KONTO"]})
 
@@ -448,7 +481,7 @@ def passwort(zustand):
     try:
         daten = _zugang_json(roh)
     except (UnicodeDecodeError, ValueError):
-        raise Stopp("zugang.json ist kein gültiges JSON.") from None
+        raise Stopp("zugang.json ist kein gültiges JSON. Zugangsdatei prüfen oder mit zugang --einlesen neu übernehmen.") from None
     nutzer, wert, neu = _zugang_auswerten(daten, lambda: _schluessel(False))
     klartext = "app_kennwort_verschluesselt" not in daten
     ZUGANG_ART = "Klartext" if klartext else "verschlüsselt"
@@ -861,8 +894,22 @@ def _konto_hash():
 def _lade_uid_index(z):
     """UID-Index des aktuellen Kontos. Ein Index eines anderen Kontos gilt als leer.
 
+    Als reiner Zwischenspeicher wird eine defekte UidIndex.json verworfen und beim nächsten
+    pruefen neu aufgebaut. Symlinks bleiben unzulässig.
     Ein alter Index ohne Kontoangabe wird einmal übernommen (früher gab es keine Kontobindung)."""
-    index = lade(z / "UidIndex.json", {})
+    pfad = z / "UidIndex.json"
+    if pfad.is_symlink():
+        raise _zustandsfehler(pfad, "darf kein Symlink sein")
+    if not pfad.exists():
+        return {}
+    if pfad.is_dir():
+        raise _zustandsfehler(pfad, "ist kein regulärer Zwischenspeicher")
+    try:
+        index = inventar.read(pfad)
+    except (OSError, ValueError, inventar.Fehler):
+        return {}
+    if not isinstance(index, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in index.items()):
+        return {}
     konto = index.pop("_konto", None)
     if konto is not None and konto != _konto_hash():
         return {}
@@ -5836,7 +5883,7 @@ def main(argv=None):
         return globals()["cmd_" + a.befehl.replace("-", "_")](a, z) or 0
     except (Stopp, inventar.Fehler) as ex:
         print("GESTOPPT:", ex, file=sys.stderr)
-    except (imaplib.IMAP4.error, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as ex:
+    except (imaplib.IMAP4.error, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, MemoryError, RecursionError) as ex:
         # Nur der Fehlertyp: Servertexte könnten Inhalte enthalten.
         print(f"GESTOPPT: technischer Fehler ({type(ex).__name__})", file=sys.stderr)
     return 1
