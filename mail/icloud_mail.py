@@ -39,7 +39,7 @@ Sicherheit:
 - Das App-Passwort kommt aus ICLOUD_APP_PASSWORT oder (nach ausdrücklichem Ja) aus zustand/zugang.json (Rechte 600).
   Es wird nie ausgegeben oder protokolliert.
 Exit-Codes: 0 = in Ordnung, 1 = gestoppt/Fehler, 2 = Bedienfehler, 3 = weitere Connector-Seite nötig."""
-import argparse, base64, binascii, contextlib, datetime as dt, email, email.feedparser, email.policy, email.utils, fcntl, hashlib, hmac, html, http.client
+import argparse, base64, binascii, contextlib, datetime as dt, email, email.feedparser, email.policy, email.utils, errno, fcntl, hashlib, hmac, html, http.client
 import imaplib, io, ipaddress, json, mimetypes, os, re, secrets, socket, ssl, stat, sys, tempfile, unicodedata, urllib.parse, zipfile, zlib
 from collections import deque
 from html.parser import HTMLParser
@@ -63,6 +63,8 @@ AENDERUNGEN = """2026-12-30.28
   Junk auf. Meldungen zu defekten Zustandsdateien nennen Datei und nächsten Schritt, UidIndex.json wird
   neu aufgebaut. Verwaiste .tmp-Dateien werden entfernt. entscheiden lehnt falsche Datentypen einzeln ab.
   suchen und abmeldungen überspringen Mails über den Grenzen und melden das Ergebnis als unvollständig.
+  Eine nicht lesbare Mail bleibt auch nach „behalten“ liegen: kein zielordner, kein Einsortieren.
+  suchen blendet Anmeldecodes auch im Absender aus. Eine volle Platte wird als solche gemeldet.
 2026-12-23.27
   Behaltene Mails in Themenordner einsortieren. Neue Einstellung themenordner (erlaubte Ordner, Standard
   leer), zielordner in entscheiden, neue Befehle sortieren, vormerken und themenordner. Den Ordner wählt
@@ -3428,7 +3430,8 @@ def cmd_suchen(a, z):
                         if a.text.casefold() not in (i["text"] + " " + i["html_als_text"] + " " + kopf(mail, "Subject")).casefold():
                             return None
                     betr = maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
-                    return (internal_utc or zeitpunkt(mail) or "?")[:16], kopf(mail, "From"), betr
+                    von = maskiere_codes(kopf(mail, "From"), kopf(mail, "Subject"))
+                    return (internal_utc or zeitpunkt(mail) or "?")[:16], von, betr
 
                 try:
                     gefunden = _mit_lesezeit(suche_eintrag)
@@ -3561,6 +3564,9 @@ def cmd_entscheiden(a, z):
             ziel_alt = alt_v.get("zielordner") if alt_v and alt_v.get("entscheidung") == "behalten" else None
             if "zielordner" not in n and n.get("entscheidung") == "behalten":
                 ziel = ziel_alt  # Feld fehlt: Vormerkung bleibt. null hebt sie auf.
+            if ziel is not None and e.get("nicht_lesbar"):
+                probleme.append(f"{kurz}: nicht lesbar, wird nicht einsortiert. Ohne zielordner entscheiden")
+                continue
             gleich = bool(alt_v and alt_v.get("status") in ("offen", "bleibt")
                           and alt_v.get("entscheidung") == n.get("entscheidung") and alt_v.get("art") == n.get("art"))
             if gleich and ziel == ziel_alt:
@@ -3613,6 +3619,8 @@ def cmd_entscheiden(a, z):
                 "entschieden_utc": jetzt(),
                 "status": "offen" if n["entscheidung"] == "aussortieren" else "bleibt",
             }
+            if e.get("nicht_lesbar"):
+                verlauf[e_iid]["nicht_lesbar"] = True  # sperrt auch vormerken und sortieren
             if ziel is not None:
                 verlauf[e_iid].update(zielordner=ziel, sortierung="offen")
             if n["entscheidung"] == "behalten" and e["anhaenge"]:
@@ -3739,6 +3747,7 @@ def cmd_korrigieren(a, z):
             "korrigiert_utc": jetzt(),
             "status": "offen" if a.entscheidung == "aussortieren" else "bleibt",
         }
+        neu_v.pop("nicht_lesbar", None)  # oben vollständig gelesen
         if a.entscheidung == "behalten" and inhalt["anhaenge"]:
             neu_v["anhaenge_status"] = "offen" if anhaenge_erlaubt(echt) else "gesperrt"
             if (alt_ent == "behalten" and anhaenge_erlaubt(echt)
@@ -4946,6 +4955,8 @@ def cmd_sortieren(a, z):
                 continue
             if v.get("zielordner") not in THEMENORDNER:
                 wartend.append((v, "Ordner nicht mehr in der Einstellung themenordner"))
+            elif v.get("nicht_lesbar"):
+                wartend.append((v, "Mail nicht lesbar, selbst in Mail ansehen"))
             elif v.get("anhaenge_status") == "offen":
                 wartend.append((v, "Anhänge noch offen, erst anhang-fertig"))
             else:
@@ -5098,6 +5109,8 @@ def cmd_vormerken(a, z):
             ziel = _erlaubtes_thema(n["zielordner"])
             if ziel is None:
                 raise Stopp("zielordner steht nicht in der Einstellung themenordner. Nichts übernommen.")
+            if v.get("nicht_lesbar"):
+                raise Stopp("Eine nicht lesbare Mail wird nicht einsortiert. Nichts übernommen.")
             v.update(zielordner=ziel, sortierung="offen")
         schreibe(z / "Verlauf.json", verlauf)
     print(f"{len(neu)} Vormerkung(en) übernommen. Nichts verschoben.")
@@ -5324,8 +5337,10 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, ziel_status, 
                      "entscheidung": "behalten", "status": ziel_status, "grund": grund_text, "status_utc": jetzt(),
                      "freigabe": {"id": a.freigabe, "quelle": quelle_iid}}
             for k in ("zielordner", "sortierung", "ziel_ordner", "ziel_uidvalidity", "ziel_uid", "rueck_uidvalidity", "rueck_uid",
-                      "status_grund", "quellalarm", "transfer", "lern_token"):
+                      "status_grund", "quellalarm", "transfer", "lern_token", "nicht_lesbar"):
                 neu_e.pop(k, None)
+            if unlesbar:
+                neu_e["nicht_lesbar"] = True
             # Alte Prüflisten nennen die frühere Stelle. Dort wird die Mail nicht neu entschieden.
             frueher = [k for k in (*(alt.get("fruehere_instanzen") or []), alt_k, quelle_iid)
                        if isinstance(k, str) and "|" in k and k != neu_iid]
@@ -5627,17 +5642,26 @@ def cmd_abmelden(a, z):
 
 def cmd_abmeldung_eintragen(a, z):
     """Datei: {"name","domains":[...],"datum","status":"abgemeldet|angenommen|offen|ausgenommen","weg","beleg"} oder Liste davon."""
-    neu = json.loads(Path(a.datei).read_text(encoding="utf-8"))
+    try:
+        neu = json.loads(Path(a.datei).read_text(encoding="utf-8"))
+    except (ValueError, RecursionError):
+        raise Stopp("Eingabedatei ist kein gültiges JSON (UTF-8). Nichts eingetragen.") from None
     with sperre(z):
         reg = lade(z / "Abmeldungen.json", {"eintraege": []})
         for n in neu if isinstance(neu, list) else [neu]:
-            if not n.get("name") or not n.get("domains") or n.get("status") not in ("abgemeldet", "angenommen", "offen", "ausgenommen") or not n.get("beleg"):
+            if not isinstance(n, dict):
+                raise Stopp("Jeder Eintrag muss ein JSON-Objekt sein. Nichts eingetragen.")
+            if (not n.get("name") or not n.get("domains") or not n.get("datum") or not n.get("beleg")
+                    or n.get("status") not in ("abgemeldet", "angenommen", "offen", "ausgenommen")):
                 raise Stopp("Pflichtfelder: name, domains, datum, status, weg, beleg.")
             if (not isinstance(n["domains"], list)
                     or not all(isinstance(x, str) and re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+", x.strip().lower())
                                for x in n["domains"])):
                 raise Stopp('domains muss eine Liste von Domains sein, etwa ["example.test"]. Nichts eingetragen.')
-            dt.date.fromisoformat(n["datum"])
+            try:
+                dt.date.fromisoformat(n["datum"])
+            except (TypeError, ValueError):
+                raise Stopp("datum muss ein Tag im Format JJJJ-MM-TT sein. Nichts eingetragen.") from None
             n["domains"] = [x.strip().lower() for x in n["domains"]]
             alt = next((e for e in reg["eintraege"] if set(e["domains"]) & set(n["domains"])), None)
             if alt:
@@ -5957,7 +5981,9 @@ def main(argv=None):
         print("GESTOPPT:", ex, file=sys.stderr)
     except (imaplib.IMAP4.error, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, MemoryError, RecursionError) as ex:
         # Nur der Fehlertyp: Servertexte könnten Inhalte enthalten.
-        print(f"GESTOPPT: technischer Fehler ({type(ex).__name__})", file=sys.stderr)
+        voll = isinstance(ex, OSError) and ex.errno in (errno.ENOSPC, errno.EDQUOT)
+        print("GESTOPPT: Kein freier Speicherplatz. Platz schaffen, aber nichts in zustand/ löschen." if voll
+              else f"GESTOPPT: technischer Fehler ({type(ex).__name__})", file=sys.stderr)
     return 1
 
 

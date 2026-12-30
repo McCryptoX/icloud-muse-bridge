@@ -4101,6 +4101,36 @@ class TestPruefbericht6(MailTestBasis):
         self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", p), 0, self.aus)
         self.assertEqual(json.loads((self.z / "Abmeldungen.json").read_text())["eintraege"][0]["domains"], ["example.test"])
 
+    def test_abmeldung_eintragen_nennt_den_fehler(self):
+        self.start()
+        p = self.z / "abm.json"
+        gut = {"name": "Shop", "domains": ["example.test"], "datum": "2026-12-01", "status": "ausgenommen",
+               "weg": "Browser", "beleg": "x"}
+        for text, erwartet in (("{kaputt", "kein gültiges JSON"), ("[1]", "JSON-Objekt"),
+                               (json.dumps({k: v for k, v in gut.items() if k != "datum"}), "Pflichtfelder"),
+                               (json.dumps({**gut, "datum": "gestern"}), "JJJJ-MM-TT"),
+                               (json.dumps([gut, {**gut, "datum": 5}]), "JJJJ-MM-TT")):
+            with self.subTest(text[:30]):
+                p.write_text(text)
+                self.assertEqual(self.lauf("abmeldung-eintragen", "--datei", p), 1)
+                self.assertIn(erwartet, self.aus)
+                self.assertFalse((self.z / "Abmeldungen.json").exists())
+
+    def test_volle_platte_wird_benannt(self):
+        import errno
+        self.start()
+        self.s.neu("INBOX", mail("Shop <a@shop.test>", "Rechnung"))
+        with mock.patch.object(m, "schreibe", side_effect=OSError(errno.ENOSPC, "voll")):
+            self.assertEqual(self.lauf("pruefen"), 1)
+        self.assertIn("Kein freier Speicherplatz", self.aus)
+
+    def test_suchen_blendet_code_im_absender_aus(self):
+        self.start()
+        self.s.neu("INBOX", mail('"Dein Code 482913" <a@shop.test>', "Anmeldung"))
+        self.assertEqual(self.lauf("suchen", "--betreff", "Anmeldung"), 0, self.aus)
+        self.assertIn("a@shop.test", self.aus)
+        self.assertNotIn("482913", self.aus)
+
     def test_m15_ausschluss_vergleicht_wie_der_bestand(self):
         nfd = unicodedata.normalize("NFD", "Büro")
         spec = m._dropbox_spec([["Straße"], [nfd], ["Archiv"]])
@@ -4436,6 +4466,37 @@ class TestThemenordner(MailTestBasis):
         self.ausfuehren()
         self.assertEqual((self.verlauf(e)["status"], self.verlauf(e)["anhaenge_status"]), ("einsortiert", "gesperrt"))
         self.assertEqual(self.lauf("lesen", "--ordner", "Haus", "--uid", 1, "--anhaenge", self.z / "anh"), 1)
+
+    def test_nicht_lesbare_mail_wird_nie_einsortiert(self):
+        self.bereit()
+        self.s.neu("INBOX", b"From: Fremd <a@fremd.test>\r\nSubject: Tief\r\nMIME-Version: 1.0\r\n"
+                   + b"Content-Type: message/rfc822\r\n\r\n" * 40 + b"Subject: Ende\r\n\r\nx")
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertTrue(e["nicht_lesbar"])
+        self.assertEqual(self.ziel((e, "Haus")), 1)
+        self.assertIn("nicht lesbar, wird nicht einsortiert", self.aus)
+        self.assertEqual(self.ziel((e,)), 0, self.aus)
+        self.assertTrue(self.verlauf(e)["nicht_lesbar"])
+        self.assertEqual(self.vormerken((e["instanz_id"], "Haus")), 1)
+        self.assertEqual(self.vormerken((e["instanz_id"], None)), 0, self.aus)
+        # Auch eine schon vorhandene Vormerkung bewegt nichts.
+        v = self.verlauf()
+        v[e["instanz_id"]].update(zielordner="Haus", sortierung="offen")
+        m.schreibe(self.z / "Verlauf.json", v)
+        self.assertIn("nicht lesbar", self.ausfuehren())
+        self.assertEqual(self.moves(), [])
+
+    def test_gerettete_nicht_lesbare_mail_bleibt_gesperrt(self):
+        self.bereit()
+        self.s.neu("Junk", b"From: Fremd <a@fremd.test>\r\nSubject: Tief\r\nMIME-Version: 1.0\r\n"
+                   + b"Content-Type: message/rfc822\r\n\r\n" * 40 + b"Subject: Ende\r\n\r\nx")
+        self.assertEqual(self.lauf("retten", "--uid", 1), 0, self.aus)
+        fid = next(iter(json.loads((self.z / "Freigaben.json").read_text())))
+        self.assertEqual(self.lauf("retten", "--uid", 1, "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        (iid, v), = self.verlauf().items()
+        self.assertEqual((v["status"], v["nicht_lesbar"]), ("gerettet", True))
+        self.assertEqual(self.vormerken((iid, "Haus")), 1)
 
     def test_offene_anhaenge_zuerst(self):
         self.bereit()
