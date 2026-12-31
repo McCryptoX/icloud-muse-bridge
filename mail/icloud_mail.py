@@ -25,7 +25,11 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   themenordner [--bestaetigen O] erlaubte Themenordner mit ihrem Stand auf dem Server zeigen, ersetzten Ordner bestätigen,
                                  fehlenden Unterordner (Pfad wie Finanzen/Rechnungen) anlegen
   themenordner --aufnehmen O     einen neuen Ordner in die Liste aufnehmen, nur mit themenordner_erweitern: ja
-  zurueckholen [--ordner O] --uid N [--ausfuehren --freigabe ID]  aus dem aktuellen oder früheren Ziel in die INBOX
+  umraeumen --datei D --ziel O [--gesendete]   Mails aus beliebigen Ordnern nachträglich in einen anderen legen, Vorschau
+  umraeumen --ordner O --uid N --ziel O [--gesendete]   dasselbe für eine Mail
+  umraeumen --ausfuehren --freigabe ID   die gezeigte Vorschau ausführen, nur nach dem Ja des Nutzers
+  zurueckholen [--ordner O] --uid N [--ausfuehren --freigabe ID]  aus dem aktuellen oder früheren Ziel in die INBOX,
+                                 eine umgeräumte Mail in den Ordner, aus dem sie kam
   retten --uid N [--ausfuehren --freigabe ID]        eine Mail aus "Junk" in die INBOX retten
   abmelden --ordner O --uid N [--ausfuehren --freigabe ID]  One-Click-Abmeldung (RFC 8058); nur auf ausdrücklichen Zuruf
   abmeldung-eintragen --datei D  Abmeldung eintragen, die im Browser oder durch den Nutzer erfolgt ist
@@ -39,6 +43,10 @@ Sicherheit:
 - Gelesen wird ausschließlich mit BODY.PEEK; der Gelesen-Status bleibt unverändert.
 - Aussortieren per UID MOVE aus INBOX/Junk in den Zielordner, Rückholung in die INBOX.
   Kein COPY, STORE, CLOSE oder EXPUNGE zum Verschieben.
+- umraeumen bewegt nur Mails, die der Nutzer in der Vorschau gesehen hat, höchstens einmal je Freigabe. Papierkorb, Spam,
+  Entwürfe, Sammelansichten und „Zugangsdaten“ sind nie Quelle, Posteingang und Systemordner nie Ziel. Es legt keinen
+  Ordner an. In den Zielordner kommen auch hier nur unauffällige Mails. Einzige Ausnahme: Mails aus dem Ordner, den der
+  Server als „Gesendet“ kennzeichnet, und nur mit --gesendete.
 - Themenordner wählt der Assistent je Mail nach dem Inhalt (zielordner in entscheiden). Dieses Programm kennt dafür
   keine Stichwort-, Absender- oder Betreffregeln und lernt nichts. Es prüft nur die Liste "themenordner".
   Fehlende Ordner legt sortieren beim ersten Gebrauch an, schon benutzte nie von selbst neu. „Zugangsdaten“ ist nie Ziel.
@@ -57,8 +65,23 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-31.31"
-AENDERUNGEN = """2026-12-31.31
+VERSION = "2026-12-31.32"
+AENDERUNGEN = """2026-12-31.32
+  Achtung beim Zurücksetzen: Release 16 (2026-12-31.31) holt umgeräumte Mails nicht an ihren Herkunftsort zurück.
+  Vorher immer offene Bewegungen mit klaeren abschließen und mit zurueckholen zurücklegen, was zurück soll. Nur mit dem
+  Update-Programm zurücksetzen: Eine offene Umräumung hält Release 16 nicht davon ab, andere vorgemerkte Mails zu bewegen.
+  Meldete klaeren „Mail wurde nicht bewegt“, vor dem Zurücksetzen 24 Stunden warten. Release 16 kennt diese Pause nicht.
+  Neuer Befehl umraeumen: legt schon einsortierte oder ältere Mails nach Vorschau und Freigabe in einen anderen Ordner.
+  Quelle ist jeder Ordner außer Papierkorb, Spam, Entwürfen, Sammelansichten und Zugangsdaten. Gesendete Mails nur mit
+  --gesendete. Der Posteingang und Systemordner sind kein Ziel, neue Ordner legt der Befehl nicht an.
+  zurueckholen bringt eine umgeräumte Mail in den Ordner zurück, aus dem sie kam, nach mehrmaligem Umräumen Schritt für
+  Schritt. klaeren schließt auch abgebrochene Umräumungen ab. Kam eine nicht an, bewegt das Programm genau diese Mail
+  24 Stunden lang nicht: So lange könnte der Server den Auftrag noch nachholen, und der nächste Lauf erkennt das. Ist die
+  Rückkehr einer Mail in den Posteingang ungeklärt, stellt pruefen sie zurück, statt sie als neu anzubieten.
+  Die Höchstgrenze von 20 Bewegungen gilt für verschieben, sortieren und umraeumen zusammen, abgebrochene Umräumungen
+  zählen mit. Seltene bekannte Grenzen nach verlorenen Versuchen stehen in BETRIEB.md.
+  Die Echtheitsprüfung vor dem Zielordner gilt jetzt auch für frühere Zielordner.
+2026-12-31.31
   Neuer Befehl klaeren --anker: sucht die Testmail des MOVE-Nachweises lesend in allen Ordnern, nennt genau einen
   Zustand, alle Fundorte und den nächsten Handgriff. Neuer Befehl anker-erneuern: stellt den Nachweis nach Vorschau und
   Freigabe wieder her, mit dem kleinsten nötigen Eingriff. Er bewegt höchstens die Testmail und löscht nichts.
@@ -3635,6 +3658,7 @@ def cmd_pruefen(a, z):
     with sperre(z), sitzung(z) as c:
         o = ordnerliste(c)
         _verspaetete_rettungen(c, o, z)
+        _verspaetete_umraeumungen(c, o, z)
         verlauf, index = lade(z / "Verlauf.json", {}), _lade_uid_index(z)
         bekannt_alt = set(lade(z / "Altbestand.json", {}).get("sha256", []))
         bekannt_legacy = bekannt_alt | verlauf_altbestand_hashes(verlauf)
@@ -3843,15 +3867,22 @@ def cmd_pruefen(a, z):
         schreibe(z / "UidIndex.json", {"_konto": _konto_hash(), **neuer_index})
         # Eine verspätete Rettung kann oben noch gefehlt haben: zu viel neue Post, oder der Server verschiebt erst
         # während des Laufs. Jetzt ist die Mail gelesen. Sie darf nicht als neu in der Prüfliste stehen.
-        erwartet = {f["mail_sha256"] for _, f in _versuchte_rettungen(z)}
+        erwartet = ({f["mail_sha256"] for _, f in _versuchte_rettungen(z)}
+                    | {v["sha256"] for v in _versuchte_umraeumungen(z).values() if v.get("ziel") == "INBOX"})
         spaet = [e for e in liste if e["ordner"] == "INBOX" and e["sha256"] in erwartet]
         if spaet and frist_erreicht:
             liste = [e for e in liste if e not in spaet]  # Der nächste Lauf verbucht sie gleich zu Beginn.
             offen += len(spaet)
-        elif spaet and _verspaetete_rettungen(c, o, z):
-            verlauf = lade(z / "Verlauf.json", {})
-            liste = [e for e in liste if e not in spaet
-                     or (verlauf.get(e["instanz_id"]) or {}).get("status") not in ("gerettet", "zurueckgeholt")]
+        elif spaet:
+            zahl, umgeraeumt = _verspaetete_rettungen(c, o, z), _verspaetete_umraeumungen(c, o, z)
+            if zahl or umgeraeumt:
+                verlauf = lade(z / "Verlauf.json", {})
+                liste = [e for e in liste if e not in spaet or e["instanz_id"] not in umgeraeumt
+                         and (verlauf.get(e["instanz_id"]) or {}).get("status") not in ("gerettet", "zurueckgeholt")]
+        halten = _rueckkehr_ungeklaert(z, lade(z / "Verlauf.json", {}))
+        zurueckgestellt = [e for e in liste if e["ordner"] == "INBOX" and any(
+            e["sha256"] == h and (val is None or e["uidvalidity"] == val and e["uid"] > uid) for h, val, uid in halten)]
+        liste = [e for e in liste if e not in zurueckgestellt]
         if frist_erreicht and not liste:
             # Nichts Neues gelesen: Die alte Prüfliste bleibt. Der Index ist gespeichert, der nächste Lauf kommt weiter.
             raise LaufzeitAbgelaufen(_FRIST_MELDUNG)
@@ -3862,6 +3893,7 @@ def cmd_pruefen(a, z):
             "neu": len(liste),
             "noch_offen": offen,
             "junk_offen": len(junk_hinweise),
+            "zurueckgestellt": [{n: e[n] for n in ("ordner", "uid", "von", "betreff")} for e in zurueckgestellt],
             "nicht_geliefert": nicht_geliefert,
             "eintraege": liste,
         })
@@ -3869,6 +3901,9 @@ def cmd_pruefen(a, z):
     print(f"{gesamt} Mails in INBOX und Junk, {len(liste)} neu/offen"
           + (f", {offen} weitere im nächsten Lauf" + (" (Gesamtfrist erreicht)" if frist_erreicht else "") if offen else "")
           + (f", {len(junk_hinweise)} ungeklärte/behaltene in Junk (30-Tage-Löschung beachten)" if junk_hinweise else "") + ".")
+    for e in zurueckgestellt:
+        print(f"  {e['ordner']} UID {e['uid']} | {e['von'][:60]} | {e['betreff'][:80]} | ZURÜCKGESTELLT: Rückkehr in den Posteingang "
+              "noch ungeklärt. Erst klaeren, dann pruefen wiederholen. Ist der frühere Ordner nicht lesbar, höchstens 24 Stunden.")
     for e in liste:
         print(f"  {e['ordner']} UID {e['uid']} | {e['von'][:60]} | {e['betreff'][:80]}"
               + (" | NICHT LESBAR" if e.get("nicht_lesbar") else "")
@@ -4150,8 +4185,10 @@ def cmd_entscheiden(a, z):
             # Ein Eintrag eines anderen Kontos zählt nicht als frühere Entscheidung dieses Kontos.
             alt_v = _eigener_eintrag(alt_v)
             if alt_v is None and e_iid in frueher:
-                # Gerettet oder zurückgeholt: Die Mail liegt jetzt unter einer neuen UID in der INBOX.
-                probleme.append(f"{kurz}: bereits abgeschlossen (in die INBOX geholt), nicht neu entschieden")
+                # Gerettet, zurückgeholt oder umgeräumt: Die Mail liegt jetzt unter einer neuen UID.
+                weg = any(e_iid in (v.get("fruehere_instanzen") or []) and v.get("status") not in ("gerettet", "zurueckgeholt")
+                          for v in verlauf.values())
+                probleme.append(f"{kurz}: bereits abgeschlossen ({'umgeräumt' if weg else 'in die INBOX geholt'}), nicht neu entschieden")
                 continue
             if alt_v and alt_v.get("status") in ("verschoben", "zurueckgelegt", "gerettet", "zurueckgeholt", "einsortiert"):
                 probleme.append(f"{kurz}: bereits abgeschlossen ({alt_v['status']}), nicht neu entschieden")
@@ -4348,6 +4385,9 @@ def cmd_korrigieren(a, z):
             raise Stopp("Die frühere Entscheidung gehört zu einem anderen Konto. Nichts geändert.")
         if alt_v.get("transfer") is not None:
             raise Stopp("Ungeklärter Transfer. Beide Ordner prüfen, keine erneute Bewegung auslösen.")
+        if alt_v.get("status") == "umgeraeumt":
+            raise Stopp("Diese Mail wurde umgeräumt, ihre frühere Entscheidung bleibt bestehen. Nichts geändert. Erst mit "
+                        "zurueckholen in den Herkunftsordner legen, dann korrigieren.")
         alt_ent = alt_v.get("entscheidung") if alt_v else None
         alt_art = alt_v.get("art") if alt_v else None
         betr = "(Anmeldecode, Betreff ausgeblendet)" if a.art == "code" else maskiere_codes(kopf(mail, "Subject"), kopf(mail, "Subject"))
@@ -4843,11 +4883,12 @@ def _pruefe_quellbestand_nach_move(c, o, quelle, val, bewegte_uid, uids_vorher):
     return "", []
 
 
-def _bestaetige_move(c, o, quelle, ziel, soll_sha, ziel_val, ziel_uid, zustand=None, verlauf=None, h_key=None, quell_val=None):
+def _bestaetige_move(c, o, quelle, ziel, soll_sha, ziel_val, ziel_uid, zustand=None, verlauf=None, h_key=None, quell_val=None,
+                     rueckweg=False):
     hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid)
     if not hd:
         return "fehler", "MOVE im Ziel nicht eindeutig bestätigt. Beide Ordner prüfen.", None
-    if ziel != "INBOX" and b"\\flagged" in hd["flags"]:
+    if ziel != "INBOX" and not rueckweg and b"\\flagged" in hd["flags"]:
         # Ein anderer Client kann zwischen der letzten Prüfung und MOVE markieren.
         # Vor dem Zurücklegen dieselbe Zielinstanz nochmals schreibend prüfen.
         aktuell = _finde_kopie_im_ziel(c, o, ziel, soll_sha, ziel_val, ziel_uid, schreiben=True)
@@ -4873,9 +4914,19 @@ def _bestaetige_move(c, o, quelle, ziel, soll_sha, ziel_val, ziel_uid, zustand=N
     return "verschoben", "", (ziel_val, ziel_uid)
 
 
+def _ist_aussortierziel(name):
+    """Aktueller oder früherer Zielordner für aussortierte Post. Dorthin geht nur, was die Echtheitsprüfung besteht."""
+    name = unicodedata.normalize("NFC", name).casefold()
+    return name in {n.casefold() for n in (ZIEL, testordner(), *FRUEHERE_ZIEL)}
+
+
 def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=None, h_key=None, status_info=None,
-               ziel_val_soll=None):
-    """Nur serverseitiges UID MOVE. Ein unklarer Transfer darf keine weitere Aktion auslösen."""
+               ziel_val_soll=None, *, ohne_echtheit=False, rueckweg=False, vor_move=None):
+    """Nur serverseitiges UID MOVE. Ein unklarer Transfer darf keine weitere Aktion auslösen.
+
+    ohne_echtheit: einzige Ausnahme von der Schutzregel vor dem Zielordner, für Mails aus dem Gesendet-Ordner mit
+    umraeumen --gesendete. rueckweg: Rückholung in den Herkunftsordner. Eine Fahne sperrt sie so wenig wie die in die INBOX.
+    vor_move: wird nach allen Prüfungen mit den UIDs der Quelle aufgerufen, unmittelbar bevor der Transfer beginnt."""
     if not hat_move(c):
         return "fehler", "Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Original bleibt liegen.", None
     bindung = dict(quelle=quelle, ziel=ziel, quell_val=val, quell_uid=uid)
@@ -4890,14 +4941,14 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
             if oeffne(c, o, quelle) != val or hole_detail(c, uid) is not None:
                 return "fehler", "Quelle nach MOVE nicht eindeutig. Beide Ordner prüfen.", None
             hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, zv, zu)
-            if not hd or (ziel != "INBOX" and b"\\flagged" in hd["flags"]):
+            if not hd or (ziel != "INBOX" and not rueckweg and b"\\flagged" in hd["flags"]):
                 return "fehler", "Ziel nach Abbruch unklar oder markiert. Beide Ordner prüfen.", None
             return "verschoben", "nach Abbruch im Ziel bestätigt", (zv, zu)
         if phase == "vor_ruecklegen":
             if oeffne(c, o, quelle) != val or hole_detail(c, uid) is not None:
                 return "fehler", "Quelle nach Zurücklegen unklar. Keine Wiederholung. Beide Ordner prüfen.", None
             hd = _finde_kopie_im_ziel(c, o, ziel, soll_sha, zv, zu)
-            if not hd or (ziel != "INBOX" and b"\\flagged" in hd["flags"]):
+            if not hd or (ziel != "INBOX" and not rueckweg and b"\\flagged" in hd["flags"]):
                 return "fehler", "Rückbewegung nach Abbruch unklar oder Mail im Ziel markiert. Beide Ordner prüfen.", None
             return "verschoben", "nach Abbruch im Ziel bestätigt", (zv, zu)
         if phase == "ruecklegen_bestaetigt":
@@ -4920,7 +4971,7 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
             return "fehler", "Server lieferte keine FLAGS oder uneindeutige FLAGS. Verschieben gesperrt.", None
         if b"\\deleted" in hd["flags"]:
             return "uebersprungen", "Als gelöscht markiert, bleibt liegen", None
-        if ziel != "INBOX" and b"\\flagged" in hd["flags"]:
+        if ziel != "INBOX" and not rueckweg and b"\\flagged" in hd["flags"]:
             return "uebersprungen", "Als markiert (\\Flagged) geschützt, bleibt liegen", None
         if "CONDSTORE" in c.capabilities and hd["modseq"] is None:
             return "fehler", "CONDSTORE ohne MODSEQ. Verschieben gesperrt.", None
@@ -4929,7 +4980,7 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
             return "fehler", "Flags oder MODSEQ vor MOVE geändert. Original bleibt liegen.", None
         vorher = stand
 
-    if ziel not in (ZIEL, "INBOX"):
+    if (ziel not in (ZIEL, "INBOX") or ohne_echtheit) and not rueckweg:
         # Themenordner: Nur eine Mail, die sich jetzt lesen lässt. Der Verlauf kann aus einer Version stammen,
         # die nicht lesbare Mails noch nicht kennzeichnete.
         try:
@@ -4941,7 +4992,7 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
                 verlauf[h_key]["nicht_lesbar"] = True
             return "fehler", ("Mail nicht lesbar (" + (str(ex) if isinstance(ex, Eingabegrenze) else type(ex).__name__)
                               + "). Bleibt liegen, selbst in Mail ansehen."), None
-    if ziel == ZIEL:
+    if _ist_aussortierziel(ziel) and not ohne_echtheit:
         try:
             echt = _inhalt_echtheit(*zerlege(hd["roh"]))
         except Eingabegrenze as ex:
@@ -4964,6 +5015,8 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
         raise ZielErsetzt(f"Zielordner „{ziel}“ wurde während des Laufs ersetzt. Nichts verschoben.")
     _pruefe_frist(c)
     with _ohne_frist(c):
+        if vor_move is not None:
+            vor_move(uids_vorher)
         _speichere_transfer(zustand, verlauf, h_key, phase="vor_move", sha256=soll_sha, **bindung)
         if status_info is not None:
             status_info["move_gesendet"] = True
@@ -4983,6 +5036,7 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
         _speichere_transfer(zustand, verlauf, h_key, phase="move_bestaetigt", ziel_val=cu[0], ziel_uid=cu[2])
         status, grund, z_info = _bestaetige_move(
             c, o, quelle, ziel, soll_sha, cu[0], cu[2], zustand=zustand, verlauf=verlauf, h_key=h_key, quell_val=val,
+            rueckweg=rueckweg,
         )
         if status in ("verschoben", "zurueckgelegt"):
             quell_fehler, fehlend = _pruefe_quellbestand_nach_move(c, o, quelle, val, uid, uids_vorher)
@@ -5677,7 +5731,8 @@ def _anker_klaeren(z):
         if _bewegung_ungeklaert(z):
             lage["hinweise"].append("Eine frühere Bewegung ist ungeklärt.")
             lage["handgriff"] = "Zuerst klaeren." + ("" if lage["handgriff"] == "Keiner." else f" Danach: {lage['handgriff']}")
-            if _offene_mailfreigabe(z) or _begonnen(lade(z / "Verlauf.json", {}), "behalten"):
+            verlauf = lade(z / "Verlauf.json", {})
+            if _offene_mailfreigabe(z) or _begonnen(verlauf, "behalten") or _umraeumung_offen(verlauf):
                 lage["verschieben"] = False
     _anker_zeigen(lage)
     print("Nur gelesen, nichts geändert.")
@@ -5890,6 +5945,7 @@ def cmd_verschieben(a, z):
                 raise Stopp("Instanz und gespeicherte Entscheidung stimmen nicht überein.")
         if any(v.get("status") == "in_arbeit" and v.get("transfer") is None for _, v in offen):
             raise Stopp("Transfer unklar. Kein neuer Versuch ohne überprüfbaren Transfernachweis.")
+        offen = _ohne_pausierte(z, offen)
         if not a.ausfuehren or not offen:
             if len(offen) == 1:
                 print(f"1 Mail würde nach „{ZIEL}“ verschoben.")
@@ -5909,6 +5965,8 @@ def cmd_verschieben(a, z):
             raise Stopp("Frühere Rückholung oder Rettung ungeklärt. Erst klaeren ausführen. Nichts verschoben.")
         if _begonnen(verlauf, "behalten"):
             raise Stopp("Begonnene Einsortierung ungeklärt. Erst sortieren --ausfuehren. Nichts verschoben.")
+        if _umraeumung_offen(verlauf):
+            raise Stopp("Begonnene Umräumung ungeklärt. Erst klaeren ausführen. Nichts verschoben.")
         for k, v in offen:
             if v.get("transfer") is not None and v.get("konto_hash") and v["konto_hash"] != _konto_hash():
                 raise Stopp("Transfer eines anderen Kontos ungeklärt. Mit dem Konto abschließen, das ihn begonnen "
@@ -6267,12 +6325,14 @@ def _klaere_transfer(c, o, z, verlauf, k, v):
     """Begonnenen MOVE nur lesend klären, nie wiederholen. Liefert (Status, Grund, Stelle).
 
     Stelle ist bei nicht_bewegt der Zielstand, ab dem ein verspätet ausgeführter MOVE noch zu erkennen ist."""
-    t, soll = v["transfer"], verlauf_hash(k, v)
+    t, soll, rueckweg = v["transfer"], verlauf_hash(k, v), _ist_rueckweg(v)
     if t.get("ziel") not in o:
         return "fehler", "Zielordner nach Transfer nicht gefunden. Beide Ordner prüfen.", None
     if t.get("phase") != "vor_move":
-        return verschiebe(c, o, v["ordner"], t["ziel"], v["uid"], v["uidvalidity"], soll,
-                          zustand=z, verlauf=verlauf, h_key=k)
+        erg = verschiebe(c, o, v["ordner"], t["ziel"], v["uid"], v["uidvalidity"], soll,
+                         zustand=z, verlauf=verlauf, h_key=k, rueckweg=rueckweg)
+        stelle = _schon_zurueckgelegt(c, o, v, soll) if erg[0] == "fehler" and _umraeumung(v) else None
+        return ("zurueckgelegt", "nach Abbruch in Quelle bestätigt", stelle) if stelle else erg
     unklar = "fehler", "Transfer nach Abbruch unklar. Keine Wiederholung. Beide Ordner prüfen.", None
     if (t.get("sha256") != soll or t.get("copyuid_widerspruch")
             or (t.get("quelle"), t.get("quell_val"), t.get("quell_uid")) != (v["ordner"], v["uidvalidity"], v["uid"])):
@@ -6282,7 +6342,7 @@ def _klaere_transfer(c, o, z, verlauf, k, v):
     if lage["urteil"] == "angekommen":
         uid, hd = lage["kopien"][0]
         markiert = b"\\flagged" in hd["flags"]
-        if markiert and t["ziel"] == ZIEL:
+        if markiert and t["ziel"] == ZIEL and not rueckweg:
             return unklar
         return ("verschoben", "nach Abbruch im Ziel bestätigt" + (", dort inzwischen markiert" if markiert else ""),
                 (lage["ziel_val"], uid))
@@ -6347,6 +6407,7 @@ def cmd_sortieren(a, z):
 
         for v, grund in wartend:
             zeile(v, f" | bleibt liegen: {grund}")
+        offen = _ohne_pausierte(z, offen)
         if not a.ausfuehren or not (offen or begonnen):
             for _, v in begonnen:
                 zeile(v, " | begonnen, wird beim Ausführen zuerst geklärt")
@@ -6364,7 +6425,7 @@ def cmd_sortieren(a, z):
                 raise Stopp(f"Einsortieren laut Einstellungen gesperrt (sortieren: {SORTIEREN}). "
                             + ("Einzeln nach Freigabe mit --nur-instanz möglich."
                                if SORTIEREN == "vorschlagen" else "Nichts verschoben."))
-        if _offene_mailfreigabe(z) or _begonnen(verlauf, "aussortieren"):
+        if _offene_mailfreigabe(z) or _begonnen(verlauf, "aussortieren") or _umraeumung_offen(verlauf):
             raise Stopp("Anderer Transfer, Rückholung oder Rettung ungeklärt. Erst klaeren ausführen. Nichts verschoben.")
         if any(not _eigener_eintrag(v) for _, v in begonnen):
             raise Stopp("Transfer eines anderen Kontos ungeklärt. Mit dem Konto abschließen, das ihn begonnen hat.")
@@ -6577,6 +6638,8 @@ def cmd_themenordner(a, z):
         if a.bestaetigen is not None:
             if _begonnen(lade(z / "Verlauf.json", {}), "behalten"):
                 raise Stopp("Begonnene Einsortierung ungeklärt. Erst sortieren --ausfuehren.")
+            if _umraeumung_offen(lade(z / "Verlauf.json", {})):
+                raise Stopp("Begonnene Umräumung ungeklärt. Erst klaeren ausführen. Nichts geändert.")
             name = _erlaubtes_thema(a.bestaetigen)
             real = _finde_thema(o, name)
             kennungen.pop(name, None)
@@ -6607,7 +6670,7 @@ def _klaerbarer_transfer(v):
     """Vollständig festgehaltener Transfer, den klaeren abschließen kann."""
     t = v.get("transfer") if isinstance(v, dict) else None
     return (isinstance(t, dict) and t.get("phase") in _TRANSFER_PHASEN and isinstance(t.get("ziel"), str)
-            and isinstance(t.get("sha256"), str) and v.get("entscheidung") in ("aussortieren", "behalten")
+            and isinstance(t.get("sha256"), str) and (v.get("entscheidung") in ("aussortieren", "behalten") or _umraeumung(v))
             and (t.get("quelle"), t.get("quell_val"), t.get("quell_uid")) == (v.get("ordner"), v.get("uidvalidity"), v.get("uid"))
             and _uid_zahl(v.get("uid")) and _uid_zahl(v.get("uidvalidity")))
 
@@ -6749,13 +6812,15 @@ def cmd_klaeren(a, z):
             for k in _offene_abmeldungen(z):
                 print(f"Eine Abmeldung ist ungeklärt, klaeren schließt sie nicht ab. Den Nutzer nach dem Ergebnis fragen, dann: "
                       f"abmelden --klaeren --freigabe {k} --als nicht_gesendet|angenommen.")
-        if not transfers and not freigaben and not _versuchte_rettungen(z):
+        if not transfers and not freigaben and not (
+                _versuchte_rettungen(z) or _versuchte_umraeumungen(z) or _umraeum_reste(verlauf)):
             print("Keine Bewegung zu klären." if _offene_abmeldungen(z) else "Nichts zu klären.")
             return 0
         offen = 0
         with sitzung(z, frist=False) as c:
             o = ordnerliste(c)
-            if a.vorgang is None and not _verspaetete_rettungen(c, o, z) and not transfers and not freigaben:
+            nachgeholt = _verspaetete_rettungen(c, o, z) + len(_verspaetete_umraeumungen(c, o, z)) if a.vorgang is None else 0
+            if a.vorgang is None and not nachgeholt and not transfers and not freigaben:
                 print("Nichts zu klären.")
                 return 0
             verlauf = lade(z / "Verlauf.json", {})
@@ -6764,6 +6829,11 @@ def cmd_klaeren(a, z):
                 transfer = art == "t"
                 eigen = bool(_eigener_eintrag(v)) if transfer else v.get("konto") == KONTO
                 klaerbar = _klaerbarer_transfer(v) if transfer else _klaerbare_freigabe(v)
+                umraeumung = _umraeumung(v) if transfer else None
+                if umraeumung and klaerbar:
+                    # Ein Ordner, der nur gleich aussieht oder inzwischen anders heißt, belegt nichts.
+                    klaerbar = all(n not in o or _servername(o, n) == umraeumung[s] for n, s in
+                                   ((v["ordner"], "quelle_server"), (v["transfer"]["ziel"], "ziel_server")))
                 quelle = v.get("ordner")
                 ziel = (v.get("transfer") or {}).get("ziel") if transfer and klaerbar else "INBOX"
                 if transfer:
@@ -6821,7 +6891,14 @@ def cmd_klaeren(a, z):
                     v["klaerung"] = {"als": a.als, "durch": NUTZER, "zeit_utc": jetzt()}
                 elif a.als is not None:
                     print("   Auf dem Server eindeutig, die Angabe --als wurde nicht gebraucht.")
-                if transfer:
+                if umraeumung:
+                    if status == "nicht_bewegt":
+                        _verspaetet_merken(z, k, v, stelle)
+                    _umraeum_buchen(verlauf, k, v, status, grund, stelle)
+                    schreibe(z / "Verlauf.json", verlauf)
+                    if status in ("verschoben", "zurueckgelegt"):
+                        _versuche_abschliessen(z, v)
+                elif transfer:
                     _buche_transfer(v, o, status, grund, stelle)
                     schreibe(z / "Verlauf.json", verlauf)
                 elif status == "verschoben":
@@ -7056,6 +7133,7 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, quell_attr=No
         h = sha(roh)
         angaben = _rettung_angaben(roh)
         _testmail_sperre(z, quell_real, val, a.uid, h)  # auch nach einer Verschiebung in Junk
+        _stopp_bei_pause(z, h)
         print(f"{angaben['von']} | {angaben['betreff']}")
         if angaben["unlesbar"]:
             print("Hinweis: " + angaben["unlesbar"])
@@ -7127,6 +7205,12 @@ def _testmail_sperre(z, ordner, val, uid, digest=None):
 
 
 def cmd_zurueckholen(a, z):
+    verlauf = lade(z / "Verlauf.json", {})
+    if (_versuchte_umraeumungen(z) or _umraeum_reste(verlauf) or _umraeumung_offen(verlauf)
+            or any(v.get("status") == "umgeraeumt" and v.get("uid") == a.uid for v in verlauf.values())):
+        ergebnis = _zurueck_zur_herkunft(a, z)
+        if ergebnis is not None:
+            return ergebnis
     quelle = unicodedata.normalize("NFC", a.ordner or ZIEL)  # Einstellungen stehen immer in dieser Form.
     if quelle not in dict.fromkeys((ZIEL, testordner(), *FRUEHERE_ZIEL)):
         raise Stopp("zurueckholen nur aus dem Zielordner oder einem früheren Zielordner.")
@@ -7135,6 +7219,800 @@ def cmd_zurueckholen(a, z):
 
 def cmd_retten(a, z):
     return _in_inbox_retten_oder_zurueckholen(a, z, "Junk", "retten", quell_attr=b"\\junk")
+
+
+# ---------- Nachträglich umräumen ----------
+# Journal: Während der Bewegung steht unter der Quelle ein eigener Eintrag mit "umraeumen" (Aktion, früherer Eintrag,
+# Namen auf dem Server) und "transfer". Er trägt keine Entscheidung, damit verschieben und sortieren ihn nie abschließen.
+# Danach steht die Mail mit status "umgeraeumt" und "herkunft" an ihrem neuen Ort. "frueherer_stand" ist der Eintrag von
+# vorher. zurueckholen setzt ihn wieder ein.
+_POSTFACH_ENTFERNT = ({b"\\trash"}, {"deleted messages", "trash", "papierkorb"})
+_POSTFACH_SPAM = ({b"\\junk"}, {"junk", "spam"})
+_POSTFACH_ENTWURF = ({b"\\drafts"}, {"drafts", "entwürfe"})
+_POSTFACH_GESENDET = ({b"\\sent"}, {"sent messages", "sent", "gesendet"})
+_SAMMELANSICHT = ({b"\\all", b"\\flagged", b"\\important"}, set())
+_VERSPAETET_DATEI = "Umraeumen.json"  # nicht ausgeführte MOVE, die der Server noch nachholen könnte
+_MAX_INSTANZEN = 3 * MAX_VERSCHIEBEN
+_UMRAEUM_WEG = ("zielordner", "sortierung", "ziel_ordner", "ziel_ordner_server", "ziel_uidvalidity", "ziel_uid",
+                "ziel_stand_val", "ziel_stand_uid", "rueck_uidvalidity", "rueck_uid", "status_grund", "quellalarm",
+                "transfer", "move_versucht", "klaerung", "freigabe", "umraeumen")
+
+
+def _umraeumung(v):
+    """Angaben zu einer begonnenen Umräumung oder None."""
+    u = v.get("umraeumen") if isinstance(v, dict) else None
+    return u if isinstance(u, dict) and v.get("transfer") is not None else None
+
+
+def _umraeumung_offen(verlauf):
+    return any(_umraeumung(v) for v in verlauf.values())
+
+
+def _ist_rueckweg(v):
+    return (_umraeumung(v) or {}).get("aktion") == "zurueckholen"
+
+
+def _listenname(o, server):
+    """Name in der Ordnerliste zu genau diesem Namen auf dem Server oder None. Ein gleich aussehender zählt nicht."""
+    return next((n for n in o if _servername(o, n) == server), None)
+
+
+def _gehoert_zu(o, name, art):
+    """Ist das der Systemordner dieser Art oder liegt der Ordner darunter? Am Merkmal des Servers oder am Namen."""
+    merkmale, namen = art
+    if name == "INBOX":
+        return False
+    # Der Name zählt auch, wenn der Server zu einem Unterordner die Zeile des oberen Ordners weglässt.
+    return o.teile[name][0].casefold() in namen or any(
+        o[w][1] & merkmale and o.leitung[name][:len(o.leitung[w])] == o.leitung[w] for w in o if w != "INBOX")
+
+
+def _pruefe_umraeum_ziel(o, name):
+    """Stoppt, wenn dieser Ordner kein Ziel für umraeumen ist."""
+    sperre_text = f"„{name}“ ist kein Ziel für umraeumen: "
+    if name.casefold() == "inbox":
+        raise Stopp(sperre_text + "Im Posteingang gälte die Mail wieder als neu. Dorthin führt nur zurueckholen. Nichts geändert.")
+    teile = o.teile[name]
+    if any(t.casefold() in _NIE_THEMA for t in teile):
+        raise Stopp(sperre_text + "„Zugangsdaten“ ist nie Ziel. Nichts geändert.")
+    ober = [w for w in o if w != "INBOX" and o.leitung[name][:len(o.leitung[w])] == o.leitung[w]]
+    if (teile[0].casefold() in _RESERVIERTE_ORDNER - {"inbox"} or any(o[w][1] & _SYSTEMMERKMALE for w in ober)
+            or name in _papierkorb(o)):
+        raise Stopp(sperre_text + "Er ist ein Systemordner oder liegt darunter. Nichts geändert.")
+    if o[name][1] & {b"\\noselect", b"\\nonexistent"}:
+        raise Stopp(sperre_text + "Er enthält nur Unterordner und kann keine Mails aufnehmen. Nichts geändert.")
+    pruefe_ordner(o, name)
+
+
+def _umraeum_quelle_gesperrt(o, name):
+    """Grund, warum aus diesem Ordner nichts umgeräumt wird, sonst ''."""
+    if any(t.casefold() in _NIE_THEMA for t in o.teile[name]):
+        return "„Zugangsdaten“ ist gesperrt"
+    if name in _papierkorb(o) or _gehoert_zu(o, name, _POSTFACH_ENTFERNT):
+        return "aus dem Papierkorb wird nichts umgeräumt"
+    if _gehoert_zu(o, name, _POSTFACH_SPAM):
+        return "aus dem Spamordner holt nur retten eine Mail"
+    if _gehoert_zu(o, name, _POSTFACH_ENTWURF):
+        return "Entwürfe bleiben liegen"
+    if _gehoert_zu(o, name, _SAMMELANSICHT):
+        return "das ist eine Sammelansicht, kein eigener Ordner"
+    if o[name][1] & {b"\\noselect", b"\\nonexistent"}:
+        return "er enthält nur Unterordner"
+    return ""
+
+
+def _umraeum_ziel_bereit(c, o, z, name, *, merken):
+    """UIDVALIDITY des Ziels. Für den Zielordner und Themenordner gelten die gemerkten Kennungen."""
+    _pruefe_umraeum_ziel(o, name)
+    thema = next((n for n in THEMENORDNER if n in _rufnamen(o, name)), None)
+    if name == ZIEL:
+        befund = _ziel_befund(z, oeffne(c, o, name), _servername(o, name))
+        if befund:
+            raise Stopp(f"{befund} Nichts verschoben. Der Nutzer prüft den Ordner, nach seinem Ja mit zielordner bestätigen.")
+        if merken:
+            ziel_bestaetigen(c, o, z)
+    elif thema is not None:
+        if merken:
+            _thema_bereit(c, o, z, thema, anlegen=False)
+        else:
+            _pruefe_trennzeichen(o, thema)
+            alt = _themen_kennungen(z).get(thema)
+            if alt is not None and (alt != oeffne(c, o, name)
+                                    or _themen_server(z).get(thema, _servername(o, name)) != _servername(o, name)):
+                raise Stopp(f"Themenordner „{thema}“ wurde ersetzt. Nichts verschoben. Der Nutzer prüft den Ordner, nach "
+                            "seinem Ja mit themenordner --bestaetigen bestätigen.")
+    return oeffne(c, o, name)
+
+
+def _schon_zurueckgelegt(c, o, v, soll):
+    """(UIDVALIDITY, UID) in der Quelle, wenn das Zurücklegen noch lief, die Antwort aber fehlt. Liest nur."""
+    t = v["transfer"]
+    if t.get("phase") != "vor_ruecklegen" or not t.get("ziel_uid"):
+        return None
+    if oeffne(c, o, t["ziel"]) != t.get("ziel_val") or hole_detail(c, t["ziel_uid"], teil="BODY.PEEK[HEADER]") is not None:
+        return None
+    bestand = _Zielbestand(c, o, v["ordner"])
+    bestand.stand(v["uidvalidity"])
+    treffer, sicher = bestand.gleiche(v["umraeumen"]["groesse"], soll, v["umraeumen"]["quelle_stand"])
+    hd = hole_detail(c, treffer[0]) if len(treffer) == 1 and sicher else None
+    return (v["uidvalidity"], treffer[0]) if hd and hd["flags_ok"] and b"\\deleted" not in hd["flags"] else None
+
+
+def _eintrag_am_ort(verlauf, o, name, val, uid, h):
+    """(Schlüssel, Eintrag) der Mail, die jetzt hier liegt. Nach verschieben und sortieren steht der Ort in ziel_*."""
+    server = _servername(o, name)
+    k, v = verlauf_nach_instanz_oder_hash(verlauf, server, val, uid, h, allow_legacy_hash=False)
+    if v is not None:
+        return k, v
+    return next(((k, v) for k, v in verlauf.items() if v.get("status") in ("verschoben", "einsortiert")
+                 and (v.get("ziel_uidvalidity"), v.get("ziel_uid")) == (val, uid) and v.get("ziel_ordner") in _rufnamen(o, name)
+                 and _ziel_passt(v, server) and verlauf_hash(k, v) == h), (None, None))
+
+
+def _groessen(c, liste):
+    """{UID: Größe}. Fehlt eine Angabe oder widerspricht sie sich, fehlt die UID."""
+    erg, unklar = {}, set()
+    for i in range(0, len(liste), 200):
+        for teil in ok(c.uid("FETCH", ",".join(map(str, liste[i:i + 200])), "(UID RFC822.SIZE)"), "Größen lesen"):
+            teil = b" ".join(x for x in teil if isinstance(x, bytes)) if isinstance(teil, tuple) else teil or b""
+            u, g = re.findall(rb"\bUID (\d+)\b", teil), re.findall(rb"\bRFC822\.SIZE (\d+)\b", teil)
+            if len(u) == len(g) == 1:
+                u, g = int(u[0]), int(g[0])
+                if erg.setdefault(u, g) != g:
+                    unklar.add(u)
+    return {u: g for u, g in erg.items() if u in liste and u not in unklar}
+
+
+class _Zielbestand:
+    """Welche Mails liegen im Ziel? Gelesen werden nur Größen und dann Mails genau gleicher Größe.
+
+    Darauf ist Verlass: hole_detail nimmt keine Mail an, deren Größe von RFC822.SIZE abweicht."""
+
+    def __init__(self, c, o, name):
+        self.c, self.o, self.name, self.groessen = c, o, name, {}
+
+    def stand(self, val):
+        """Ziel öffnen, neue Größen nachlesen, höchste UID liefern."""
+        if oeffne(self.c, self.o, self.name) != val:
+            raise ZielErsetzt(f"Zielordner „{self.name}“ wurde während des Laufs ersetzt. Nichts verschoben.")
+        alle = _uid_suche(self.c, f"Ordnerbestand {self.name}", "ALL")
+        neu = sorted(set(alle) - set(self.groessen))
+        self.groessen = {u: g for u, g in {**self.groessen, **_groessen(self.c, neu)}.items() if u in set(alle)}
+        self.alle = alle
+        return max(alle, default=0)
+
+    def gleiche(self, groesse, h, ab=0):
+        """(UIDs mit genau diesem Inhalt, vollständig geprüft?). Nach stand() aufrufen, das Ziel ist noch offen."""
+        treffer, sicher = [], all(u in self.groessen for u in self.alle if u > ab)
+        for u in self.alle:
+            if u > ab and self.groessen.get(u) == groesse:
+                try:
+                    hd = hole_detail(self.c, u)
+                except MailUnlesbar:
+                    sicher = False
+                    continue
+                if hd and sha(hd["roh"]) == h:
+                    treffer.append(u)
+        return treffer, sicher
+
+
+def _umraeum_mail(c, o, z, verlauf, name, val, uid, gesendete, ziel, bestand, ziel_val, *, soll=None):
+    """Eine Mail lesen und alle Regeln prüfen. Liefert (Grund, warum sie liegen bleibt, oder '', Angaben)."""
+    m = {"quelle": name, "uidvalidity": val, "uid": uid, "von": "", "betreff": ""}
+    if oeffne(c, o, name) != val:
+        return "der Ordner wurde ersetzt (andere Kennung)", m
+    try:
+        hd = hole_detail(c, uid)
+    except MailUnlesbar as ex:
+        return f"nicht lesbar ({ex})", m
+    if hd is None:
+        return "unter dieser UID liegt keine Mail", m
+    roh, h = hd["roh"], sha(hd["roh"])
+    if soll is not None and h != soll:
+        return "unter dieser UID liegt eine andere Mail als in der Vorschau", m
+    m.update(sha256=h, groesse=len(roh))
+    try:
+        angaben = _rettung_angaben(roh)
+    except Lesezeitgrenze as ex:
+        return f"nicht lesbar ({ex})", m
+    k, alt = _eintrag_am_ort(verlauf, o, name, val, uid, h)
+    m.update(von=angaben["von"], betreff=angaben["betreff"], alt_k=k, alt=alt)
+    if alt is not None and alt.get("art") == "code":
+        m["betreff"] = alt.get("betreff", "")
+    try:
+        _testmail_sperre(z, name, val, uid, h)
+    except Stopp as ex:
+        return str(ex), m
+    if _testmail_vorlage(roh) or _wie_testmail(roh):
+        return "das ist eine Testmail des MOVE-Nachweises, sie bleibt liegen", m
+    pause = _pausiert(z, h)
+    if pause:
+        return pause, m
+    frei, grund = _pruefe_keine_deleted(c, name)
+    if not frei:
+        return grund, m
+    if not hd["flags_ok"]:
+        return "der Server lieferte keine eindeutigen Markierungen", m
+    if b"\\flagged" in hd["flags"]:
+        return f"von {NUTZER} markiert (Fahne)", m
+    if angaben["unlesbar"]:
+        return angaben["unlesbar"], m
+    if alt is not None:
+        if _eigener_eintrag(alt) is None:
+            return "gehört in diesem Zustand zu einem anderen Konto", m
+        if alt.get("sortierung") == "offen" or (alt.get("entscheidung") == "aussortieren" and alt.get("status") == "offen"):
+            return "noch vorgemerkt, erst verschieben oder sortieren ausführen oder die Vormerkung aufheben", m
+        if alt.get("anhaenge_status") == "offen":
+            return "Anhänge noch offen, erst anhang-fertig", m
+    if _gehoert_zu(o, name, _POSTFACH_GESENDET) and not gesendete:
+        return "gesendete Mail, nur mit --gesendete", m
+    if name == ziel:
+        return "liegt schon dort", m
+    # Die Ausnahme von der Schutzregel braucht das Merkmal des Servers. Der Schalter oder der Name allein genügt nie.
+    m["ohne_echtheit"] = bool(gesendete and b"\\sent" in o[name][1])
+    echt = angaben["echt"]
+    if _ist_aussortierziel(ziel) and not m["ohne_echtheit"]:
+        if echt["urteil"] != "ok":
+            return "Echtheit auffällig, kommt nicht in den Zielordner", m
+        if IMMER_BEHALTEN.search(echt["originaldomain"]):
+            return f"{echt['originaldomain']} wird immer behalten, kommt nicht in den Zielordner", m
+    m["ziel_stand"] = bestand.stand(ziel_val)
+    gleiche, sicher = bestand.gleiche(len(roh), h)
+    if gleiche:
+        return "der gleiche Inhalt liegt schon im Ziel", m
+    if not sicher:
+        return "ob der gleiche Inhalt schon im Ziel liegt, ließ sich nicht sicher feststellen", m
+    return "", m
+
+
+def _wie_testmail(roh):
+    """Kopfzeilen einer Testmail, auch wenn der Inhalt nicht mehr Byte für Byte stimmt."""
+    try:
+        mail = _kopfzeilen(roh)
+        von, betreff = kopf(mail, "From").lower(), kopf(mail, "Subject").strip().lower()
+    except Exception:
+        return False
+    return "check@example.invalid" in von and betreff.startswith("muse move test")
+
+
+def _umraeum_buchen(verlauf, k, v, status, grund, stelle, alarm=None):
+    """Ergebnis einer Umräumung oder ihrer Rückholung in den Verlauf übernehmen. Der Aufrufer speichert.
+
+    Liefert den neuen Schlüssel oder None, wenn für diese Mail danach kein Eintrag mehr nötig ist."""
+    u = v["umraeumen"]
+    alt_k, alt = u.get("alt_k"), u.get("alt")
+    verlauf.pop(k, None)
+    if status not in ("verschoben", "zurueckgelegt"):
+        if alt_k == k:
+            verlauf[k] = alt
+        return alt_k
+    if status == "zurueckgelegt":
+        return _wieder_einsetzen(verlauf, alt_k, alt, u["quelle_server"], stelle, k, grund, alarm)
+    verlauf.pop(alt_k, None)
+    if u["aktion"] == "zurueckholen":
+        kette = alt.get("fruehere_herkunft") or []
+        if not kette:
+            return _wieder_einsetzen(verlauf, alt.get("frueherer_schluessel"), alt.get("frueherer_stand"), u["ziel_server"],
+                                     stelle, k, grund, alarm, alt)
+        basis, herkunft, kette = alt, kette[-1], kette[:-1]
+        stand_k, stand = alt.get("frueherer_schluessel"), alt.get("frueherer_stand")
+    else:
+        basis, herkunft = alt or {}, {"ordner": u["quelle_server"], "uidvalidity": v["uidvalidity"], "uid": v["uid"]}
+        if basis.get("status") == "umgeraeumt":
+            kette = [*(basis.get("fruehere_herkunft") or []), basis["herkunft"]]
+            stand_k, stand = basis.get("frueherer_schluessel"), basis.get("frueherer_stand")
+        else:
+            kette, stand_k, stand = [], alt_k, alt
+    val, uid = stelle
+    neu_k = instanz_id(u["ziel_server"], val, uid, v["sha256"])
+    neu = {**{n: w for n, w in basis.items() if n not in _UMRAEUM_WEG},
+           **{n: v[n] for n in ("konto_hash", "sha256", "von", "betreff")},
+           "ordner": u["ziel_server"], "uidvalidity": val, "uid": uid, "status": "umgeraeumt", "herkunft": herkunft,
+           "fruehere_herkunft": kette, "frueherer_schluessel": stand_k, "frueherer_stand": stand,
+           "fruehere_instanzen": _instanzen(basis, alt_k, k), "status_grund": grund, "status_utc": jetzt()}
+    if alarm:
+        neu["quellalarm"] = alarm
+    if v.get("klaerung"):
+        neu["klaerung"] = v["klaerung"]
+    verlauf[neu_k] = neu
+    return neu_k
+
+
+def _instanzen(eintrag, *schluessel):
+    """Frühere Stellen der Mail, damit eine alte Prüfliste sie nicht neu entscheidet. Die erste fällt nie heraus.
+
+    Zwischen zwei pruefen kommen höchstens MAX_VERSCHIEBEN Stellen beim Umräumen dazu und ebenso viele beim Zurückholen."""
+    alle = [*((eintrag or {}).get("fruehere_instanzen") or []), *schluessel]
+    alle = list(dict.fromkeys(k for k in alle if isinstance(k, str) and "|" in k))
+    return alle if len(alle) <= _MAX_INSTANZEN else [alle[0], *alle[1 - _MAX_INSTANZEN:]]
+
+
+def _wieder_einsetzen(verlauf, k, eintrag, server, stelle, instanz, grund, alarm=None, zuletzt=None):
+    """Früheren Eintrag wieder gelten lassen, nur mit der neuen UID im selben Ordner. Ohne früheren Eintrag bleibt keiner:
+    Eine nie entschiedene Mail gilt im Posteingang dann wieder als neu."""
+    verlauf.pop(k, None)
+    if eintrag is None:
+        return None
+    neu = dict(eintrag)
+    for n in ("anhaenge", "anhaenge_status"):  # kann sich am anderen Ort geändert haben
+        if zuletzt and n in zuletzt:
+            neu[n] = zuletzt[n]
+    val, uid = stelle
+    if neu.get("status") in ("verschoben", "einsortiert"):
+        neu["ziel_uidvalidity"], neu["ziel_uid"], neu["ziel_ordner_server"] = val, uid, server
+    else:
+        k = instanz_id(server, val, uid, verlauf_hash(k, eintrag))
+        neu.update(ordner=server, uidvalidity=val, uid=uid)
+    neu["fruehere_instanzen"] = [i for i in _instanzen(zuletzt or eintrag, instanz) if i != k]
+    if (verlauf.get(k) or {}).get("entscheidung"):
+        # Hier wurde inzwischen neu entschieden, etwa mit Release 16. Die neuere Entscheidung gilt.
+        verlauf[k]["fruehere_instanzen"] = [i for i in _instanzen(verlauf[k], *neu["fruehere_instanzen"]) if i != k]
+        return k
+    neu.update(status_grund=grund, status_utc=jetzt())
+    if alarm:
+        neu["quellalarm"] = alarm
+    verlauf[k] = neu
+    return k
+
+
+def _umraeum_bewegen(c, o, z, verlauf, m, ziel, ziel_val, aktion):
+    """Genau eine geprüfte Mail bewegen und verbuchen. Liefert (Status, Grund, Alarm).
+
+    Der Journaleintrag erreicht die Platte erst zusammen mit dem Transfer, unmittelbar vor dem MOVE. Wird nichts gesendet,
+    bleibt von ihm nichts übrig. Nach dem Senden bleibt er stehen, bis das Ergebnis gespeichert ist."""
+    k = instanz_id(_servername(o, m["quelle"]), m["uidvalidity"], m["uid"], m["sha256"])
+    v = {"konto_hash": _konto_hash(), "sha256": m["sha256"], "von": m["von"], "betreff": m["betreff"],
+         "ordner": m["quelle"], "uidvalidity": m["uidvalidity"], "uid": m["uid"], "status": "vorbereitet",
+         "ziel_stand_val": ziel_val, "ziel_stand_uid": m["ziel_stand"],
+         "umraeumen": {"aktion": aktion, "alt_k": m["alt_k"], "alt": m["alt"], "groesse": m["groesse"],
+                       "quelle_server": _servername(o, m["quelle"]), "ziel_server": _servername(o, ziel),
+                       "ziel": ziel, "stand": [ziel_val, m["ziel_stand"]]}}
+    info = {}
+    verlauf[k] = v
+
+    def vor_move(uids_quelle):
+        # Was jetzt schon in der Quelle liegt, kann später nicht die zurückgelegte Mail sein.
+        v["umraeumen"]["quelle_stand"] = max(uids_quelle)
+        if aktion == "umraeumen":  # Vor dem Senden gezählt: So zählt die Bewegung auch nach einem Abbruch.
+            _zaehle_bewegung(z)
+    try:
+        status, grund, stelle = verschiebe(
+            c, o, m["quelle"], ziel, m["uid"], m["uidvalidity"], m["sha256"], zustand=z, verlauf=verlauf, h_key=k,
+            status_info=info, ziel_val_soll=ziel_val, ohne_echtheit=m.get("ohne_echtheit", False),
+            rueckweg=aktion == "zurueckholen", vor_move=vor_move)
+        if v.get("transfer") is not None and status not in ("verschoben", "zurueckgelegt"):
+            return "in_arbeit", grund, None
+        alarm = info.get("quellalarm")
+        _umraeum_buchen(verlauf, k, v, status, grund, stelle, alarm)
+        if status in ("verschoben", "zurueckgelegt"):
+            schreibe(z / "Verlauf.json", verlauf)
+            with contextlib.suppress(Stopp, OSError):  # verbucht ist verbucht, das Nachsehen räumt sich selbst auf
+                _versuche_abschliessen(z, v)
+        return status, grund, alarm
+    except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+        if info.get("move_gesendet"):
+            voll = isinstance(ex, OSError) and ex.errno in (errno.ENOSPC, errno.EDQUOT)
+            return "in_arbeit", ("kein freier Speicherplatz" if voll else str(ex) if isinstance(ex, Stopp)
+                                 else f"Verbindungsabbruch ({type(ex).__name__})"), None
+        _umraeum_buchen(verlauf, k, v, "nicht_bewegt", "", None)
+        raise
+
+
+# Ein MOVE, der als nicht ausgeführt geklärt wurde, kann beim Server noch nachkommen. So lange wird nachgesehen, und so lange
+# bewegt das Programm Mails mit diesem Inhalt nicht. Es gibt also nie zwei Versuche, von denen jeder angekommen sein könnte.
+UMRAEUM_PAUSE = dt.timedelta(hours=24)
+
+
+def _versuchte_umraeumungen(z, *, fremde=False):
+    grenze = (dt.datetime.now(dt.timezone.utc) - UMRAEUM_PAUSE).isoformat()
+    return {k: v for k, v in lade(z / _VERSPAETET_DATEI, {}).items() if isinstance(v, dict)
+            and (fremde or v.get("konto_hash") == _konto_hash()) and isinstance(v.get("umraeumen"), dict)
+            and str(v.get("zeit_utc", "")) >= grenze}
+
+
+def _pausiert(z, h):
+    """Grund, warum die Mail mit diesem Inhalt gerade nicht bewegt wird, sonst ''."""
+    zeiten = [v["zeit_utc"] for v in _versuchte_umraeumungen(z).values() if v.get("sha256") == h]
+    if not zeiten:
+        return ""
+    ab = (dt.datetime.fromisoformat(max(zeiten)) + UMRAEUM_PAUSE + dt.timedelta(minutes=1)).astimezone(BERLIN)
+    return (f"ein früherer Versuch kam nicht an, der Server könnte ihn noch nachholen. Wieder möglich ab {ab:%d.%m.%Y %H:%M}, "
+            "in Mail von Hand jederzeit")
+
+
+def _stopp_bei_pause(z, h):
+    grund = _pausiert(z, h)
+    if grund:
+        raise Stopp(f"Diese Mail bleibt liegen: {grund}. Nichts verschoben.")
+
+
+def _ohne_pausierte(z, offen):
+    """verschieben und sortieren lassen pausierte Mails vorgemerkt und machen mit den übrigen weiter."""
+    frei = []
+    for k, v in offen:
+        grund = _pausiert(z, verlauf_hash(k, v)) if v.get("transfer") is None else ""
+        if grund:
+            print(f"  {v['ordner']} | {v['von'][:60]} | {v['betreff'][:80]} | bleibt vorgemerkt: {grund}")
+        else:
+            frei.append((k, v))
+    return frei
+
+
+def _verspaetet_merken(z, k, v, stelle, *, rest=False):
+    """rest: aus Release 16 übernommen. Ob die Mail dabei schon zurückgelegt war, ist nicht mehr zu sehen."""
+    neu = {n: v[n] for n in ("konto_hash", "sha256", "von", "betreff", "ordner", "uidvalidity", "uid", "umraeumen")}
+    neu.update(ziel=v["umraeumen"]["ziel"], stand_val=stelle[0], stand_uid=stelle[1], rest=rest, zeit_utc=jetzt())
+    schreibe(z / _VERSPAETET_DATEI, {**_versuchte_umraeumungen(z, fremde=True), k: neu})  # Abgelaufenes entfällt dabei
+
+
+def _versuche_abschliessen(z, v):
+    """Die Mail hat ihre Stelle verlassen. Kein früherer Versuch von dort kann noch ankommen, auch keine Rettung."""
+    reg = lade(z / _VERSPAETET_DATEI, {})
+    neu = {k: x for k, x in reg.items() if not isinstance(x, dict) or (x.get("konto_hash"), x.get("sha256")) != (v["konto_hash"], v["sha256"])}
+    if neu != reg:
+        schreibe(z / _VERSPAETET_DATEI, neu)
+    stelle = v["umraeumen"]["quelle_server"], v["uidvalidity"], v["uid"], v["sha256"]
+    if any(f.get("move_versucht") and (f["ordner"], f["uidvalidity"], f["uid"], f["mail_sha256"]) == stelle
+           for _, f in _versuchte_rettungen(z)):
+        _freigaben_aufraeumen(z, lambda _, f: f.get("konto") == KONTO and f.get("aktion") in ("retten", "zurueckholen") and stelle == (
+            f.get("ordner"), f.get("uidvalidity"), f.get("uid"), f.get("mail_sha256")))
+
+
+def _rueckkehr_ungeklaert(z, verlauf):
+    """[(Inhalt, UIDVALIDITY, höchste UID vorher)]: Diese Mails könnten im Posteingang stehen, weil das Programm sie dorthin
+    bewegt hat. pruefen bietet sie nicht als neu an, solange das nicht geklärt ist."""
+    erg = []
+    for v in (x for x in verlauf.values() if _umraeumung(x) and _eigener_eintrag(x)):
+        if "INBOX" in (v["umraeumen"]["quelle_server"], v["umraeumen"]["ziel_server"]):
+            erg.append((v["sha256"], None, 0))
+    for v in _versuchte_umraeumungen(z).values():
+        if v["umraeumen"]["ziel_server"] == "INBOX":
+            erg.append((v["sha256"], v["stand_val"], v["stand_uid"]))
+        elif v["rest"] and v["umraeumen"]["quelle_server"] == "INBOX":
+            erg.append((v["sha256"], v["uidvalidity"], v["umraeumen"]["quelle_stand"]))
+    return erg
+
+
+def _umraeum_reste(verlauf):
+    """Umräumungen, die Release 16 als erledigt abgeschlossen hat: Der Transfer ist weg, der Journaleintrag steht noch."""
+    return [(k, v) for k, v in verlauf.items() if isinstance(v, dict) and isinstance(v.get("umraeumen"), dict)
+            and v.get("transfer") is None and _eigener_eintrag(v)]
+
+
+def _verspaetete_umraeumungen(c, o, z):
+    """Nachträglich ausgeführte Umräumungen verbuchen. Liest auf dem Server nur. Liefert die neuen Schlüssel im Verlauf."""
+    gebucht, verlauf = [], lade(z / "Verlauf.json", {})
+    reste = _umraeum_reste(verlauf)
+    for k, v in reste:  # Der frühere Eintrag gilt wieder. Kam die Mail doch an, findet sie die Suche gleich hier.
+        _verspaetet_merken(z, k, v, v["umraeumen"]["stand"], rest=True)
+        _umraeum_buchen(verlauf, k, v, "erledigt", "", None)
+    if reste:
+        schreibe(z / "Verlauf.json", verlauf)
+    for k, v in _versuchte_umraeumungen(z).items():
+        u, quelle = v["umraeumen"], _listenname(o, v["umraeumen"]["quelle_server"])
+        ziel, verlauf = _listenname(o, u["ziel_server"]), lade(z / "Verlauf.json", {})
+        if quelle is None or ziel is None or (verlauf.get(k) or {}).get("transfer") is not None:
+            continue  # Einen offenen Transfer von derselben Stelle, etwa aus Release 16, schließt zuerst klaeren ab.
+        try:
+            stelle, status = _nachgeholt(c, o, v, quelle, ziel)
+        except (LaufzeitAbgelaufen, imaplib.IMAP4.abort):
+            raise
+        except (Stopp, imaplib.IMAP4.error):
+            continue  # Ordner oder Mail gerade nicht lesbar. Das hält andere Post nicht auf, der Vermerk bleibt.
+        if stelle is None:
+            continue
+        ort = ziel if status == "verschoben" else quelle
+        # Der Eintrag kann sich seit dem Versuch geändert haben. Es gilt der heutige.
+        alt_k, alt = _eintrag_am_ort(verlauf, o, quelle, v["uidvalidity"], v["uid"], v["sha256"])
+        # Release 16 kann die Mail inzwischen selbst bewegt haben. Dann war es nicht der frühere Versuch.
+        weg = alt_k == k and (alt or {}).get("status") in ("verschoben", "einsortiert")
+        if not weg and _eintrag_am_ort(verlauf, o, ort, *stelle, v["sha256"])[1] is None:
+            if u["aktion"] == "zurueckholen" and (alt or {}).get("status") != "umgeraeumt":
+                alt_k, alt = u["alt_k"], u["alt"]
+            gebucht.append(_umraeum_buchen(verlauf, k, {**v, "umraeumen": {**u, "alt_k": alt_k, "alt": alt}}, status,
+                                           _VERSPAETET if status == "verschoben" else "nach Abbruch in Quelle bestätigt", stelle))
+            schreibe(z / "Verlauf.json", verlauf)
+            if status == "verschoben":
+                print(f"Frühere {'Rückholung' if u['aktion'] == 'zurueckholen' else 'Umräumung'} aus „{quelle}“ (UID {v['uid']}) "
+                      f"wurde verspätet ausgeführt und ist jetzt verbucht („{ziel}“ UID {stelle[1]}).")
+            else:
+                print(f"Frühere Umräumung aus „{quelle}“ (UID {v['uid']}) wurde zurückgelegt und ist jetzt verbucht "
+                      f"(„{quelle}“ UID {stelle[1]}).")
+        _versuche_abschliessen(z, v)
+    return gebucht
+
+
+def _nachgeholt(c, o, v, quelle, ziel):
+    """((UIDVALIDITY, UID), "verschoben" oder "zurueckgelegt") eines früheren Versuchs, sonst (None, ""). Liest nur."""
+    # Liegt die Mail noch in der Quelle, muss das Ziel nicht gelesen werden.
+    if (oeffne(c, o, quelle) != v["uidvalidity"] or hole_detail(c, v["uid"], teil="BODY.PEEK[HEADER]") is not None
+            or oeffne(c, o, ziel) != v["stand_val"]):
+        return None, ""
+    orte = [(ziel, v["stand_val"], v["stand_uid"], "verschoben")]
+    if v["rest"] and v["umraeumen"]["aktion"] == "umraeumen":
+        orte.append((quelle, v["uidvalidity"], v["umraeumen"]["quelle_stand"], "zurueckgelegt"))
+    for name, val, ab, status in orte:
+        bestand = _Zielbestand(c, o, name)
+        bestand.stand(val)
+        treffer, sicher = bestand.gleiche(v["umraeumen"]["groesse"], v["sha256"], ab)
+        if not treffer and sicher:
+            continue
+        hd = hole_detail(c, treffer[0]) if len(treffer) == 1 and sicher else None
+        gut = hd and hd["flags_ok"] and b"\\deleted" not in hd["flags"]
+        return ((val, treffer[0]), status) if gut else (None, "")
+    return None, ""
+
+
+def _umraeum_eingabe(a):
+    """[(Ordner, UID)] aus --datei oder --ordner und --uid. Alles oder nichts."""
+    if a.datei is not None:
+        if a.ordner is not None or a.uid is not None:
+            raise Stopp("--datei steht statt --ordner und --uid. Nichts geändert.")
+        try:
+            neu = inventar.read(Path(a.datei))
+        except OSError as ex:
+            raise Stopp(f"Die Datei ist nicht lesbar ({type(ex).__name__}). Pfad prüfen. Nichts geändert.") from None
+        except (ValueError, RecursionError):
+            raise Stopp("Die Datei ist kein gültiges JSON (UTF-8). Nichts geändert.") from None
+        if (not isinstance(neu, list) or not neu
+                or not all(isinstance(n, dict) and set(n) == {"ordner", "uid"} and isinstance(n["ordner"], str)
+                           and _uid_zahl(n["uid"]) for n in neu)):
+            raise Stopp("Die Datei muss eine JSON-Liste sein, je Mail genau ordner (Text) und uid (Zahl). Nichts geändert.")
+        return [(n["ordner"], n["uid"]) for n in neu]
+    if a.ordner is None or not _uid_zahl(a.uid):
+        raise Stopp("Entweder --datei oder --ordner zusammen mit --uid angeben. Nichts geändert.")
+    return [(a.ordner, a.uid)]
+
+
+def _umraeum_freigabe(z, fid):
+    f = lade(z / "Freigaben.json", {}).get(fid)
+    if not isinstance(f, dict) or f.get("aktion") != "umraeumen":
+        raise Stopp(f"Freigabe {fid} gibt es für umraeumen nicht, oder sie wurde schon verwendet. Nichts verschoben. "
+                    "umraeumen ohne --ausfuehren zeigt eine neue Vorschau.")
+    if f.get("konto") != KONTO:
+        raise Stopp("Die Freigabe gehört zu einem anderen Konto. Nichts verschoben.")
+    mails = f.get("mails")
+    if (f.get("status") != "offen" or not isinstance(f.get("ziel"), str) or not _uid_zahl(f.get("ziel_uidvalidity"))
+            or type(f.get("gesendete")) is not bool or not isinstance(mails, list) or not mails
+            or not all(isinstance(m, dict) and isinstance(m.get("ordner"), str) and isinstance(m.get("mail_sha256"), str)
+                       and _uid_zahl(m.get("uid")) and _uid_zahl(m.get("uidvalidity")) for m in mails)):
+        raise Stopp("Die Freigabe ist nicht nutzbar. Nichts verschoben. umraeumen ohne --ausfuehren zeigt eine neue Vorschau.")
+    return f
+
+
+def _freigaben_aufraeumen(z, ausser=lambda k, f: False):
+    """Freigaben ohne die nachweislich abgeschlossenen und ohne die mit ausser gewählten. Speichert nur bei Änderung."""
+    reg = lade(z / "Freigaben.json", {})
+    neu = {k: f for k, f in _freigaben(z).items() if not ausser(k, f)}
+    if neu != reg:
+        schreibe(z / "Freigaben.json", neu)
+    return neu
+
+
+def _umraeum_zeile(m, zusatz):
+    print(f"  {m['quelle']} UID {m['uid']} | {m['von'][:60]} | {m['betreff'][:80]}" + zusatz)
+
+
+_UMRAEUM_OFFEN = "Eine frühere Bewegung ist ungeklärt. Erst klaeren ausführen. Nichts verschoben."
+
+
+def cmd_umraeumen(a, z):
+    """Mails aus beliebigen Ordnern nach Vorschau und Freigabe in einen anderen Ordner bewegen. Legt nichts an, löscht nichts."""
+    if a.ausfuehren:
+        if any(x is not None for x in (a.datei, a.ordner, a.uid, a.ziel)) or a.gesendete:
+            raise Stopp("--ausfuehren nimmt nur --freigabe. Ziel und Mails stehen in der Freigabe. Nichts verschoben.")
+        if not a.freigabe:
+            raise Stopp("Für --ausfuehren ist die Freigabe-ID aus der Vorschau nötig. Nichts verschoben.")
+        return _umraeumen_ausfuehren(a.freigabe, z)
+    if a.freigabe is not None:
+        raise Stopp("--freigabe gehört zu --ausfuehren. Nichts geändert.")
+    if a.ziel is None:
+        raise Stopp("--ziel fehlt. Nichts geändert.")
+    eingabe = _umraeum_eingabe(a)
+    try:
+        return _umraeumen_vorschau(a, z, eingabe)
+    except LaufzeitAbgelaufen:
+        raise Stopp("Gesamtfrist während der Vorschau erreicht. Nichts verschoben, keine Freigabe. "
+                    "Mit weniger Mails wiederholen.") from None
+
+
+def _umraeumen_vorschau(a, z, eingabe):
+    with sperre(z), sitzung(z) as c:
+        if _bewegung_ungeklaert(z):
+            raise Stopp(_UMRAEUM_OFFEN)
+        o = ordnerliste(c)
+        _verspaetete_umraeumungen(c, o, z)
+        if not _passende_ordner(o, a.ziel):
+            try:
+                waehle_ordner(o, a.ziel)
+            except Stopp as ex:
+                raise Stopp(f"{ex} umraeumen legt keinen Ordner an. Einen neuen legt der Nutzer in Mail an.") from None
+        ziel = waehle_ordner(o, a.ziel)
+        ziel_val = _umraeum_ziel_bereit(c, o, z, ziel, merken=False)
+        kennung, posten = {}, []
+        for ordner, uid in eingabe:
+            name = waehle_ordner(o, ordner)
+            grund = _umraeum_quelle_gesperrt(o, name)
+            if grund:
+                raise Stopp(f"„{name}“ ist keine Quelle für umraeumen: {grund}. Nichts geändert.")
+            if (name, uid) in posten:
+                raise Stopp(f"„{name}“ UID {uid} steht doppelt in der Eingabe. Nichts geändert.")
+            posten.append((name, uid))
+        verlauf, bestand = lade(z / "Verlauf.json", {}), _Zielbestand(c, o, ziel)
+        gut, gesehen, liegen = [], set(), 0
+        print(f"Ziel: „{ziel}“")
+        for name, uid in posten:
+            if name not in kennung:
+                kennung[name] = oeffne(c, o, name)
+            grund, m = _umraeum_mail(c, o, z, verlauf, name, kennung[name], uid, a.gesendete, ziel, bestand, ziel_val)
+            if not grund and m["sha256"] in gesehen:
+                grund = "der gleiche Inhalt steht schon weiter oben in dieser Auswahl"
+            _umraeum_zeile(m, f" | bleibt liegen: {grund}" if grund else "")
+            if grund:
+                liegen += 1
+            else:
+                gesehen.add(m["sha256"])
+                gut.append({"ordner": _servername(o, name), "uidvalidity": m["uidvalidity"], "uid": uid, "mail_sha256": m["sha256"]})
+        _pruefe_frist(c)
+        if not gut:
+            print("Keine Mail zum Umräumen übrig. Nichts verschoben, keine Freigabe.")
+            return 1
+        stellen = {(x["ordner"], x["uidvalidity"], x["uid"]) for x in gut}
+        # Eine neue Vorschau ersetzt jede frühere, die eine dieser Mails nennt.
+        reg = _freigaben_aufraeumen(z, lambda k, f: (f.get("konto"), f.get("aktion"), f.get("status")) == (KONTO, "umraeumen", "offen")
+                                    and any((x.get("ordner"), x.get("uidvalidity"), x.get("uid")) in stellen for x in f["mails"]))
+        fid = secrets.token_hex(16)
+        reg[fid] = {"konto": KONTO, "aktion": "umraeumen", "ziel": _servername(o, ziel), "ziel_uidvalidity": ziel_val,
+                    "gesendete": a.gesendete, "mails": gut, "status": "offen", "erstellt_utc": jetzt()}
+        schreibe(z / "Freigaben.json", reg)
+        print(f"{len(gut)} Mail(s) würden nach „{ziel}“ umgeräumt" + (f", {liegen} bleiben liegen" if liegen else "") + ".")
+        if len(gut) > _freie_bewegungen(z):
+            print(f"Vor dem nächsten pruefen sind noch {_freie_bewegungen(z)} Bewegungen frei (höchstens {MAX_VERSCHIEBEN} je Lauf). "
+                  "Für den Rest ist danach eine neue Vorschau nötig.")
+        if SORTIEREN == "aus":
+            print("Ausführen ist laut Einstellungen gesperrt (sortieren: aus).")
+        print(f"Vorschau, nichts verschoben. Freigabe-ID: {fid}\n"
+              "Nach dem Ja des Nutzers: umraeumen --ausfuehren --freigabe ID")
+    return 0
+
+
+def _umraeumen_ausfuehren(fid, z):
+    with sperre(z):
+        if SORTIEREN == "aus":
+            raise Stopp("Umräumen laut Einstellungen gesperrt (sortieren: aus). Nichts verschoben.")
+        if _bewegung_ungeklaert(z):
+            raise Stopp(_UMRAEUM_OFFEN)
+        f = _umraeum_freigabe(z, fid)
+        if not _freie_bewegungen(z):
+            print(f"{_GRENZE_ERREICHT} {len(f['mails'])} offen. Nichts verschoben, die Freigabe gilt nach dem nächsten pruefen weiter.")
+            return 0
+        with sitzung(z) as c:
+            if not hat_move(c):
+                raise Stopp("Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Nichts verschoben.")
+            o = ordnerliste(c)
+            _verspaetete_umraeumungen(c, o, z)
+            ziel = _listenname(o, f["ziel"])
+            if ziel is None or waehle_ordner(o, f["ziel"]) != ziel:
+                raise Stopp(f"Der Zielordner „{f['ziel']}“ aus der Vorschau fehlt oder heißt auf dem Server jetzt anders. Nichts "
+                            "verschoben. Ordner prüfen, dann umraeumen ohne --ausfuehren wiederholen.")
+            if oeffne(c, o, ziel) != f["ziel_uidvalidity"]:
+                raise Stopp(f"Der Zielordner „{ziel}“ wurde seit der Vorschau ersetzt (andere Kennung). Nichts verschoben. "
+                            "Ordner prüfen, dann umraeumen ohne --ausfuehren wiederholen.")
+            ziel_val = _umraeum_ziel_bereit(c, o, z, ziel, merken=True)
+            if ziel_val != f["ziel_uidvalidity"]:
+                raise Stopp(f"Der Zielordner „{ziel}“ wurde gerade ersetzt. Nichts verschoben.")
+            _pruefe_frist(c)
+            # Ab hier zählt nur noch das Journal im Verlauf. Eine halb benutzte Freigabe kann so nie stehen bleiben.
+            _freigaben_aufraeumen(z, lambda k, _: k == fid)
+            return _umraeum_lauf(c, o, z, f, ziel, ziel_val)
+
+
+def _umraeum_lauf(c, o, z, f, ziel, ziel_val):
+    verlauf, bestand = lade(z / "Verlauf.json", {}), _Zielbestand(c, o, ziel)
+    bewegt = liegen = erledigt = 0
+    ende = ""
+    try:
+        for x in f["mails"]:
+            if not _freie_bewegungen(z):
+                ende = _GRENZE_ERREICHT
+                break
+            if _frist_abgelaufen(c):
+                ende = "Gesamtfrist erreicht."
+                break
+            m = {"quelle": x["ordner"], "uid": x["uid"], "von": "", "betreff": ""}
+            alarm = None
+            try:
+                name = _listenname(o, x["ordner"])
+                grund = "der Ordner fehlt oder heißt auf dem Server jetzt anders" if name is None else _umraeum_quelle_gesperrt(o, name)
+                if not grund:
+                    grund, m = _umraeum_mail(c, o, z, verlauf, name, x["uidvalidity"], x["uid"], f["gesendete"], ziel, bestand,
+                                             ziel_val, soll=x["mail_sha256"])
+                status = "uebersprungen"
+                if not grund:
+                    status, grund, alarm = _umraeum_bewegen(c, o, z, verlauf, m, ziel, ziel_val, "umraeumen")
+            except (LaufzeitAbgelaufen, ZielErsetzt) as ex:
+                ende = "Gesamtfrist erreicht." if isinstance(ex, LaufzeitAbgelaufen) else str(ex)
+                liegen += isinstance(ex, ZielErsetzt)
+                break
+            except Stopp as ex:
+                status, grund = "uebersprungen", str(ex)
+            erledigt += 1
+            if status == "in_arbeit":
+                _umraeum_zeile(m, f" | UNKLAR: {grund}")
+                ende = "Transfer unklar. Keine weiteren Mails verschoben. Mit klaeren abschließen."
+                liegen += 1
+                break
+            if status == "verschoben":
+                bewegt += 1
+                _umraeum_zeile(m, f" -> {ziel}" + (f" ({grund})" if grund else ""))
+            else:
+                liegen += 1
+                _umraeum_zeile(m, f" | bleibt liegen: {grund}")
+            if alarm:
+                ende = f"ALARM: Quellordner nach MOVE unerwartet verändert. Keine weiteren Mails verschoben. {NUTZER} melden."
+                liegen += 1
+                break
+    finally:
+        rest = len(f["mails"]) - erledigt
+        print(f"{bewegt} Mail(s) nach „{ziel}“ umgeräumt.")
+        if ende:
+            print(ende)
+        if rest:
+            print(f"{rest} Mail(s) nicht mehr bearbeitet, sie liegen unverändert. Dafür umraeumen ohne --ausfuehren neu aufrufen.")
+    return 1 if liegen else 0
+
+
+def _zurueck_zur_herkunft(a, z):
+    """zurueckholen für eine umgeräumte Mail: zurück in den Ordner, aus dem sie kam. None, wenn es keine umgeräumte ist."""
+    with sperre(z), sitzung(z, frist=False) as c:
+        if _bewegung_ungeklaert(z):
+            raise Stopp("Eine frühere Bewegung ist ungeklärt (in_arbeit). Erst klaeren ausführen. Nichts verschoben.")
+        o = ordnerliste(c)
+        _verspaetete_umraeumungen(c, o, z)
+        name = waehle_ordner(o, a.ordner or ZIEL)
+        val = oeffne(c, o, name)
+        hd = hole_detail(c, a.uid)
+        if hd is None:
+            raise Stopp(f"UID {a.uid} gibt es in „{name}“ nicht.")
+        h = sha(hd["roh"])
+        verlauf = lade(z / "Verlauf.json", {})
+        k, alt = _eintrag_am_ort(verlauf, o, name, val, a.uid, h)
+        if alt is None or alt.get("status") != "umgeraeumt" or _eigener_eintrag(alt) is None:
+            return None
+        _testmail_sperre(z, name, val, a.uid, h)
+        _stopp_bei_pause(z, h)
+        herkunft = alt["herkunft"]
+        ziel, ausweg = _listenname(o, herkunft["ordner"]), ("Nichts verschoben. Mit umraeumen lässt sie sich in einen anderen "
+                                                            "Ordner legen.")
+        print(f"{alt['von']} | {alt['betreff']}")
+        if ziel is None or o[ziel][1] & {b"\\noselect", b"\\nonexistent"}:
+            raise Stopp(f"Der Herkunftsordner „{herkunft['ordner']}“ fehlt oder heißt auf dem Server jetzt anders. {ausweg}")
+        if oeffne(c, o, ziel) != herkunft["uidvalidity"]:
+            raise Stopp(f"Der Herkunftsordner „{ziel}“ wurde ersetzt (andere Kennung). {ausweg}")
+        bindung = f"{herkunft['ordner']}|{herkunft['uidvalidity']}"
+        if not a.ausfuehren:
+            fid = _erstelle_freigabe(z, "herkunft", _servername(o, name), val, a.uid, h, bindung)
+            print(f"Probelauf, nichts verschoben. Freigabe-ID: {fid} (Konto {KONTO}, {name} UIDVALIDITY={val} UID={a.uid}, "
+                  f"zurück in den Herkunftsordner „{ziel}“)")
+            return 0
+        if not hat_move(c):
+            raise Stopp("Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Nichts verschoben.")
+        _pruefe_freigabe(z, a.freigabe, "herkunft", _servername(o, name), val, a.uid, h, bindung)
+        m = {"quelle": name, "uidvalidity": val, "uid": a.uid, "sha256": h, "groesse": len(hd["roh"]), "von": alt["von"],
+             "betreff": alt["betreff"], "alt_k": k, "alt": alt}
+        m["ziel_stand"] = _Zielbestand(c, o, ziel).stand(herkunft["uidvalidity"])
+        _freigaben_aufraeumen(z, lambda n, _: n == a.freigabe)
+        status, grund, alarm = _umraeum_bewegen(c, o, z, verlauf, m, ziel, herkunft["uidvalidity"], "zurueckholen")
+        print(f"{status} {grund}".strip())
+        if status == "in_arbeit":
+            print("Nicht eindeutig bestätigt. Mit klaeren den Verbleib prüfen.")
+        elif status == "verschoben":
+            print(f"Zurück in „{ziel}“.")
+        else:
+            print(f"Die Mail liegt unverändert in „{name}“. Für einen neuen Versuch ist eine neue Vorschau nötig.")
+        if alarm:
+            print(f"ALARM: Quellordner nach MOVE unerwartet verändert. {NUTZER} melden.")
+    return 0 if status == "verschoben" and not alarm else 1
 
 
 # ---------- Newsletter (Funde 4, 5, 12) ----------
@@ -7676,6 +8554,10 @@ def main(argv=None):
     x = s.add_parser("themenordner").add_mutually_exclusive_group()
     x.add_argument("--bestaetigen", metavar="ORDNER"); x.add_argument("--aufnehmen", metavar="ORDNER")
     x = s.add_parser("zurueckholen"); x.add_argument("--ordner"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
+    x = s.add_parser("umraeumen", help="Mails nachträglich in einen anderen Ordner bewegen. Ohne --ausfuehren nur Vorschau.")
+    x.add_argument("--datei", help='JSON-Liste aus {"ordner": …, "uid": …}'); x.add_argument("--ordner"); x.add_argument("--uid", type=int)
+    x.add_argument("--ziel"); x.add_argument("--gesendete", action="store_true", help="Auch Mails aus dem Gesendet-Ordner")
+    x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe")
     x = s.add_parser("retten"); x.add_argument("--uid", type=int, required=True); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x = s.add_parser("klaeren", help="Abgebrochene Bewegungen nur lesend prüfen und abschließen. Bewegt nichts.")
     x.add_argument("--vorgang", metavar="ID", help="Ein nicht eindeutiger Vorgang aus der Ausgabe von klaeren")

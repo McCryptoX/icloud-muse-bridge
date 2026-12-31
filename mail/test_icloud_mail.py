@@ -86,6 +86,7 @@ class Server(socketserver.ThreadingTCPServer):
         self.login_ablehnen, self.ohne_flags = login_ablehnen, ohne_flags
         self.nachgereicht_flags, self.list_literal = nachgereicht_flags, list_literal
         self.trenner = '"/"'     # Hierarchie-Trennzeichen in LIST, je Ordner mit "trenner" überschreibbar
+        self.ohne_groesse = ()   # Für diese UIDs fehlt die Antwort auf RFC822.SIZE.
         self.create_nein = ()    # Diese Ordner legt der Server nicht an.
         self.befehle = []
         threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
@@ -237,6 +238,11 @@ class Sitzung(socketserver.StreamRequestHandler):
                             aus("* SEARCH " + antwort)
                     else:
                         aus("* SEARCH " + " ".join(map(str, tr)))
+                    aus(t + " OK fertig")
+                elif bef == "FETCH" and teile[3] == "(UID RFC822.SIZE)":
+                    for u in map(int, teile[2].split(",")):
+                        if u in aktuell["mails"] and u not in s.ohne_groesse:
+                            aus(f"* 1 FETCH (UID {u} RFC822.SIZE {len(aktuell['mails'][u][0])})")
                     aus(t + " OK fertig")
                 elif bef == "FETCH" and "," in teile[2]:
                     # Köpfe mehrerer Mails in einem Abruf, wie bei der Suche nach der Testmail.
@@ -7590,6 +7596,1828 @@ class TestOrdnersuche(MailTestBasis):
                 self.assertEqual(b["vollstaendig"], voll, self.aus)
                 self.assertEqual("mehrere Ordner mit diesem Namen" in str(b["fehlende_ordner"]), not voll)
                 self.assertEqual(b["durchsucht"].get(self.NFC), 1)  # einer wird weiterhin geprüft
+
+
+class Abbruch(BaseException):
+    """Harter Prozessabbruch: Kein except des Programms darf ihn abfangen."""
+
+
+class TestUmraeumen(MailTestBasis):
+    """umraeumen bewegt schon einsortierte und ältere Mails nach Vorschau und Freigabe, zurueckholen bringt sie zurück."""
+    setUp, ziel, moves, verlauf = (TestThemenordner.setUp, TestThemenordner.ziel, TestThemenordner.moves, TestThemenordner.verlauf)
+    GESENDET = "Sent Messages"
+
+    def lauf(self, *args):
+        """Wie im Betrieb: Jeder Aufruf beginnt mit den Vorgaben und liest die Einstellungen neu."""
+        m.ZIEL, m.TESTORDNER, m.FRUEHERE_ZIEL, m.THEMENORDNER = m.ZIEL_STANDARD, None, (), ()
+        return super().lauf(*args)
+
+    def bereit(self, sortieren="automatisch", *, sent=True, trenner=None, mehr=None, **kw):
+        self.start(**kw)
+        if trenner:
+            self.s.trenner = f'"{trenner}"'
+        self.stelle_ein(sortieren=sortieren, **(mehr or {}))
+        for name, val in (("Haus", 60), ("Reisen", 61)):
+            self.box(name, val)
+        self.box(self.GESENDET, 62, attrs=[r"\Sent"] if sent else [])
+        self.s.handle_error = lambda *a: None
+        self.nr = 0
+
+    def stelle_ein(self, **mehr):
+        m.schreibe(self.z / "einstellungen.json", {
+            "konto": TEST_EINSTELLUNGEN["konto"], "immer_behalten": ["versicherung"], "themenordner": ["Haus", "Reisen"],
+            **mehr})
+
+    def box(self, name, val, attrs=()):
+        self.s.ordner[m.utf7_schreiben(name).decode()] = {"val": val, "next": 20, "modseq": 1, "attrs": list(attrs), "mails": {}}
+
+    def mails(self, name):
+        return self.s.ordner[m.utf7_schreiben(name).decode()]["mails"]
+
+    def leg(self, name, von="Amt <post@amt.test>", flags=(), **kw):
+        self.nr += 1
+        return self.s.neu(m.utf7_schreiben(name).decode(), mail(von, f"Vorgang {self.nr}", **kw), flags)
+
+    def einsortiert(self, thema="Haus", art="vorgang"):
+        """Eine Mail auf dem gewöhnlichen Weg in den Themenordner. Liefert ihre UID dort."""
+        uid = self.leg("INBOX")
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = [e for e in self.liste() if e["uid"] == uid]
+        self.assertEqual(self.ziel((e, thema), art=art), 0, self.aus)
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        return max(self.mails(thema))
+
+    def aussortiert(self):
+        uid = self.leg("INBOX")
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = [e for e in self.liste() if e["uid"] == uid]
+        self.assertEqual(self.ziel((e,), wie="aussortieren", art="werbung"), 0, self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        return max(self.mails("Gefiltert"))
+
+    def aendernd(self):
+        return [b for b in self.s.befehle if b.startswith(("APPEND", "CREATE", "SELECT", "UID MOVE", "UID STORE", "UID COPY",
+                                                           "RENAME", "DELETE", "EXPUNGE", "UID EXPUNGE", "CLOSE"))]
+
+    def vorschau(self, ziel, *mails, code=0, gesendete=False, text=""):
+        """mails: (Ordner, UID). Die Vorschau darf im Postfach nichts ändern. Liefert die Freigabe-ID."""
+        d = self.z.parent / "u.json"
+        d.write_text(json.dumps([{"ordner": o, "uid": u} for o, u in mails]), encoding="utf-8")
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("umraeumen", "--datei", d, "--ziel", ziel, *(["--gesendete"] if gesendete else [])), code, self.aus)
+        self.assertEqual(self.aendernd(), [])
+        self.assertIn(text, self.aus)
+        return self.freigabe_id() if code == 0 else None
+
+    def aus_fuehren(self, fid, code=0, text=""):
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("umraeumen", "--ausfuehren", "--freigabe", fid), code, self.aus)
+        self.assertIn(text, self.aus)
+        self.assertFalse([b for b in self.aendernd() if not b.startswith(("SELECT", "UID MOVE"))])
+
+    def um(self, ziel, *mails, **kw):
+        self.aus_fuehren(self.vorschau(ziel, *mails, **kw))
+        return max(self.mails(ziel))
+
+    def zurueck(self, ordner, uid, code=0, text=""):
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", ordner, "--uid", uid), 0, self.aus)
+        self.assertIn(text, self.aus)
+        fid = self.freigabe_id()
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", ordner, "--uid", uid, "--ausfuehren", "--freigabe", fid), code, self.aus)
+
+    def eintraege(self):
+        return m.lade(self.z / "Verlauf.json", {})
+
+    def lern(self):
+        p = self.z / "Lernregeln.json"
+        return p.read_bytes() if p.exists() else b""
+
+    def alle(self):
+        return [(n, u, x[0]) for n, o in self.s.ordner.items() for u, x in o["mails"].items()]
+
+    def stimmig(self):
+        """Jeder Eintrag nennt genau die Stelle, an der seine Mail liegt, und nichts ist mehr offen."""
+        for k, v in self.eintraege().items():
+            self.assertNotIn("transfer", v)
+            self.assertNotIn("umraeumen", v)
+            ort = ((v["ziel_ordner"], v["ziel_uidvalidity"], v["ziel_uid"]) if v["status"] in ("einsortiert", "verschoben")
+                   else (v["ordner"], v["uidvalidity"], v["uid"]))
+            box = self.s.ordner[m.utf7_schreiben(ort[0]).decode()]
+            self.assertEqual(box["val"], ort[1], v)
+            self.assertEqual(m.sha(box["mails"][ort[2]][0]), m.verlauf_hash(k, v))
+        self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+
+    # 1: Hin und zurück
+    def test_einsortierte_mail_hin_und_zurueck(self):
+        self.bereit()
+        uid = self.einsortiert()
+        roh, vorher, lern = self.mails("Haus")[uid][0], self.eintraege(), self.lern()
+        neu = self.um("Reisen", ("Haus", uid))
+        self.assertEqual(self.moves(), [f'UID MOVE {uid} "Reisen"'])
+        self.assertEqual(self.mails("Reisen")[neu][0], roh)
+        self.assertEqual(self.mails("Haus"), {})
+        v, = self.eintraege().values()
+        self.assertEqual((v["status"], v["entscheidung"], v["art"], v["ordner"], v["uid"]), ("umgeraeumt", "behalten", "vorgang", "Reisen", neu))
+        self.assertEqual(v["herkunft"], {"ordner": "Haus", "uidvalidity": 60, "uid": uid})
+        self.stimmig()
+        self.zurueck("Reisen", neu, text="zurück in den Herkunftsordner „Haus“")
+        (u, x), = self.mails("Haus").items()
+        self.assertEqual(x[0], roh)
+        self.stimmig()
+        # Der frühere Eintrag gilt wieder, nur mit der neuen UID.
+        (k, v), = self.eintraege().items()
+        self.assertEqual(list(vorher), [k])
+        ohne = ("ziel_uid", "status_grund", "status_utc", "fruehere_instanzen")
+        self.assertEqual({n: w for n, w in v.items() if n not in ohne}, {n: w for n, w in vorher[k].items() if n not in ohne})
+        self.assertEqual(v["ziel_uid"], u)
+        self.assertEqual(self.lern(), lern)
+
+    def test_altbestand_ohne_eintrag(self):
+        self.bereit()
+        uid = self.leg("Haus")
+        roh = self.mails("Haus")[uid][0]
+        neu = self.um("Reisen", ("Haus", uid))
+        v, = self.eintraege().values()
+        self.assertNotIn("entscheidung", v)
+        self.assertEqual(self.mails("Reisen")[neu][0], roh)
+        self.stimmig()
+        self.zurueck("Reisen", neu)
+        self.assertEqual([x[0] for x in self.mails("Haus").values()], [roh])
+        self.assertEqual(self.eintraege(), {})
+        self.assertEqual(self.lern(), b"")
+
+    def test_gesendete_mail_hin_und_zurueck(self):
+        self.bereit()
+        uid = self.leg(self.GESENDET, von="Ich <ich@absender.test>", auth=None)
+        roh = self.mails(self.GESENDET)[uid][0]
+        self.vorschau("Gefiltert", (self.GESENDET, uid), code=1, text="nur mit --gesendete")
+        neu = self.um("Gefiltert", (self.GESENDET, uid), gesendete=True)
+        self.assertEqual(self.mails("Gefiltert")[neu][0], roh)
+        self.stimmig()
+        self.zurueck("Gefiltert", neu, text="„Sent Messages“")
+        self.assertEqual([x[0] for x in self.mails(self.GESENDET).values()], [roh])
+        self.assertEqual(self.mails("INBOX"), {})
+
+    def test_aussortierte_mail_und_danach_wie_bisher_in_die_inbox(self):
+        self.bereit()
+        uid = self.aussortiert()
+        neu = self.um("Reisen", ("Gefiltert", uid))
+        self.stimmig()
+        self.zurueck("Reisen", neu)
+        self.stimmig()
+        # Jetzt ist es wieder eine gewöhnliche aussortierte Mail.
+        uid, = self.mails("Gefiltert")
+        self.zurueck("Gefiltert", uid, text="Ziel INBOX")
+        self.assertEqual(len(self.mails("INBOX")), 1)
+        v, = self.eintraege().values()
+        self.assertEqual((v["status"], v["entscheidung"]), ("zurueckgeholt", "behalten"))
+
+    def test_posteingang_als_quelle(self):
+        self.bereit()
+        entschieden, offen = self.leg("INBOX"), self.leg("INBOX")
+        self.assertEqual(self.lauf("pruefen"), 0)
+        alt = self.liste()
+        self.assertEqual(self.ziel((next(e for e in alt if e["uid"] == entschieden),)), 0)
+        self.um("Reisen", ("INBOX", entschieden), ("INBOX", offen))
+        self.stimmig()
+        # Eine alte Prüfliste entscheidet umgeräumte Mails nicht neu.
+        vorher = self.eintraege()
+        self.assertEqual(self.ziel(*((e,) for e in alt), wie="aussortieren", art="werbung"), 1)
+        self.assertEqual(self.aus.count("umgeräumt"), 2, self.aus)
+        self.assertEqual(self.eintraege(), vorher)
+        for uid in list(self.mails("Reisen")):
+            self.zurueck("Reisen", uid, text="„INBOX“")
+        self.stimmig()
+        # Die nie entschiedene Mail ist wieder neu, die entschiedene bleibt bekannt.
+        self.assertEqual(self.lauf("pruefen"), 0)
+        self.assertEqual([e["betreff"] for e in self.liste()], ["Vorgang 2"])
+
+    def test_mehrmals_umgeraeumt_geht_schritt_fuer_schritt_zurueck(self):
+        self.bereit()
+        self.box("Dritter", 63)
+        self.box("Vierter", 64)
+        a = self.einsortiert()
+        b = self.um("Reisen", ("Haus", a))
+        c = self.um("Dritter", ("Reisen", b))
+        v, = self.eintraege().values()
+        self.assertEqual((v["herkunft"]["ordner"], [h["ordner"] for h in v["fruehere_herkunft"]], v["entscheidung"]),
+                         ("Reisen", ["Haus"], "behalten"))
+        self.stimmig()
+        d = self.um("Vierter", ("Dritter", c))
+        self.zurueck("Vierter", d, text="„Dritter“")
+        c, = self.mails("Dritter")
+        self.stimmig()
+        self.zurueck("Dritter", c, text="„Reisen“")
+        self.stimmig()
+        self.zurueck("Reisen", max(self.mails("Reisen")), text="„Haus“")
+        self.stimmig()
+        self.assertEqual([v["status"] for v in self.eintraege().values()], ["einsortiert"])
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Haus", "--uid", max(self.mails("Haus"))), 1)
+        self.assertIn("nur aus dem Zielordner", self.aus)
+
+    # 2: geänderter Stand
+    def test_kennung_gewechselt_oder_andere_mail(self):
+        for was, text in (("quelle", "der Ordner wurde ersetzt (andere Kennung)"), ("ziel", "seit der Vorschau ersetzt (andere Kennung)"),
+                          ("andere", "eine andere Mail als in der Vorschau"), ("weg", "liegt keine Mail"),
+                          ("quellordner", "der Ordner fehlt oder heißt"), ("zielordner", "aus der Vorschau fehlt oder heißt")):
+            with self.subTest(was):
+                self.bereit()
+                uid = self.leg("Haus")
+                fid = self.vorschau("Reisen", ("Haus", uid))
+                if was == "quelle":
+                    self.s.ordner["Haus"]["val"] = 600
+                elif was == "ziel":
+                    self.s.ordner["Reisen"]["val"] = 610
+                elif was == "andere":
+                    self.mails("Haus")[uid][0] = mail("Bank <a@bank.test>", "Etwas anderes")
+                elif was == "weg":
+                    del self.mails("Haus")[uid]
+                elif was == "quellordner":
+                    self.s.ordner["Alt"] = self.s.ordner.pop("Haus")
+                else:
+                    self.s.ordner["Alt"] = self.s.ordner.pop("Reisen")
+                alle = self.alle()
+                self.aus_fuehren(fid, 1, text)
+                self.assertEqual(self.moves(), [])
+                self.assertEqual(self.alle(), alle)
+                self.assertEqual(self.eintraege(), {})
+                # Am Ziel stoppt der ganze Lauf vor der ersten Bewegung, die Freigabe bleibt.
+                self.assertEqual(len(m.lade(self.z / "Freigaben.json", {})), int(was in ("ziel", "zielordner")))
+
+    def test_ziel_waehrend_des_laufs_ersetzt(self):
+        self.bereit()
+        a, b = self.leg("Haus"), self.leg("Haus")
+        fid = self.vorschau("Reisen", ("Haus", a), ("Haus", b))
+
+        def ersetzt(b, rest, s, name, aktuell):
+            if rest.startswith("UID MOVE"):
+                s.nach_move = True
+            elif getattr(s, "nach_move", False) and rest.startswith("UID FETCH") and name == "Haus" and s.ordner["Reisen"]["val"] == 61:
+                s.ordner["Reisen"]["val"] = 611
+        self.s.hook = ersetzt
+        self.aus_fuehren(fid, 1, "ersetzt")
+        self.assertEqual(len(self.moves()), 1)
+        self.assertIn(b, self.mails("Haus"))
+
+    # 3: Fahne und \Deleted
+    def test_markiert_vor_oder_nach_der_vorschau(self):
+        for flagge, wer in ((r"\Flagged", "Fahne"), (r"\Deleted", "als gelöscht markiert")):
+            for wann in ("vor", "nach"):
+                with self.subTest(flagge=flagge, wann=wann):
+                    self.bereit()
+                    uid = self.leg("Haus")
+                    if wann == "vor":
+                        self.mails("Haus")[uid][1].add(flagge)
+                        self.vorschau("Reisen", ("Haus", uid), code=1, text=wer)
+                    else:
+                        fid = self.vorschau("Reisen", ("Haus", uid))
+                        self.mails("Haus")[uid][1].add(flagge)
+                        self.aus_fuehren(fid, 1, wer)
+                    self.assertEqual(self.moves(), [])
+                    self.assertIn(uid, self.mails("Haus"))
+
+    def test_fremde_geloeschte_mail_sperrt_den_ordner(self):
+        self.bereit()
+        uid, fremd = self.leg("Haus"), self.leg("Haus", flags=[r"\Deleted"])
+        self.vorschau("Reisen", ("Haus", uid), code=1, text="als gelöscht markiert")
+        self.assertEqual(set(self.mails("Haus")), {uid, fremd})
+
+    def test_fahne_waehrend_des_move_legt_zurueck(self):
+        for eintrag in (True, False):
+            with self.subTest(eintrag=eintrag):
+                self.bereit(kopiere_flags=True)
+                uid = self.einsortiert() if eintrag else self.leg("Haus")
+                fid = self.vorschau("Reisen", ("Haus", uid))
+
+                def fahne(b, rest, s, name, aktuell):
+                    if rest == f'UID MOVE {uid} "Reisen"':
+                        aktuell["mails"][uid][1].add(r"\Flagged")
+                self.s.hook = fahne
+                self.aus_fuehren(fid, 1, "zurückgelegt")
+                self.s.hook = None
+                self.assertEqual((len(self.mails("Haus")), len(self.mails("Reisen"))), (1, 0))
+                self.assertEqual(len(self.eintraege()), int(eintrag))
+                self.stimmig()
+
+    def test_fahne_sperrt_das_zurueckholen_nicht(self):
+        self.bereit(kopiere_flags=True)
+        for quelle in ("Haus", "Gefiltert"):
+            with self.subTest(quelle):
+                neu = self.um("Reisen", (quelle, self.leg(quelle)))
+                self.mails("Reisen")[neu][1].add(r"\Flagged")
+                self.zurueck("Reisen", neu)
+                self.assertEqual(len(self.mails(quelle)), 1)
+                self.assertEqual(self.mails("Reisen"), {})
+                self.stimmig()
+
+    # 4: Testmail
+    def test_testmail_bleibt_liegen(self):
+        self.bereit(move_capability=False)
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+        uid, = self.mails("Gefiltert")
+        roh = self.mails("Gefiltert")[uid][0]
+        self.vorschau("Reisen", ("Gefiltert", uid), code=1, text="Testmail")
+        frueher = m._testmail("ab" * 24, "Tue, 01 Dec 2026 10:00:00 +0000")
+        veraendert = roh.replace(b"IMAP MOVE test.", b"IMAP MOVE test. ")
+        for text in (roh, roh + b"\r\n", frueher, frueher + b"\r\n", veraendert):
+            for ordner in ("Haus", "INBOX", self.GESENDET):
+                with self.subTest(ordner=ordner, laenge=len(text)):
+                    uid = self.s.neu(ordner, text)
+                    self.vorschau("Reisen", (ordner, uid), code=1, gesendete=True, text="Testmail")
+        # Eine Antwort auf die Testmail ist eine gewöhnliche Mail.
+        self.um("Reisen", ("Haus", self.leg("Haus")))
+        self.assertEqual(len(self.mails("Reisen")), 1)
+
+    def test_testmail_nach_abgebrochener_anker_erneuerung(self):
+        self.bereit(move_capability=False)
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0, self.aus)
+        self.s.ordner["INBOX"]["val"] = 4711
+        self.assertEqual(self.lauf("anker-erneuern"), 0, self.aus)
+        fid = self.freigabe_id()
+        self.s.abbruch_bei = "move_nach"
+        self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid), 1)
+        uid, = self.mails("INBOX")
+        self.vorschau("Reisen", ("INBOX", uid), code=1, text="Testmail")
+
+    def test_testmail_allein_am_gemerkten_ort_erkannt(self):
+        self.bereit(move_capability=False)
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0, self.aus)
+        uid, = self.mails("Gefiltert")
+        self.mails("Gefiltert")[uid][0] = mail("Amt <post@amt.test>", "Ganz anders")
+        self.vorschau("Reisen", ("Gefiltert", uid), code=1, text="Testmail")
+
+    def test_nachweis_ungueltig_sperrt_die_ausfuehrung(self):
+        self.bereit(move_capability=False)
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 0, self.aus)
+        uid = self.leg("Haus")
+        fid = self.vorschau("Reisen", ("Haus", uid))
+        self.s.ordner["INBOX"]["val"] = 4711
+        self.aus_fuehren(fid, 1, "UIDVALIDITY des Posteingangs")
+        self.assertIn(uid, self.mails("Haus"))
+        self.assertIn(fid, m.lade(self.z / "Freigaben.json", {}))
+
+    # 5: Schutzregel
+    def test_schutzregel_vor_dem_zielordner(self):
+        faelle = [("Haus", dict(auth="dmarc=fail"), "auffällig"), ("Haus", dict(von="V <a@versicherung.test>"), "immer behalten"),
+                  ("Haus", dict(auth=None), "auffällig")]
+        for frueher in (False, True):
+            for schalter in (False, True):
+                for ordner, kw, text in faelle:
+                    with self.subTest(frueher=frueher, schalter=schalter, text=text):
+                        self.bereit(mehr={"fruehere_zielordner": ["Alt"]} if frueher else None)
+                        self.box("Alt", 64)
+                        uid = self.leg(ordner, **kw)
+                        self.vorschau("Alt" if frueher else "Gefiltert", (ordner, uid), code=1, gesendete=schalter, text=text)
+                        self.um("Reisen", (ordner, uid))  # andere Ordner brauchen keine Echtheitsprüfung
+
+    def test_ausnahme_braucht_merkmal_und_schalter(self):
+        for sent in (True, False):
+            with self.subTest(sent=sent):
+                self.bereit(sent=sent)
+                uid = self.leg(self.GESENDET, von="Ich <ich@absender.test>", auth=None)
+                self.vorschau("Reisen", (self.GESENDET, uid), code=1, text="nur mit --gesendete")
+                if sent:
+                    self.um("Gefiltert", (self.GESENDET, uid), gesendete=True)
+                else:
+                    self.vorschau("Gefiltert", (self.GESENDET, uid), code=1, gesendete=True, text="auffällig")
+                    self.um("Reisen", (self.GESENDET, uid), gesendete=True)
+
+    def test_unterordner_von_gesendet_bekommt_keine_ausnahme(self):
+        self.bereit()
+        self.box(self.GESENDET + "/2025", 65)
+        uid = self.leg(self.GESENDET + "/2025", auth=None)
+        self.vorschau("Reisen", (self.GESENDET + "/2025", uid), code=1, text="nur mit --gesendete")
+        self.vorschau("Gefiltert", (self.GESENDET + "/2025", uid), code=1, gesendete=True, text="auffällig")
+
+    def test_merkmal_faellt_nach_der_vorschau_weg(self):
+        self.bereit()
+        uid = self.leg(self.GESENDET, auth=None)
+        fid = self.vorschau("Gefiltert", (self.GESENDET, uid), gesendete=True)
+        self.s.ordner[self.GESENDET]["attrs"] = []
+        self.aus_fuehren(fid, 1, "auffällig")
+        self.assertEqual(self.moves(), [])
+
+    def test_verschiebe_ist_ohne_angabe_streng(self):
+        """Die gemeinsame Routine prüft selbst, unabhängig von der Prüfung davor."""
+        for kw, soll in (({}, "fehler"), ({"ohne_echtheit": True}, "verschoben"), ({"rueckweg": True}, "fehler")):
+            for ziel in ("Gefiltert", "Alt"):
+                with self.subTest(ziel=ziel, **kw):
+                    self.bereit(mehr={"fruehere_zielordner": ["Alt"]})
+                    self.box("Alt", 64)
+                    uid = self.leg(self.GESENDET, auth=None)
+                    self.lauf("verbindung")
+                    with m.sitzung(self.z) as c:
+                        o = m.ordnerliste(c)
+                        erg = m.verschiebe(c, o, self.GESENDET, ziel, uid, 62, m.sha(self.mails(self.GESENDET)[uid][0]), **kw)
+                    self.assertEqual(erg[0], soll, erg)
+
+    def test_zurueck_in_den_zielordner_unter_der_schutzregel(self):
+        self.bereit()
+        uid = self.leg("Gefiltert", auth="dmarc=fail")  # vom Nutzer selbst dort abgelegt
+        neu = self.um("Reisen", ("Gefiltert", uid))
+        self.zurueck("Reisen", neu, code=1)
+        self.assertIn("Schutzregel", self.aus)
+        self.assertIn("liegt unverändert in „Reisen“", self.aus)
+        self.stimmig()
+
+    # 6: gesperrte Ziele und Quellen
+    def test_gesperrte_ziele(self):
+        self.bereit()
+        for name, attr in (("Archive", r"\Archive"), ("Wolke", r"\Archive"), ("Alles", r"\All"), ("Zugangsdaten", ""), ("Haus/zugangsdaten", ""),
+                           ("Deleted Messages/Alt", ""), ("Junk/Alt", ""), ("Wolke/2024", ""), ("Nur Ebene", r"\Noselect"), ("Verschwunden", r"\NonExistent"),
+                           (self.GESENDET + "/2025", ""), ("Müll", r"\Trash"), ("Müll/Alt", ""), ("Notes", "")):
+            self.box(name, 70, attrs=[attr] if attr else [])
+        uid = self.leg("Haus")
+        for name in [n for n in map(lambda n: m.utf7_lesen(n.encode()), self.s.ordner) if n not in ("Haus", "Reisen", "Gefiltert")]:
+            for form in ("NFC", "NFD"):
+                with self.subTest(ziel=name, form=form):
+                    self.vorschau(unicodedata.normalize(form, name), ("Haus", uid), code=1, gesendete=True, text="GESTOPPT")
+                    self.assertNotIn("technischer Fehler", self.aus)
+        self.assertEqual(m.lade(self.z / "Freigaben.json", {}), {})
+        for name in ("Nur Ebene", "Verschwunden"):
+            self.vorschau(name, ("Haus", uid), code=1, text="nur Unterordner")
+
+    def test_gesperrte_ziele_ohne_merkmale(self):
+        self.bereit()
+        for x in self.s.ordner.values():
+            x["attrs"] = []
+        uid = self.leg("Haus")
+        for name in ("Deleted Messages", "Junk", "Entwürfe", self.GESENDET, "INBOX"):
+            with self.subTest(name):
+                self.vorschau(name, ("Haus", uid), code=1, gesendete=True, text="kein Ziel")
+
+    def test_gesperrte_quellen(self):
+        self.bereit()
+        for name, attr in (("Zugangsdaten", ""), ("Haus/Zugangsdaten", ""), ("Alles", r"\All"), ("Müll", r"\Trash"), ("Müll/Alt", ""),
+                           ("Deleted Messages/Alt", ""), ("Junk/Alt", "")):
+            self.box(name, 70, attrs=[attr] if attr else [])
+        for attrs in (True, False):
+            for name in ("Deleted Messages", "Junk", "Entwürfe", "Zugangsdaten", "Haus/Zugangsdaten", "Junk/Alt", "Deleted Messages/Alt",
+                         *(("Alles", "Müll", "Müll/Alt") if attrs else ())):
+                with self.subTest(name, attrs=attrs):
+                    uid = self.leg(name)
+                    self.vorschau("Reisen", (unicodedata.normalize("NFD", name), uid), code=1, gesendete=True, text="keine Quelle")
+            for x in self.s.ordner.values():
+                x["attrs"] = []
+
+    def test_quelle_wird_nach_der_vorschau_systemordner(self):
+        self.bereit()
+        uid = self.leg("Haus")
+        fid = self.vorschau("Reisen", ("Haus", uid))
+        self.s.ordner["Haus"]["attrs"] = [r"\Trash"]
+        self.aus_fuehren(fid, 1, "Papierkorb")
+        self.assertEqual(self.moves(), [])
+
+    def test_umlaute_unterordner_und_trennzeichen(self):
+        for form in ("NFC", "NFD"):
+            for trenner in "/.":
+                with self.subTest(form=form, trenner=trenner):
+                    quelle, ziel = "Verträge/Büro", "Übergabe/Gerät"
+                    self.bereit(trenner=trenner, mehr={"themenordner": [quelle]})
+                    server = [unicodedata.normalize(form, n).replace("/", trenner) for n in (quelle, ziel)]
+                    for i, n in enumerate(("Verträge", "Übergabe")):
+                        self.box(unicodedata.normalize(form, n), 80 + i)
+                    for i, n in enumerate(server):
+                        self.box(n, 90 + i)
+                    uid = self.leg("INBOX")
+                    self.assertEqual(self.lauf("pruefen"), 0)
+                    self.assertEqual(self.ziel((self.liste()[0], quelle)), 0, self.aus)
+                    self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+                    uid, = self.mails(server[0])
+                    anders = unicodedata.normalize("NFD" if form == "NFC" else "NFC", quelle)
+                    fid = self.vorschau(ziel, (anders, uid))
+                    self.aus_fuehren(fid)
+                    v, = self.eintraege().values()
+                    self.assertEqual((v["ordner"], v["herkunft"]["ordner"], v["entscheidung"]), (server[1], server[0], "behalten"))
+                    self.zurueck(ziel, max(self.mails(server[1])))
+                    v, = self.eintraege().values()
+                    self.assertEqual((v["status"], v["ziel_uid"]), ("einsortiert", max(self.mails(server[0]))))
+
+    def test_zielordner_mit_zerlegtem_umlaut(self):
+        nfd = unicodedata.normalize("NFD", "Prüfen")
+        self.bereit(mehr={"zielordner": "Prüfen"})
+        self.box(nfd, 88)
+        self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+        uid = self.leg("Haus")
+        self.aus_fuehren(self.vorschau("Prüfen", ("Haus", uid)))
+        v, = self.eintraege().values()
+        self.assertEqual(v["ordner"], nfd)
+        self.stimmig()
+        self.zurueck("Prüfen", max(self.mails(nfd)), text="„Haus“")
+        self.aus_fuehren(self.vorschau("Reisen", ("Haus", max(self.mails("Haus")))))
+        uid = self.leg(nfd)
+        self.aus_fuehren(self.vorschau("Reisen", (nfd, uid)))
+        self.zurueck("Reisen", max(self.mails("Reisen")), text="„Prüfen“")
+        self.assertEqual(len(self.mails(nfd)), 1)
+
+    def test_gleich_heissende_ordner_stoppen(self):
+        self.bereit()
+        for i, form in enumerate(("NFC", "NFD")):
+            self.box(unicodedata.normalize(form, "Verträge"), 90 + i)
+        a, b = self.leg("Haus"), self.leg("Verträge")
+        self.vorschau("Verträge", ("Haus", a), code=1, text="2 Ordner heißen")
+        self.vorschau("Reisen", ("Verträge", b), code=1, text="2 Ordner heißen")
+
+    def test_zwilling_des_ziels_entsteht_nach_der_vorschau(self):
+        self.bereit()
+        nfc, nfd = (unicodedata.normalize(f, "Verträge") for f in ("NFC", "NFD"))
+        self.stelle_ein(sortieren="automatisch", zielordner="Verträge")  # Dann heißen beide in der Liste gleich.
+        for tausch in (False, True):
+            with self.subTest(tausch=tausch):
+                self.box(nfc, 90)
+                self.s.ordner.pop(m.utf7_schreiben(nfd).decode(), None)
+                uid = self.leg("Haus")
+                fid = self.vorschau("Verträge", ("Haus", uid))
+                self.box(nfd, 90)
+                if tausch:
+                    self.s.ordner.pop(m.utf7_schreiben(nfc).decode())
+                self.aus_fuehren(fid, 1, "heißt auf dem Server jetzt anders" if tausch else "GESTOPPT")
+                self.assertEqual(self.moves(), [])
+
+    def test_fehlendes_ziel_wird_nicht_angelegt(self):
+        self.bereit(mehr={"themenordner": ["Haus", "Neu"]})
+        uid = self.leg("Haus")
+        for name in ("Neu", "Haus/Neu", "haus"):
+            self.vorschau(name, ("Haus", uid), code=1, text="umraeumen legt keinen Ordner an")
+
+    def test_ersetzter_themen_oder_zielordner(self):
+        for ordner, handgriff in (("Reisen", "themenordner --bestaetigen"), ("Gefiltert", "zielordner bestätigen")):
+            for wann in ("vor", "nach"):
+                with self.subTest(ordner, wann=wann):
+                    self.bereit()
+                    if ordner == "Reisen":
+                        self.einsortiert("Reisen")
+                    else:
+                        self.assertEqual(self.lauf("zielordner"), 0)
+                    uid = self.leg("Haus")
+                    fid = self.vorschau(ordner, ("Haus", uid)) if wann == "nach" else None
+                    self.s.ordner[ordner]["val"] = 777
+                    if fid:
+                        self.aus_fuehren(fid, 1, "ersetzt")
+                    else:
+                        self.vorschau(ordner, ("Haus", uid), code=1, text=handgriff)
+                    self.assertEqual(self.moves(), [])
+
+    # Eingabe und Freigabe
+    def test_eingabe_alles_oder_nichts(self):
+        self.bereit()
+        uid = self.leg("Haus")
+        d = self.z.parent / "u.json"
+        for text in ("{}", "[]", '[{"ordner":"Haus"}]', '[{"ordner":"Haus","uid":"20"}]', '[{"ordner":"Haus","uid":true}]',
+                     '[{"ordner":"Haus","uid":0}]', '[{"ordner":7,"uid":20}]', '[{"ordner":"Haus","uid":20,"ziel":"Reisen"}]', "[7]", "kaputt",
+                     '[{"ordner":"Haus","uid":20,"uid":21}]', '[{"ordner":"Haus","uid":20},{"ordner":"Haus","uid":20}]',
+                     '[{"ordner":"Haus","uid":20},{"ordner":"Fehlt","uid":20}]', '[{"ordner":"Haus","uid":20},{"ordner":"Junk","uid":1}]'):
+            with self.subTest(text):
+                d.write_text(text, encoding="utf-8")
+                self.assertEqual(self.lauf("umraeumen", "--datei", d, "--ziel", "Reisen"), 1, self.aus)
+                self.assertNotIn("technischer Fehler", self.aus)
+                self.assertEqual(m.lade(self.z / "Freigaben.json", {}), {})
+        d.write_bytes(b"\xff\xfe")
+        self.assertEqual(self.lauf("umraeumen", "--datei", d, "--ziel", "Reisen"), 1)
+        self.assertIn("kein gültiges JSON", self.aus)
+        self.assertEqual(self.lauf("umraeumen", "--datei", d.with_name("fehlt.json"), "--ziel", "Reisen"), 1)
+        self.assertIn("nicht lesbar", self.aus)
+        d.write_text(json.dumps([{"ordner": "Haus", "uid": uid}]), encoding="utf-8")
+        for args in (["--ziel", "Reisen"], ["--ordner", "Haus", "--ziel", "Reisen"], ["--uid", uid, "--ziel", "Reisen"],
+                     ["--ordner", "Haus", "--uid", uid], ["--datei", d, "--ordner", "Haus", "--uid", uid, "--ziel", "Reisen"],
+                     ["--datei", d, "--ziel", "Reisen", "--freigabe", "ab"], ["--ausfuehren"], ["--ordner", "Haus", "--uid", -1, "--ziel", "Reisen"]):
+            with self.subTest(args):
+                self.assertEqual(self.lauf("umraeumen", *args), 1, self.aus)
+                self.assertNotIn("technischer Fehler", self.aus)
+        self.assertEqual(self.lauf("umraeumen", "--ordner", "Haus", "--uid", uid, "--ziel", "Reisen"), 0, self.aus)
+        fid = self.freigabe_id()
+        for args in (["--ziel", "Reisen"], ["--gesendete"], ["--datei", d], ["--ordner", "Haus"], ["--uid", uid]):
+            self.assertEqual(self.lauf("umraeumen", "--ausfuehren", "--freigabe", fid, *args), 1)
+            self.assertIn("nimmt nur --freigabe", self.aus)
+        self.aus_fuehren(fid)
+
+    def test_freigabe_gilt_einmal_und_nur_fuer_ihr_konto(self):
+        self.bereit()
+        a, b = self.leg("Haus"), self.leg("Haus")
+        self.aus_fuehren("ab" * 16, 1, "gibt es für umraeumen nicht")
+        fid = self.vorschau("Reisen", ("Haus", a))
+        reg = m.lade(self.z / "Freigaben.json", {})
+        for aendern in ({"konto": "x@example.invalid"}, {"mails": []}, {"mails": [{}]}, {"status": "in_arbeit"}, {"gesendete": "ja"},
+                        {"ziel_uidvalidity": 0}, {"aktion": "retten"}):
+            m.schreibe(self.z / "Freigaben.json", {fid: {**reg[fid], **aendern}})
+            self.assertEqual(self.lauf("umraeumen", "--ausfuehren", "--freigabe", fid), 1, aendern)
+            self.assertNotIn("technischer Fehler", self.aus)
+        m.schreibe(self.z / "Freigaben.json", reg)
+        # Eine zweite Vorschau derselben Mail ersetzt die erste, eine für andere Mails nicht.
+        andere, zweite = self.vorschau("Reisen", ("Haus", b)), self.vorschau("Reisen", ("Haus", a))
+        self.assertEqual(set(m.lade(self.z / "Freigaben.json", {})), {andere, zweite})
+        self.aus_fuehren(fid, 1)
+        self.aus_fuehren(zweite)
+        self.aus_fuehren(zweite, 1, "schon verwendet")
+        self.assertEqual(self.lauf("freigabe-verwerfen", "--freigabe", andere), 0, self.aus)
+        self.aus_fuehren(andere, 1)
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", max(self.mails("Reisen"))), 0)
+        self.aus_fuehren(self.freigabe_id(), 1, "gibt es für umraeumen nicht")
+
+    def test_offene_vorschau_sperrt_den_zielwechsel_aber_kein_update(self):
+        self.bereit()
+        self.vorschau("Reisen", ("Haus", self.leg("Haus")))
+        self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
+        d = self.z.parent / "a.json"
+        d.write_text(json.dumps({"zielordner": "Anders"}), encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", d), 1, self.aus)
+
+    # Übersprungen
+    def test_vorgemerkt_anhang_offen_und_schon_da(self):
+        self.bereit()
+        a, b, c = self.leg("INBOX"), self.leg("INBOX"), self.leg("INBOX", anhang="Test.pdf")
+        self.assertEqual(self.lauf("pruefen"), 0)
+        e = {x["uid"]: x for x in self.liste()}
+        self.assertEqual(self.ziel((e[a], "Haus"), (e[c],)), 0, self.aus)
+        self.assertEqual(self.ziel((e[b],), wie="aussortieren", art="werbung"), 0, self.aus)
+        self.vorschau("Reisen", ("INBOX", a), ("INBOX", b), ("INBOX", c), ("INBOX", 99), code=1, text="keine Freigabe")
+        self.assertEqual([self.aus.count(x) for x in ("noch vorgemerkt", "Anhänge noch offen", "liegt keine Mail")], [2, 1, 1])
+        uid = self.leg("Reisen")
+        self.vorschau("Reisen", ("Reisen", uid), code=1, text="liegt schon dort")
+
+    def test_gleicher_inhalt(self):
+        self.bereit()
+        a, b = self.leg("Haus"), self.leg("Haus")
+        self.s.neu("Reisen", self.mails("Haus")[a][0])
+        self.vorschau("Reisen", ("Haus", a), ("Haus", b), text="der gleiche Inhalt liegt schon im Ziel")
+        self.aus_fuehren(self.freigabe_id())
+        self.assertEqual(list(self.mails("Haus")), [a])
+        # Zwei gleiche in einer Auswahl, und eine Kopie, die erst nach der Vorschau ins Ziel kommt.
+        c, d = self.s.neu("Haus", mail("Amt <a@amt.test>", "Zwei")), self.leg("Haus")
+        e = self.s.neu("INBOX", self.mails("Haus")[c][0])
+        fid = self.vorschau("Reisen", ("Haus", c), ("INBOX", e), ("Haus", d), text="schon weiter oben")
+        self.s.neu("Reisen", self.mails("Haus")[d][0])
+        self.aus_fuehren(fid, 1, "liegt schon im Ziel")
+        self.assertEqual(set(self.mails("Haus")), {a, d})
+        # Nennt der Server eine Größe nicht, ist nichts sicher.
+        f, g = self.leg("Haus"), self.leg("Reisen")
+        self.s.ohne_groesse = (g,)
+        self.vorschau("Reisen", ("Haus", f), code=1, text="nicht sicher feststellen")
+
+    def test_nicht_lesbare_mail(self):
+        self.bereit()
+        uid = self.s.neu("Haus", b"From: A <a@amt.test>\r\nSubject: Tief\r\n" + b"Content-Type: multipart/mixed; boundary=B\r\n\r\n"
+                         + b"--B\r\nContent-Type: text/plain\r\n\r\nx\r\n" * (m.MAX_TEILE + 5) + b"--B--\r\n")
+        self.vorschau("Reisen", ("Haus", uid), code=1, text="nicht lesbar")
+
+    def test_anmeldecode_bleibt_maskiert(self):
+        self.bereit()
+        uid = self.s.neu("Haus", mail("Bank <a@bank.test>", "Ihr Code lautet 482913"))
+        self.vorschau("Reisen", ("Haus", uid))
+        self.assertNotIn("482913", self.aus)
+        self.aus_fuehren(self.freigabe_id())
+        self.assertNotIn("482913", self.aus + (self.z / "Verlauf.json").read_text(encoding="utf-8"))
+        uid = self.einsortiert(art="code")
+        self.vorschau("Reisen", ("Haus", uid), text="Betreff ausgeblendet")
+
+    # 7: Höchstgrenze und Einstellungen
+    def test_hoechstgrenze(self):
+        for vorher, geht in ((5, 15), (6, 14), (20, 0)):
+            with self.subTest(vorher=vorher):
+                self.bereit()
+                m.schreibe(self.z / "Lauf.json", {"bewegt": vorher})
+                posten = [("Haus", self.leg("Haus")) for _ in range(15)]
+                fid = self.vorschau("Reisen", *posten)
+                self.assertEqual("Bewegungen frei" in self.aus, geht < 15)
+                self.aus_fuehren(fid)
+                self.assertEqual(len(self.mails("Reisen")), geht)
+                self.assertEqual("1 Mail(s) nicht mehr bearbeitet" in self.aus, geht == 14, self.aus)
+                self.assertEqual(m.lade(self.z / "Lauf.json", {})["bewegt"], vorher + geht)
+                # Ohne eine einzige Bewegung bleibt die Freigabe gültig.
+                self.assertEqual(fid in m.lade(self.z / "Freigaben.json", {}), geht == 0)
+                if not geht:
+                    self.assertEqual(self.lauf("pruefen"), 0)
+                    self.aus_fuehren(fid)
+                    self.assertEqual(len(self.mails("Reisen")), 15)
+
+    def test_hoechstgrenze_gemeinsam_mit_verschieben_und_sortieren(self):
+        self.bereit()
+        with mock.patch.object(m, "MAX_VERSCHIEBEN", 3):
+            a, b, c = (self.leg("INBOX") for _ in range(3))
+            self.assertEqual(self.lauf("pruefen"), 0)
+            e = {x["uid"]: x for x in self.liste()}
+            self.ziel((e[a], "Haus"), (e[c], "Haus"))
+            self.ziel((e[b],), wie="aussortieren", art="werbung")
+            self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+            x, y = self.leg("Haus"), self.leg("Haus")
+            self.aus_fuehren(self.vorschau("Reisen", ("Haus", x)))
+            self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+            self.assertIn("1 weitere folgen", self.aus)
+            self.aus_fuehren(self.vorschau("Reisen", ("Haus", y)), text="Höchstgrenze")
+            self.assertIn(y, self.mails("Haus"))
+
+    def test_einstellung_sortieren(self):
+        for modus, code in (("aus", 1), ("vorschlagen", 0), ("automatisch", 0)):
+            with self.subTest(modus):
+                self.bereit(modus)
+                fid = self.vorschau("Reisen", ("Haus", self.leg("Haus")))
+                self.assertEqual("gesperrt" in self.aus, modus == "aus")
+                self.aus_fuehren(fid, code)
+                self.assertEqual(len(self.moves()), 1 - code)
+                self.assertEqual(fid in m.lade(self.z / "Freigaben.json", {}), modus == "aus")
+
+    def test_andere_befehle_an_umgeraeumten_mails(self):
+        self.bereit()
+        neu = self.um("Reisen", ("Haus", self.einsortiert()))
+        (k, v), = self.eintraege().items()
+        vorher = self.eintraege()
+        self.assertEqual(self.lauf("korrigieren", "--ordner", "Reisen", "--uid", neu, "--entscheidung", "aussortieren", "--art", "werbung",
+                                   "--grund", "x", "--sha256", v["sha256"]), 1)
+        self.assertIn("wurde umgeräumt", self.aus)
+        (self.z / "v.json").write_text(json.dumps([{"instanz_id": k, "zielordner": "Haus"}]), encoding="utf-8")
+        self.assertEqual(self.lauf("vormerken", "--datei", self.z / "v.json"), 1)
+        for befehl in ("sortieren", "verschieben"):
+            self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.eintraege(), vorher)
+
+    # 8 und 9: Störungen. Danach führen nur Anweisungen des Programms weiter.
+    def heile(self, roh, quelle, ziel):
+        """klaeren, bis nichts mehr offen ist. Danach liegt die Mail genau einmal da, und der Verlauf stimmt."""
+        v = [v for v in self.eintraege().values() if "transfer" in v]
+        if v:
+            for befehl in (("verschieben", "--ausfuehren"), ("sortieren", "--ausfuehren"), ("retten", "--uid", 1), ("anker-erneuern",),
+                           ("zurueckholen", "--ordner", "Reisen", "--uid", 1), ("umraeumen", "--ordner", "Haus", "--uid", 1, "--ziel", "Reisen"),
+                           ("update-bereit",)):
+                rc = self.lauf(*befehl)
+                self.assertTrue(rc == 1 or "Nichts" in self.aus, (befehl, self.aus))
+        if self.lauf("klaeren") != 0:
+            vorgang = re.search(r"Vorgang: (.+)", self.aus)[1]
+            als = re.search(r"--als (\S+?)[|.]", self.aus)[1]
+            self.assertEqual(self.lauf("klaeren", "--vorgang", vorgang, "--als", als), 0, self.aus)
+        orte = [n for n, _, x in self.alle() if x == roh]
+        self.assertEqual(len(orte), 1, orte)
+        self.assertIn(orte[0], (quelle, ziel))
+        self.stimmig()
+        return orte[0]
+
+    def lage(self, aktion, eintrag):
+        """(Mail, Quelle, Ziel, Befehl zum Ausführen) kurz vor der Ausführung."""
+        self.bereit()
+        uid = self.einsortiert() if eintrag else self.leg("Haus")
+        roh = self.mails("Haus")[uid][0]
+        if aktion == "umraeumen":
+            fid = self.vorschau("Reisen", ("Haus", uid))
+            return roh, "Haus", "Reisen", ("umraeumen", "--ausfuehren", "--freigabe", fid)
+        neu = self.um("Reisen", ("Haus", uid))
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu), 0, self.aus)
+        return roh, "Reisen", "Haus", ("zurueckholen", "--ordner", "Reisen", "--uid", neu, "--ausfuehren", "--freigabe", self.freigabe_id())
+
+    def morgen(self, stunden=25):
+        """Die Pause nach einem verlorenen Versuch ist um."""
+        reg = m.lade(self.z / "Umraeumen.json", {})
+        for v in reg.values():
+            v["zeit_utc"] = (dt.datetime.fromisoformat(v["zeit_utc"]) - dt.timedelta(hours=stunden)).isoformat(timespec="seconds")
+        m.schreibe(self.z / "Umraeumen.json", reg)
+
+    def abschliessen(self, roh, ort, aktion, eintrag):
+        """Nach der Störung klappt beides noch: hin nach Reisen und zurück."""
+        self.morgen()
+        if ort == "Haus":
+            self.um("Reisen", ("Haus", max(self.mails("Haus"))))
+        self.stimmig()
+        self.zurueck("Reisen", max(self.mails("Reisen")))
+        self.stimmig()
+        self.assertEqual([(n, x) for n, _, x in self.alle()], [("Haus", roh)])
+        self.assertEqual([v["status"] for v in self.eintraege().values()], ["einsortiert"] * eintrag)
+
+    def test_volle_platte_und_harter_abbruch_bei_jedem_speichern(self):
+        for aktion in ("umraeumen", "zurueckholen"):
+            for eintrag in (True, False):
+                for art in ("voll", "vor", "nach"):
+                    for stelle in range(1, 20):
+                        roh, quelle, ziel, befehl = self.lage(aktion, eintrag)
+                        echt, zahl = m.schreibe, []
+
+                        def stoere(p, d):
+                            zahl.append(p.name)
+                            if len(zahl) == stelle and art != "nach":
+                                raise OSError(errno.ENOSPC, "voll") if art == "voll" else Abbruch()
+                            echt(p, d)
+                            if len(zahl) == stelle:
+                                raise Abbruch
+                        with self.subTest(aktion=aktion, eintrag=eintrag, art=art, stelle=stelle):
+                            with mock.patch.object(m, "schreibe", stoere):
+                                try:
+                                    self.lauf(*befehl)
+                                except Abbruch:
+                                    pass
+                            self.abschliessen(roh, self.heile(roh, quelle, ziel), aktion, eintrag)
+                        if len(zahl) < stelle:
+                            break
+                    self.assertGreater(stelle, 4)
+
+    def test_verbindungsabriss_vor_jedem_befehl_und_nach_dem_move(self):
+        for aktion in ("umraeumen", "zurueckholen"):
+            *_, befehl = self.lage(aktion, True)
+            self.s.befehle.clear()
+            self.assertEqual(self.lauf(*befehl), 0, self.aus)
+            n = len(self.s.befehle)
+            for i in [*range(n), "move_nach"]:
+                with self.subTest(aktion=aktion, befehl=i):
+                    roh, quelle, ziel, befehl = self.lage(aktion, True)
+                    zahl = []
+
+                    def reisst(b, rest, s, name, aktuell):
+                        zahl.append(rest)
+                        if len(zahl) == i + 1:
+                            raise ConnectionResetError("Abriss")
+                    if i == "move_nach":
+                        self.s.abbruch_bei = i
+                    else:
+                        self.s.hook = reisst
+                    self.lauf(*befehl)
+                    self.s.hook = None
+                    self.abschliessen(roh, self.heile(roh, quelle, ziel), aktion, True)
+
+    def test_stoerung_beim_zuruecklegen(self):
+        """Eine Fahne während des MOVE führt zu einer zweiten Bewegung. Auch dort darf jede Störung kommen."""
+        def lage():
+            roh, *_, befehl = self.lage("umraeumen", True)
+            self.s.kopiere_flags = True
+            return roh, befehl
+
+        def fahne(rest, aktuell):
+            if rest.endswith('"Reisen"') and rest.startswith("UID MOVE"):
+                for x in aktuell["mails"].values():
+                    x[1].add(r"\Flagged")
+        roh, befehl = lage()
+        self.s.befehle.clear()
+        self.s.hook = lambda b, rest, s, name, aktuell: fahne(rest, aktuell)
+        echt, zahl = m.schreibe, []
+        with mock.patch.object(m, "schreibe", lambda p, d: (zahl.append(1), echt(p, d))):
+            self.assertEqual(self.lauf(*befehl), 1)
+        self.assertEqual(len(self.moves()), 2)
+        faelle = ([("platte", art, i) for art in ("voll", "vor", "nach") for i in range(1, len(zahl) + 1)]
+                  + [("netz", "", i) for i in range(len(self.s.befehle))] + [("netz", "move_nach", 0)])
+        for wo, art, stelle in faelle:
+            with self.subTest(wo=wo, art=art, stelle=stelle):
+                roh, befehl = lage()
+                zahl, befehle = [], []
+
+                def stoere(p, d):
+                    zahl.append(p.name)
+                    if wo == "platte" and len(zahl) == stelle and art != "nach":
+                        raise OSError(errno.ENOSPC, "voll") if art == "voll" else Abbruch()
+                    echt(p, d)
+                    if wo == "platte" and len(zahl) == stelle:
+                        raise Abbruch
+
+                def hook(b, rest, s, name, aktuell):
+                    befehle.append(rest)
+                    fahne(rest, aktuell)
+                    if wo == "netz" and not art and len(befehle) == stelle + 1:
+                        raise ConnectionResetError("Abriss")
+                    if art == "move_nach" and rest.endswith('"Haus"') and rest.startswith("UID MOVE"):
+                        s.abbruch_bei = art
+                self.s.hook = hook
+                with mock.patch.object(m, "schreibe", stoere):
+                    try:
+                        self.lauf(*befehl)
+                    except Abbruch:
+                        pass
+                self.s.hook = None
+                ort = self.heile(roh, "Haus", "Reisen")
+                for x in self.mails(ort).values():
+                    x[1].clear()
+                self.abschliessen(roh, ort, "umraeumen", True)
+
+    def test_zurueckgelegt_ohne_antwort(self):
+        """klaeren findet die Mail in der Quelle wieder. Mehrdeutiges bleibt offen."""
+        for fall in ("", "zwei", "geloescht", "quelle_ersetzt", "noch_im_ziel", "noch_im_ziel und kopie"):
+            with self.subTest(fall):
+                roh, *_, befehl = self.lage("umraeumen", True)
+
+                def hook(b, rest, s, name, aktuell):
+                    if rest.startswith("UID MOVE") and rest.endswith('"Reisen"'):
+                        next(iter(aktuell["mails"].values()))[1].add(r"\Flagged")
+                    elif rest.startswith("UID MOVE"):
+                        s.abbruch_bei = "move_vor" if fall.startswith("noch_im_ziel") else "move_nach"
+                self.s.hook, self.s.kopiere_flags = hook, True
+                self.assertEqual(self.lauf(*befehl), 1)
+                self.s.hook = None
+                if fall in ("zwei", "noch_im_ziel und kopie"):
+                    self.s.neu("Haus", roh)
+                elif fall == "geloescht":
+                    next(iter(self.mails("Haus").values()))[1].add(r"\Deleted")
+                elif fall == "quelle_ersetzt":
+                    self.s.ordner["Haus"]["val"] = 999
+                self.s.befehle.clear()
+                self.assertEqual(self.lauf("klaeren"), int(bool(fall)), self.aus)
+                self.assertEqual(self.aendernd(), [])
+                self.assertEqual("--als" in self.aus, bool(fall))
+                if not fall:
+                    self.stimmig()
+
+    def test_nicht_lieferbare_mail(self):
+        """Liefert der Server eine Mail nicht vollständig, bleibt alles liegen."""
+        self.bereit()
+        uid = self.leg("Haus")
+        fremd = self.s.neu("Reisen", self.mails("Haus")[uid][0].replace(b"Vorgang 1", b"Vorgang 9"))
+        echt = m.hole_detail
+
+        def fehlt(name, nummer, fehler=m.MailUnlesbar):
+            def lesen(c, u, *a, **k):
+                if u == nummer and self.s.offen == name:
+                    raise fehler("unvollständig")
+                return echt(c, u, *a, **k)
+            return mock.patch.object(m, "hole_detail", lesen)
+
+        def merke(b, rest, s, name, aktuell):
+            if b in ("EXAMINE", "SELECT"):
+                s.offen = re.search(r'"(.+)"', rest)[1]
+        self.s.hook = merke
+        with fehlt("Haus", uid):
+            self.vorschau("Reisen", ("Haus", uid), code=1, text="nicht lesbar")
+        with fehlt("Reisen", fremd):
+            self.vorschau("Reisen", ("Haus", uid), code=1, text="nicht sicher feststellen")
+        with mock.patch.object(m, "_rettung_angaben", side_effect=m.Lesezeitgrenze("zu langsam")):
+            self.vorschau("Reisen", ("Haus", uid), code=1, text="nicht lesbar")
+        fid = self.vorschau("Reisen", ("Haus", uid))
+        self.s.abbruch_bei = "move_vor"
+        self.aus_fuehren(fid, 1)
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        neu = self.s.neu("Reisen", self.mails("Haus").pop(uid)[0])
+        with fehlt("Reisen", neu):
+            self.lauf("klaeren")
+            self.assertNotIn("verspätet", self.aus)
+        self.lauf("klaeren")
+        self.assertIn("verspätet ausgeführt", self.aus)
+        self.stimmig()
+
+    def test_rest_aus_release_16_wird_aufgeraeumt(self):
+        """Release 16 kann eine begonnene Umräumung nur als erledigt abschließen. Der Journaleintrag bleibt dann ohne Transfer stehen."""
+        for aktion in ("umraeumen", "zurueckholen"):
+            for wo in ("move_vor", "move_nach"):
+                for befehl in (("klaeren",), ("pruefen",), ("zurueckholen", "--ordner", "Reisen", "--uid", 99)):
+                    with self.subTest(aktion=aktion, wo=wo, befehl=befehl[0]):
+                        roh, quelle, ziel, los = self.lage(aktion, True)
+                        self.s.abbruch_bei = wo
+                        self.assertEqual(self.lauf(*los), 1)
+                        reg = self.eintraege()
+                        for v in reg.values():
+                            if "transfer" in v:
+                                v["status"] = "uebersprungen"
+                                for n in ("transfer", "ziel_stand_val", "ziel_stand_uid"):
+                                    v.pop(n, None)
+                        m.schreibe(self.z / "Verlauf.json", reg)
+                        self.lauf(*befehl)
+                        self.stimmig()
+                        self.abschliessen(roh, quelle if wo == "move_vor" else ziel, aktion, True)
+
+    def test_server_lehnt_move_ab(self):
+        for aktion in ("umraeumen", "zurueckholen"):
+            with self.subTest(aktion):
+                roh, quelle, ziel, befehl = self.lage(aktion, True)
+                self.s.move = False
+                self.assertEqual(self.lauf(*befehl), 1)
+                self.s.move = True
+                self.assertEqual(self.heile(roh, quelle, ziel), quelle)
+
+    def test_offene_umraeumung_sperrt_die_anderen_befehle(self):
+        self.bereit()
+        a, b, c = (self.leg("INBOX") for _ in range(3))
+        self.assertEqual(self.lauf("pruefen"), 0)
+        e = {x["uid"]: x for x in self.liste()}
+        self.assertEqual(self.ziel((e[a], "Haus")), 0)
+        self.assertEqual(self.ziel((e[b],), wie="aussortieren", art="werbung"), 0)
+        fid, zweite = self.vorschau("Reisen", ("INBOX", c)), self.vorschau("Reisen", ("Haus", self.leg("Haus")))
+        self.s.abbruch_bei = "move_vor"
+        self.aus_fuehren(fid, 1, "klaeren")
+        vorher = self.alle()
+        for befehl in (("verschieben", "--ausfuehren"), ("sortieren", "--ausfuehren"), ("themenordner", "--bestaetigen", "Haus"),
+                       ("umraeumen", "--ausfuehren", "--freigabe", zweite), ("umraeumen", "--ordner", "Haus", "--uid", 20, "--ziel", "Reisen"),
+                       ("zurueckholen", "--ordner", "Reisen", "--uid", 1), ("anker-erneuern",), ("update-bereit",)):
+            with self.subTest(befehl):
+                self.s.befehle.clear()
+                self.assertEqual(self.lauf(*befehl), 1, self.aus)
+                self.assertRegex(self.aus, "(?i)ungeklärt|klaeren")
+                self.assertEqual((self.moves(), self.alle()), ([], vorher))
+        self.lauf("klaeren", "--anker")
+        self.assertIn("Zuerst klaeren", self.aus)
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.aus_fuehren(zweite)
+
+    def test_anhaenge_werden_nach_dem_umraeumen_fertig(self):
+        self.bereit()
+        uid = self.leg("INBOX", anhang="Test.pdf")
+        self.assertEqual(self.lauf("pruefen"), 0)
+        self.assertEqual(self.ziel((self.liste()[0],)), 0)
+        reg = self.eintraege()
+        for v in reg.values():
+            v.update(anhaenge_status="uebergeben", anhaenge={"1": "x"})
+        m.schreibe(self.z / "Verlauf.json", reg)
+        neu = self.um("Reisen", ("INBOX", uid))
+        reg = self.eintraege()
+        for v in reg.values():
+            self.assertEqual(v["anhaenge_status"], "uebergeben")
+            v["anhaenge"] = {"1": "y"}
+        m.schreibe(self.z / "Verlauf.json", reg)
+        self.zurueck("Reisen", neu)
+        self.assertEqual([v["anhaenge"] for v in self.eintraege().values()], [{"1": "y"}])
+        self.stimmig()
+
+    def test_seltene_antworten_des_servers(self):
+        self.bereit()
+        uid = self.leg("Haus")
+        self.s.ohne_flags = True
+        self.vorschau("Reisen", ("Haus", uid), code=1, text="keine eindeutigen Markierungen")
+        self.s.ohne_flags = False
+        fid = self.vorschau("Reisen", ("Haus", uid))
+        self.s.move_capability = False
+        self.aus_fuehren(fid, 1, "fehlt ein gültiger Nachweis")
+        self.assertIn(fid, m.lade(self.z / "Freigaben.json", {}))
+        self.s.move_capability = True
+        self.aus_fuehren(fid)
+        neu, = self.mails("Reisen")
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu), 0)
+        self.s.move_capability = False
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu, "--ausfuehren", "--freigabe", self.freigabe_id()), 1)
+        self.assertIn("fehlt ein gültiger Nachweis", self.aus)
+        self.s.ordner["Haus"]["attrs"] = [r"\Noselect"]
+        self.vorschau("Reisen", ("Haus", 1), code=1, text="nur Unterordner")
+
+    def test_nur_die_genannte_mail_geht_in_die_herkunft(self):
+        """Neben umgeräumten Mails gilt für alle anderen die bisherige Regel von zurueckholen."""
+        self.bereit()
+        self.um("Reisen", ("Haus", self.leg("Haus")))
+        fremd = self.leg("Reisen")
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", fremd), 1)
+        self.assertIn("nur aus dem Zielordner", self.aus)
+        neu = min(self.mails("Reisen"))
+        self.zurueck("Gefiltert", self.leg("Gefiltert"), text="Ziel INBOX")
+        # Eine Freigabe für die eine Mail gilt nicht für eine andere und nicht für einen anderen Weg.
+        zweite = self.um("Reisen", ("Haus", self.leg("Haus")))
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu), 0)
+        fid = self.freigabe_id()
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", zweite, "--ausfuehren", "--freigabe", fid), 1)
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", zweite, "--ausfuehren"), 1)
+        reg = m.lade(self.z / "Freigaben.json", {})
+        for aendern in ({"aktion": "zurueckholen"}, {"ziel": "Haus|61"}, {"konto": "x@example.invalid"}):
+            m.schreibe(self.z / "Freigaben.json", {fid: {**reg[fid], **aendern}})
+            self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu, "--ausfuehren", "--freigabe", fid), 1, aendern)
+        self.assertEqual(set(self.mails("Reisen")), {neu, zweite, fremd})
+
+    def test_anderes_konto(self):
+        """Einträge eines anderen Kontos werden weder bewegt noch überschrieben."""
+        self.bereit()
+        uid = self.einsortiert()
+        neu = self.um("Reisen", ("Haus", uid))
+        reg = self.eintraege()
+        for v in reg.values():
+            v["konto_hash"] = "f" * 64
+        m.schreibe(self.z / "Verlauf.json", reg)
+        self.vorschau("Haus", ("Reisen", neu), code=1, text="anderen Konto")
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu), 1)
+        self.assertEqual(self.eintraege(), reg)
+
+    def test_verspaeteter_move_bei_unklarem_ziel_wird_nicht_verbucht(self):
+        for fall in ("zwei", "geloescht", "quelle_ersetzt", "ziel_ersetzt", "quelle_fehlt"):
+            with self.subTest(fall):
+                roh, ziel = self.spaet("umraeumen")
+                if fall == "zwei":
+                    self.s.neu("Reisen", roh)
+                elif fall == "geloescht":
+                    next(iter(self.mails("Reisen").values()))[1].add(r"\Deleted")
+                elif fall == "quelle_fehlt":
+                    self.s.ordner["Weg"] = self.s.ordner.pop("Haus")
+                else:
+                    self.s.ordner["Haus" if fall == "quelle_ersetzt" else "Reisen"]["val"] = 999
+                vorher = self.eintraege()
+                self.lauf("klaeren")
+                self.assertNotIn("verspätet ausgeführt", self.aus)
+                self.assertEqual(self.eintraege(), vorher)
+
+    def test_copyuid_fehlt_oder_widerspricht(self):
+        for aktion in ("umraeumen", "zurueckholen"):
+            for fall in ("fehlt", "falsch"):
+                with self.subTest(aktion=aktion, fall=fall):
+                    roh, quelle, ziel, befehl = self.lage(aktion, True)
+                    self.s.copyuid_senden, self.s.falsche_copyuid_src = fall != "fehlt", fall == "falsch"
+                    self.assertEqual(self.lauf(*befehl), 1)
+                    self.assertIn("klaeren", self.aus)
+                    self.s.copyuid_senden, self.s.falsche_copyuid_src = True, False
+                    if fall == "falsch":  # nur mit Angabe des Nutzers
+                        self.assertEqual(self.lauf("klaeren"), 1)
+                    self.assertEqual(self.heile(roh, quelle, ziel), ziel)
+
+    def spaet(self, aktion, eintrag=True):
+        """MOVE geht verloren, klaeren trägt „nicht bewegt“ ein, danach führt der Server ihn doch noch aus."""
+        roh, quelle, ziel, befehl = self.lage(aktion, eintrag)
+        self.s.abbruch_bei = "move_vor"
+        self.assertEqual(self.lauf(*befehl), 1, self.aus)
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertIn("wurde nicht bewegt", self.aus)
+        self.stimmig()
+        uid, = self.mails(quelle)
+        self.s.neu(ziel, self.mails(quelle).pop(uid)[0])
+        return roh, ziel
+
+    def test_verspaetet_ausgefuehrter_move(self):
+        for aktion in ("umraeumen", "zurueckholen"):
+            for eintrag in (True, False):
+                for befehl in (("pruefen",), ("klaeren",), ("umraeumen", "--ordner", "Haus", "--uid", 99, "--ziel", "Reisen"),
+                               ("zurueckholen", "--ordner", "Reisen", "--uid", 99)):
+                    with self.subTest(aktion=aktion, eintrag=eintrag, befehl=befehl[0]):
+                        roh, ziel = self.spaet(aktion, eintrag)
+                        self.leg(ziel)  # fremde Mail danach
+                        self.lauf(*befehl)
+                        self.assertIn("verspätet ausgeführt", self.aus)
+                        self.stimmig()
+                        self.assertEqual(m.lade(self.z / "Umraeumen.json", {}), {})
+                        self.assertEqual([v["status"] for v in self.eintraege().values()],
+                                         ["umgeraeumt"] if aktion == "umraeumen" else ["einsortiert"] * eintrag)
+
+    def test_nach_sieben_tagen_wird_nicht_mehr_nachgesehen(self):
+        self.spaet("umraeumen")
+        reg = m.lade(self.z / "Umraeumen.json", {})
+        for v in reg.values():
+            v["zeit_utc"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=8)).isoformat()
+        m.schreibe(self.z / "Umraeumen.json", reg)
+        self.assertEqual(self.lauf("klaeren"), 0)
+        self.assertIn("Nichts zu klären", self.aus)
+
+    def test_verspaetete_rueckholung_in_den_posteingang_gilt_nicht_als_neu(self):
+        for mitten in (False, True):
+            with self.subTest(mitten=mitten):
+                self.bereit()
+                uid = self.leg("INBOX")
+                self.assertEqual(self.lauf("pruefen"), 0)
+                self.assertEqual(self.ziel((self.liste()[0],)), 0)
+                neu = self.um("Reisen", ("INBOX", uid))
+                self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu), 0)
+                self.s.abbruch_bei = "move_vor"
+                self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu, "--ausfuehren", "--freigabe", self.freigabe_id()), 1)
+                self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+
+                def ankommen(*_):
+                    if self.mails("Reisen"):
+                        self.s.neu("INBOX", self.mails("Reisen").pop(neu)[0])
+                if mitten:
+                    self.s.hook = lambda b, rest, s, name, aktuell: ankommen() if rest == "UID SEARCH ALL" and name == "INBOX" else None
+                else:
+                    ankommen()
+                self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                self.s.hook = None
+                self.assertEqual(self.liste(), [])
+                self.stimmig()
+
+    def verloren(self, ziel, ordner, uid):
+        """Umräumen, der MOVE geht verloren, klaeren trägt „nicht bewegt“ ein."""
+        fid = self.vorschau(ziel, (ordner, uid))
+        self.s.abbruch_bei = "move_vor"
+        self.aus_fuehren(fid, 1)
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertIn("wurde nicht bewegt", self.aus)
+
+    def nachholen(self, quelle, uid, ziel):
+        """Der Server führt einen verloren geglaubten MOVE doch noch aus. Liefert die neue UID."""
+        return self.s.neu(m.utf7_schreiben(ziel).decode(), self.mails(quelle).pop(uid)[0])
+
+    def test_frueherer_versuch_haelt_andere_post_nicht_auf(self):
+        """Lässt sich ein Ordner des alten Versuchs nicht öffnen, laufen alle Befehle weiter. Der Vermerk bleibt für später."""
+        for gesperrt in ("Haus", "Reisen"):
+            for antwort in ("NO", "BAD"):
+                with self.subTest(gesperrt=gesperrt, antwort=antwort):
+                    self.bereit()
+                    self.box("Buch", 63)
+                    uid = self.leg("Haus")
+                    self.verloren("Reisen", "Haus", uid)
+                    neu = self.nachholen("Haus", uid, "Reisen")
+                    self.leg("INBOX")
+                    fremd = self.leg("Buch")
+                    self.box("Regal", 64)
+                    self.s.ordner[gesperrt]["attrs"] = [r"\Noselect"]
+                    echt = m.imaplib.IMAP4.select
+
+                    def select(c, name="INBOX", readonly=False):
+                        if str(name).strip('"') == gesperrt:
+                            if antwort == "BAD":
+                                raise m.imaplib.IMAP4.error("EXAMINE command error: BAD")
+                            return "NO", [b"nicht verfuegbar"]
+                        return echt(c, name, readonly)
+                    with mock.patch.object(m.imaplib.IMAP4, "select", select):
+                        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                        self.assertEqual(len(self.liste()), 1)
+                        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                        self.zurueck("Regal", self.um("Regal", ("Buch", fremd)))
+                        self.assertEqual(len(m.lade(self.z / "Umraeumen.json", {})), 1)
+                    self.s.ordner[gesperrt]["attrs"] = []
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    self.assertIn("verspätet ausgeführt", self.aus)
+                    self.zurueck("Reisen", neu, text="„Haus“")
+                    self.stimmig()
+
+    def test_verbindungsende_beim_nachsehen_bleibt_ein_fehler(self):
+        self.spaet("umraeumen")
+        vorher = m.lade(self.z / "Umraeumen.json", {})
+        for fehler in (m.imaplib.IMAP4.abort("weg"), m.LaufzeitAbgelaufen("Frist"), ConnectionResetError("weg")):
+            with self.subTest(type(fehler).__name__), mock.patch.object(m, "_nachgeholt", side_effect=fehler):
+                self.assertEqual(self.lauf("pruefen"), 1, self.aus)
+        self.assertEqual(m.lade(self.z / "Umraeumen.json", {}), vorher)
+
+    def test_hoechstgrenze_zaehlt_abgebrochene_bewegungen(self):
+        """Jede gesendete Bewegung zählt genau einmal, auch nach Abriss, Prozessabbruch und klaeren."""
+        for art in ("move_nach", "move_vor", "prozess"):
+            with self.subTest(art):
+                self.bereit()
+                self.assertEqual(self.lauf("pruefen"), 0)
+                fid = self.vorschau("Reisen", ("Haus", self.leg("Haus")))
+                if art == "prozess":
+                    def weg(*_):
+                        raise Abbruch
+                    with mock.patch.object(m, "_parse_copyuid", weg), self.assertRaises(Abbruch):
+                        self.lauf("umraeumen", "--ausfuehren", "--freigabe", fid)
+                else:
+                    self.s.abbruch_bei = art
+                    self.aus_fuehren(fid, 1)
+                for _ in range(2):
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                self.assertEqual(m.lade(self.z / "Lauf.json", {})["bewegt"], 1)
+                schon = len(self.mails("Reisen"))
+                self.aus_fuehren(self.vorschau("Reisen", *(("Haus", self.leg("Haus")) for _ in range(20))), text="Höchstgrenze")
+                self.assertEqual(len(self.mails("Reisen")), schon + 19)
+
+    def test_liegen_gebliebene_mail_zaehlt_nicht(self):
+        self.bereit()
+        uid = self.leg("Haus")
+        fid = self.vorschau("Reisen", ("Haus", uid))
+        self.mails("Haus")[uid][1].add(r"\Flagged")
+        self.aus_fuehren(fid, 1)
+        self.assertEqual(m.lade(self.z / "Lauf.json", {}).get("bewegt", 0), 0)
+
+    def test_gesperrter_unterordner_ohne_zeile_des_oberen_ordners(self):
+        for trenner in "/.":
+            for ober in ("Trash", "Papierkorb", "Spam", "Drafts", "Entwürfe", "Sent", "Gesendet"):
+                with self.subTest(ober=ober, trenner=trenner):
+                    self.bereit(sent=False, trenner=trenner)
+                    name = f"{ober}{trenner}2026"
+                    self.box(name, 90)
+                    uid = self.leg(name)
+                    gesendet = ober in ("Sent", "Gesendet")
+                    self.vorschau("Haus", (f"{ober}/2026", uid), code=1, text="nur mit --gesendete" if gesendet else "keine Quelle")
+                    if gesendet:
+                        self.um("Haus", (f"{ober}/2026", uid), gesendete=True)
+        self.bereit()
+        self.box("Haus/Sent", 90)  # weiter unten ist es ein gewöhnlicher Name
+        self.um("Reisen", ("Haus/Sent", self.leg("Haus/Sent")))
+
+    def test_lange_kette_vergisst_die_erste_stelle_nicht(self):
+        """Hin und zurück bis zur Höchstgrenze: Die alte Prüfliste entscheidet die Mail trotzdem nicht neu."""
+        self.bereit()
+        uid = self.leg("INBOX")
+        self.assertEqual(self.lauf("pruefen"), 0)
+        e, = self.liste()
+        self.assertEqual(self.ziel((e,)), 0)
+        self.um("Haus", ("INBOX", uid))
+        for _ in range(19):
+            self.zurueck("Reisen", self.um("Reisen", ("Haus", max(self.mails("Haus")))))
+        self.assertEqual(m.lade(self.z / "Lauf.json", {})["bewegt"], 20)
+        vorher = self.eintraege()
+        self.assertEqual(self.ziel((e,), wie="aussortieren", art="werbung"), 1)
+        self.assertEqual(self.eintraege(), vorher)
+        self.stimmig()
+        stellen = [f"O|1|{i}|x" for i in range(200)]
+        kurz = m._instanzen({"fruehere_instanzen": stellen[:100]}, *stellen[100:])
+        self.assertEqual((len(kurz), kurz[0], kurz[1:]), (60, stellen[0], stellen[-59:]))
+
+    def test_in_release_16_abgeschlossen_nachdem_schon_zurueckgelegt_war(self):
+        """Fahne, Mail zurückgelegt, Antwort fehlt. Release 16 kennt nur „erledigt“. Danach stimmt die Stelle wieder."""
+        for eintrag in (True, False):
+            for fall in ("", "zwei"):
+                with self.subTest(eintrag=eintrag, fall=fall):
+                    self.bereit()
+                    uid = self.leg("INBOX")
+                    self.assertEqual(self.lauf("pruefen"), 0)
+                    if eintrag:
+                        self.assertEqual(self.ziel((self.liste()[0],)), 0)
+                    alt = self.um("Haus", ("INBOX", uid))
+                    self.s.kopiere_flags = True
+
+                    def hook(b, rest, s, name, aktuell):
+                        if rest.startswith("UID MOVE") and rest.endswith('"Reisen"'):
+                            for x in aktuell["mails"].values():
+                                x[1].add(r"\Flagged")
+                        elif rest.startswith("UID MOVE"):
+                            s.abbruch_bei = "move_nach"
+                    fid = self.vorschau("Reisen", ("Haus", alt))
+                    self.s.hook = hook
+                    self.aus_fuehren(fid, 1)
+                    self.s.hook = None
+                    neu, = self.mails("Haus")
+                    self.assertNotEqual(neu, alt)
+                    reg = self.eintraege()
+                    for v in reg.values():
+                        if "transfer" in v:
+                            v["status"] = "uebersprungen"
+                            for n in ("transfer", "ziel_stand_val", "ziel_stand_uid"):
+                                v.pop(n, None)
+                    m.schreibe(self.z / "Verlauf.json", reg)
+                    if fall:
+                        zweite = self.s.neu("Haus", self.mails("Haus")[neu][0])
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    if fall:  # zwei gleiche Mails: nicht raten, später erneut nachsehen
+                        self.assertNotIn("zurückgelegt", self.aus)
+                        del self.mails("Haus")[zweite]
+                        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    self.assertIn("wurde zurückgelegt", self.aus)
+                    self.assertEqual(m.lade(self.z / "Umraeumen.json", {}), {})
+                    self.stimmig()
+                    self.zurueck("Haus", neu, text="„INBOX“")
+                    self.stimmig()
+                    self.assertEqual([v["status"] for v in self.eintraege().values()], ["bleibt"] * eintrag)
+
+    def vermerke(self):
+        return m.lade(self.z / "Umraeumen.json", {})
+
+    def zurueck_versuch(self, ordner, uid, stoerung):
+        """zurueckholen mit Vorschau und Freigabe, die Ausführung bricht ab."""
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", ordner, "--uid", uid), 0, self.aus)
+        fid = self.freigabe_id()
+        self.s.abbruch_bei = stoerung
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", ordner, "--uid", uid, "--ausfuehren", "--freigabe", fid), 1)
+
+    def test_nach_verlorenem_versuch_pausiert_nur_diese_mail(self):
+        """24 Stunden bewegt kein Befehl die Mail oder eine mit gleichem Inhalt. Alle anderen laufen weiter."""
+        for aktion in ("umraeumen", "zurueckholen"):
+            with self.subTest(aktion):
+                self.bereit()
+                self.box("Buch", 63)
+                uid, ordner = self.leg("Haus"), "Haus"
+                if aktion == "zurueckholen":
+                    uid, ordner = self.um("Reisen", ("Haus", uid)), "Reisen"
+                    self.zurueck_versuch(ordner, uid, "move_vor")
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                else:
+                    self.verloren("Reisen", "Haus", uid)
+                zwilling = self.s.neu(ordner, self.mails(ordner)[uid][0])
+                fremd = self.leg(ordner)
+                for stunden in (0, 23):
+                    self.morgen(stunden)
+                    self.vorschau("Buch", (ordner, uid), code=1, text="Wieder möglich ab")
+                    self.vorschau("Buch", (ordner, zwilling), code=1, text="Wieder möglich ab")
+                    if aktion == "zurueckholen":
+                        self.assertEqual(self.lauf("zurueckholen", "--ordner", ordner, "--uid", uid), 1)
+                        self.assertIn("Wieder möglich ab", self.aus)
+                del self.mails(ordner)[zwilling]
+                self.um("Buch", (ordner, fremd))
+                self.assertEqual(len(self.vermerke()), 1)
+                self.morgen(2)
+                if aktion == "zurueckholen":
+                    self.zurueck(ordner, uid, text="„Haus“")
+                else:
+                    self.um("Buch", (ordner, uid))
+                self.assertEqual(self.vermerke(), {})
+                self.stimmig()
+
+    def test_pause_nennt_den_zeitpunkt_nach_24_stunden(self):
+        self.bereit()
+        uid = self.leg("Haus")
+        self.verloren("Reisen", "Haus", uid)
+        v, = self.vermerke().values()
+        ab = (dt.datetime.fromisoformat(v["zeit_utc"]) + dt.timedelta(hours=24, minutes=1)).astimezone(m.BERLIN)
+        self.vorschau("Reisen", ("Haus", uid), code=1, text=f"Wieder möglich ab {ab:%d.%m.%Y %H:%M}, in Mail von Hand jederzeit")
+
+    def test_vermerke_eines_anderen_kontos(self):
+        """Sie sperren hier nichts und werden nicht gesucht, bleiben aber für ihr Konto stehen."""
+        self.bereit()
+        uid = self.leg("Haus")
+        self.verloren("Reisen", "Haus", uid)
+        fremd = {k: {**v, "konto_hash": "anderes"} for k, v in self.vermerke().items()}
+        m.schreibe(self.z / "Umraeumen.json", fremd)
+        self.vorschau("Reisen", ("Haus", uid))
+        zweite = self.leg("Haus")
+        self.verloren("Reisen", "Haus", zweite)
+        self.assertEqual(len(self.vermerke()), 2)
+        self.nachholen("Haus", uid, "Reisen")
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertNotIn("verspätet ausgeführt", self.aus)
+        self.assertEqual({k: v for k, v in self.vermerke().items() if v["konto_hash"] == "anderes"}, fremd)
+
+    def test_offener_transfer_derselben_stelle_geht_vor(self):
+        """Release 16 kennt die Pause nicht und kann dieselbe Mail bewegen. Bricht das ab, schließt es zuerst klaeren ab."""
+        self.bereit()
+        uid = self.leg("INBOX")
+        self.verloren("Reisen", "INBOX", uid)
+        self.assertEqual(self.lauf("pruefen"), 0)
+        self.assertEqual(self.ziel((self.liste()[0], "Haus")), 0)
+        self.s.abbruch_bei = "move_vor"
+        with mock.patch.object(m, "_ohne_pausierte", lambda z, offen: offen):
+            self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 1)
+        offen = self.eintraege()
+        self.assertIn("transfer", next(iter(offen.values())))
+        self.nachholen("INBOX", uid, "Reisen")
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertNotIn("verspätet ausgeführt", self.aus)
+        self.assertEqual(self.eintraege(), offen)
+
+    def test_spaete_rueckholung_ohne_eintrag_im_verlauf(self):
+        """Fehlt der Eintrag inzwischen, gilt der Stand vom Versuch."""
+        roh, _ = self.spaet("zurueckholen")
+        m.schreibe(self.z / "Verlauf.json", {})
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertIn("verspätet ausgeführt", self.aus)
+        self.assertEqual([v["status"] for v in self.eintraege().values()], ["einsortiert"])
+        self.stimmig()
+
+    def test_pause_gilt_auch_fuer_eine_aeltere_freigabe(self):
+        self.bereit()
+        uid = self.leg("Haus")
+        roh = self.mails("Haus")[uid][0]
+        self.box("Buch", 63)
+        fid = self.vorschau("Reisen", ("Haus", self.s.neu("Haus", roh)))
+        self.verloren("Buch", "Haus", uid)
+        self.aus_fuehren(fid, 1, "Wieder möglich ab")
+        self.assertEqual(self.moves(), [])
+
+    def test_pause_gilt_fuer_verschieben_sortieren_und_zurueckholen_in_die_inbox(self):
+        """Die Entscheidung bleibt vorgemerkt. Kam der frühere Versuch doch an, gilt der, sonst läuft sie nach der Pause."""
+        for wie, befehl, ziel in (("aussortieren", "verschieben", "Gefiltert"), ("behalten", "sortieren", "Haus")):
+            for erst in (ziel, "Reisen"):
+                for spaet in (True, False):
+                    with self.subTest(befehl=befehl, erst=erst, spaet=spaet):
+                        self.bereit()
+                        uid = self.leg("INBOX")
+                        self.verloren(erst, "INBOX", uid)
+                        andere = self.leg("INBOX")
+                        self.assertEqual(self.lauf("pruefen"), 0)
+                        self.assertEqual([e["uid"] for e in self.liste()], [uid, andere])
+                        eintraege = [(e, ziel) if wie == "behalten" else (e,) for e in self.liste()]
+                        self.assertEqual(self.ziel(*eintraege, wie=wie, art="vorgang" if wie == "behalten" else "werbung"), 0, self.aus)
+                        self.assertEqual(self.lauf(befehl), 0)
+                        self.assertIn("Wieder möglich ab", self.aus)
+                        self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                        self.assertIn("Wieder möglich ab", self.aus)
+                        self.assertEqual(list(self.mails("INBOX")), [uid])
+                        if spaet:
+                            neu = self.nachholen("INBOX", uid, erst)
+                            self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                            v, = [v for v in self.eintraege().values() if v["status"] == "umgeraeumt"]
+                            self.assertEqual((v["ordner"], v["uid"], v["entscheidung"]), (erst, neu, wie))
+                        else:
+                            self.morgen()
+                            self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                            self.assertEqual(len(self.mails(ziel)), 2)
+                        self.assertEqual(self.mails("INBOX"), {})
+                        self.stimmig()
+        self.bereit()
+        uid = self.aussortiert()
+        self.verloren("Reisen", "Gefiltert", uid)
+        self.assertEqual(self.lauf("zurueckholen", "--uid", uid), 1)
+        self.assertIn("Wieder möglich ab", self.aus)
+        self.morgen()
+        self.zurueck("Gefiltert", uid, text="Ziel INBOX")
+
+    def test_zwei_abbrueche_dann_zurueck_behaelt_die_entscheidung(self):
+        """Erster MOVE verloren, nach der Pause ein zweiter ohne Antwort ausgeführt."""
+        for entschieden in (True, False):
+            for aktion in ("umraeumen", "zurueckholen"):
+                with self.subTest(entschieden=entschieden, aktion=aktion):
+                    self.bereit()
+                    uid = self.leg("INBOX")
+                    self.assertEqual(self.lauf("pruefen"), 0)
+                    if entschieden:
+                        self.assertEqual(self.ziel((self.liste()[0],)), 0)
+                    neu = self.um("Haus", ("INBOX", uid)) if aktion == "zurueckholen" else None
+                    for wo in ("move_vor", "move_nach"):
+                        if aktion == "umraeumen":
+                            fid = self.vorschau("Haus", ("INBOX", uid))
+                            self.s.abbruch_bei = wo
+                            self.aus_fuehren(fid, 1)
+                        else:
+                            self.zurueck_versuch("Haus", neu, wo)
+                        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                        self.assertEqual(len(self.vermerke()), int(wo == "move_vor"))
+                        self.stimmig()
+                        self.morgen()
+                    if aktion == "umraeumen":
+                        self.zurueck("Haus", max(self.mails("Haus")), text="„INBOX“")
+                    self.stimmig()
+                    self.assertEqual([(v["status"], v["entscheidung"]) for v in self.eintraege().values()], [("bleibt", "behalten")] * entschieden)
+                    self.assertEqual(self.lauf("pruefen"), 0)
+                    self.assertEqual(len(self.liste()), 1 - entschieden)
+
+    def behalten_und_umgeraeumt(self, entschieden=True):
+        """Eine Mail aus dem Posteingang, auf Wunsch „behalten“, jetzt in Haus. Liefert ihre UID dort."""
+        self.bereit()
+        uid = self.leg("INBOX")
+        self.assertEqual(self.lauf("pruefen"), 0)
+        if entschieden:
+            self.assertEqual(self.ziel((self.liste()[0],)), 0)
+        return self.um("Haus", ("INBOX", uid))
+
+    def zurueckgestellt(self, anzahl=1):
+        """pruefen bietet nur die fremde Mail an und nennt die zurückgestellte."""
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.aus.count("ZURÜCKGESTELLT"), anzahl, self.aus)
+        self.assertEqual(len(m.lade(self.z / "Pruefliste.json", {})["zurueckgestellt"]), anzahl)
+        return [e["uid"] for e in self.liste()]
+
+    def test_ungeklaerte_rueckkehr_gilt_nicht_als_neue_post(self):
+        """Eine schon entschiedene Mail wird nicht neu angeboten, solange ihre Rückkehr in den Posteingang offen ist."""
+        for entschieden in (True, False):
+            for fall in ("NO", "fehlt", "offen"):
+                with self.subTest(entschieden=entschieden, fall=fall):
+                    uid = self.behalten_und_umgeraeumt(entschieden)
+                    self.zurueck_versuch("Haus", uid, "move_nach" if fall == "offen" else "move_vor")
+                    fremd = self.leg("INBOX")
+                    echt, haus = m.imaplib.IMAP4.select, None
+                    if fall != "offen":
+                        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                        self.nachholen("Haus", uid, "INBOX")
+                    if fall == "fehlt":
+                        haus = self.s.ordner.pop("Haus")
+
+                    def select(c, name="INBOX", readonly=False):
+                        return ("NO", [b"zu"]) if fall == "NO" and str(name).strip('"') == "Haus" else echt(c, name, readonly)
+                    with mock.patch.object(m.imaplib.IMAP4, "select", select):
+                        for _ in range(2):
+                            self.assertEqual(self.zurueckgestellt(), [fremd])
+                    if haus:
+                        self.s.ordner["Haus"] = haus
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    self.stimmig()
+                    self.assertEqual([(v["status"], v["entscheidung"]) for v in self.eintraege().values()], [("bleibt", "behalten")] * entschieden)
+                    self.assertEqual(len(self.zurueckgestellt(0) and self.liste()), 2 - entschieden)
+
+    def test_zurueckstellen_endet_nach_der_pause_und_trifft_nur_neuere_mails(self):
+        uid = self.behalten_und_umgeraeumt()
+        frueher = self.s.neu("INBOX", self.mails("Haus")[uid][0])  # lag schon vor dem Versuch dort
+        self.zurueck_versuch("Haus", uid, "move_vor")
+        self.assertEqual(self.zurueckgestellt(), [])  # noch offen: jede gleiche Mail könnte es sein
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertEqual(self.zurueckgestellt(0), [frueher])
+        self.s.ordner["Weg"] = self.s.ordner.pop("Haus")
+        neu = self.s.neu("INBOX", self.s.ordner["Weg"]["mails"].pop(uid)[0])
+        self.assertEqual(self.zurueckgestellt(), [frueher])
+        self.morgen()
+        self.assertEqual(self.zurueckgestellt(0), [frueher, neu])
+
+    def fahne_und_rueckweg_ohne_antwort(self, uid, quelle="Haus", ziel="Reisen"):
+        """Während des MOVE markiert, der Server legt zurück, die Antwort darauf fehlt."""
+        self.s.kopiere_flags = True
+
+        def hook(b, rest, s, name, aktuell):
+            if rest.startswith("UID MOVE") and rest.endswith(f'"{ziel}"'):
+                aktuell["mails"][uid][1].add(r"\Flagged")
+            elif rest.startswith("UID MOVE"):
+                s.abbruch_bei = "move_nach"
+        fid = self.vorschau(ziel, (quelle, uid))
+        self.s.hook = hook
+        self.aus_fuehren(fid, 1)
+        self.s.hook = None
+
+    def wie_release_16_erledigt(self):
+        reg = self.eintraege()
+        for v in reg.values():
+            if "transfer" in v:
+                v["status"] = "uebersprungen"
+                for n in ("transfer", "ziel_stand_val", "ziel_stand_uid"):
+                    v.pop(n, None)
+        m.schreibe(self.z / "Verlauf.json", reg)
+
+    def test_zurueckgelegt_im_posteingang_gilt_nicht_als_neu(self):
+        for weg in ("offen", "Release 16"):
+            with self.subTest(weg):
+                self.bereit()
+                uid = self.leg("INBOX")
+                self.assertEqual(self.lauf("pruefen"), 0)
+                self.assertEqual(self.ziel((self.liste()[0],)), 0)
+                self.fahne_und_rueckweg_ohne_antwort(uid, "INBOX")
+                haus = None
+                if weg != "offen":
+                    self.wie_release_16_erledigt()
+                    haus = self.s.ordner.pop("Reisen")
+                self.assertEqual(self.zurueckgestellt(), [])
+                if haus:
+                    self.s.ordner["Reisen"] = haus
+                self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                self.assertEqual(self.zurueckgestellt(0), [])
+                self.stimmig()
+
+    def test_schon_vorhandene_gleiche_mail_ist_nie_die_zurueckgelegte(self):
+        for r16 in (True, False):
+            for kommt in ("Reisen", "zurueck", "nie"):
+                with self.subTest(r16=r16, kommt=kommt):
+                    uid = self.behalten_und_umgeraeumt()
+                    zwilling = self.s.neu("Haus", self.mails("Haus")[uid][0])
+                    if kommt == "zurueck":
+                        self.fahne_und_rueckweg_ohne_antwort(uid)
+                        ort, = set(self.mails("Haus")) - {zwilling}
+                    else:
+                        fid, ort = self.vorschau("Reisen", ("Haus", uid)), uid
+                        self.s.abbruch_bei = "move_vor"
+                        self.aus_fuehren(fid, 1)
+                    if r16:
+                        self.wie_release_16_erledigt()
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    if kommt == "Reisen":
+                        ort = self.nachholen("Haus", uid, "Reisen")
+                        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    v, = self.eintraege().values()
+                    self.assertEqual((v["ordner"], v["uid"]), ("Reisen" if kommt == "Reisen" else "Haus", ort))
+                    del self.mails("Haus")[zwilling]
+                    self.stimmig()
+
+    def test_neuere_entscheidung_an_der_stelle_gilt(self):
+        """Release 16 bietet die zurückgekehrte Mail als neu an. Wird sie dort entschieden, überschreibt klaeren das nicht."""
+        uid = self.behalten_und_umgeraeumt()
+        self.zurueck_versuch("Haus", uid, "move_nach")
+        with mock.patch.object(m, "_rueckkehr_ungeklaert", lambda *_: []):
+            self.assertEqual(self.lauf("pruefen"), 0)
+        self.assertEqual(self.ziel((self.liste()[0],), wie="aussortieren", art="werbung"), 0, self.aus)
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        v, = self.eintraege().values()
+        self.assertEqual((v["entscheidung"], v["status"]), ("aussortieren", "offen"))
+        self.assertTrue(any(k.startswith("Haus|") for k in v["fruehere_instanzen"]))
+        self.stimmig()
+
+    def test_vermerk_gilt_nicht_mehr_wenn_die_mail_anders_wegkam(self):
+        """Mit Release 16 einsortiert und von Hand verlegt, schon verbucht oder von Hand hin und her: Nichts wird umgebucht."""
+        for fall in ("sortieren", "verbucht", "von Hand"):
+            with self.subTest(fall):
+                self.bereit()
+                uid = self.leg("INBOX")
+                self.verloren("Reisen", "INBOX", uid)
+                vermerk = self.vermerke()
+                if fall != "von Hand":
+                    self.morgen()
+                if fall == "sortieren":
+                    self.assertEqual(self.lauf("pruefen"), 0)
+                    self.assertEqual(self.ziel((self.liste()[0], "Haus")), 0)
+                    self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+                    self.nachholen("Haus", max(self.mails("Haus")), "Reisen")
+                elif fall == "verbucht":  # Abbruch, bevor der Vermerk gelöscht war
+                    self.um("Reisen", ("INBOX", uid))
+                else:
+                    self.nachholen("INBOX", uid, "INBOX")
+                m.schreibe(self.z / "Umraeumen.json", vermerk)
+                vorher = self.eintraege()
+                self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                self.assertIn("Nichts zu klären", self.aus)
+                self.assertEqual(self.eintraege(), vorher)
+                self.assertEqual(self.vermerke(), vermerk if fall == "von Hand" else {})
+
+    def test_umraeumen_beendet_eine_verlorene_rueckholung_derselben_stelle(self):
+        """Die Mail hat den Zielordner verlassen. Legt sie jemand später in die INBOX, war das nicht die alte Rückholung."""
+        self.bereit()
+        uid = self.aussortiert()
+        self.zurueck_versuch("Gefiltert", uid, "move_vor")
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        neu = self.um("Reisen", ("Gefiltert", uid))
+        self.assertEqual(m.lade(self.z / "Freigaben.json", {}), {})
+        self.nachholen("Reisen", neu, "INBOX")
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertIn("Nichts zu klären", self.aus)
+
+    def test_nutzer_klaert_als_erledigt(self):
+        for eintrag in (True, False):
+            with self.subTest(eintrag=eintrag):
+                roh, *_, befehl = self.lage("umraeumen", eintrag)
+                vorher = self.eintraege()
+                self.s.abbruch_bei = "move_vor"
+                self.lauf(*befehl)
+                self.mails("Haus").clear()  # auf einem anderen Gerät endgültig gelöscht
+                self.assertEqual(self.lauf("klaeren"), 1)
+                k, = [k for k, v in self.eintraege().items() if "transfer" in v]
+                self.assertEqual(self.lauf("klaeren", "--vorgang", k, "--als", "angekommen"), 1)
+                self.assertEqual(self.lauf("klaeren", "--vorgang", k, "--als", "erledigt"), 0, self.aus)
+                self.assertEqual(self.eintraege(), vorher)
+                self.assertEqual(self.lauf("update-bereit"), 0)
+
+    def test_klaeren_nach_umbenanntem_ordner_glaubt_keinem_zwilling(self):
+        self.bereit()
+        nfc, nfd = (unicodedata.normalize(f, "Verträge") for f in ("NFC", "NFD"))
+        self.box(nfc, 90)
+        uid = self.leg("Haus")
+        fid = self.vorschau("Verträge", ("Haus", uid))
+        self.s.abbruch_bei = "move_nach"
+        self.aus_fuehren(fid, 1, "klaeren")
+        self.s.ordner["Weg"] = self.s.ordner.pop(m.utf7_schreiben(nfc).decode())
+        self.box(nfd, 90)
+        self.mails(nfd)[20] = copy.deepcopy(self.mails("Weg")[20])
+        self.assertEqual(self.lauf("klaeren"), 1)
+        self.assertIn("--als erledigt", self.aus)
+
+    def test_klaeren_glaubt_keinem_gleich_aussehenden_zielordner(self):
+        """Der Zielordner steht unter seinem eingestellten Namen in der Liste, auch wenn er auf dem Server jetzt anders heißt."""
+        nfc, nfd = (unicodedata.normalize(f, "Prüfen") for f in ("NFC", "NFD"))
+        self.bereit(mehr={"zielordner": "Prüfen"})
+        self.box(nfc, 90)
+        self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+        fid = self.vorschau("Prüfen", ("Haus", self.leg("Haus")))
+        self.s.abbruch_bei = "move_nach"
+        self.aus_fuehren(fid, 1, "klaeren")
+        self.s.ordner["Weg"] = self.s.ordner.pop(m.utf7_schreiben(nfc).decode())
+        self.box(nfd, 90)
+        self.mails(nfd)[20] = copy.deepcopy(self.mails("Weg")[20])
+        self.assertEqual(self.lauf("klaeren"), 1, self.aus)
+        self.assertIn("--als erledigt", self.aus)
+
+    def test_freigabe_ist_vor_dem_ersten_move_verbraucht(self):
+        self.bereit()
+        fid, gesehen = self.vorschau("Reisen", ("Haus", self.einsortiert())), []
+
+        def hook(b, rest, s, *_):
+            if rest.startswith("UID MOVE"):
+                gesehen.append((m.lade(self.z / "Freigaben.json", {}), [v for v in self.eintraege().values() if "transfer" in v]))
+        self.s.hook = hook
+        self.aus_fuehren(fid)
+        (freigaben, (journal,)), = gesehen
+        self.assertEqual(freigaben, {})
+        # Ohne eigene Entscheidung rührt auch Release 16 den Journaleintrag nicht an. Die frühere steckt darin.
+        self.assertNotIn("entscheidung", journal)
+        self.assertEqual(journal["umraeumen"]["alt"]["entscheidung"], "behalten")
+
+    def test_quellalarm_stoppt_den_lauf(self):
+        for aktion in ("umraeumen", "zurueckholen"):
+            with self.subTest(aktion):
+                self.bereit()
+                quelle, ziel = ("Haus", "Reisen") if aktion == "umraeumen" else ("Reisen", "Haus")
+                a = self.leg("Haus")
+                if aktion == "zurueckholen":
+                    a = self.um("Reisen", ("Haus", a))
+                b, fremd = self.leg(quelle), self.leg(quelle)
+                self.s.hook = lambda bef, rest, s, name, akt: akt["mails"].pop(fremd, None) if rest.startswith("UID MOVE") else None
+                if aktion == "umraeumen":
+                    self.aus_fuehren(self.vorschau(ziel, (quelle, a), (quelle, b)), 1, "ALARM")
+                    self.assertIn("1 Mail(s) nicht mehr bearbeitet", self.aus)
+                else:
+                    self.zurueck(quelle, a, code=1)
+                    self.assertIn("ALARM", self.aus)
+                self.s.hook = None
+                self.assertEqual((set(self.mails(quelle)), len(self.mails(ziel))), ({b}, 1))
+                self.stimmig()
+
+    # 10: Herkunft nicht mehr da
+    def test_herkunft_fehlt_ersetzt_oder_sieht_nur_gleich_aus(self):
+        nfc, nfd = (unicodedata.normalize(f, "Verträge") for f in ("NFC", "NFD"))
+        for fall in ("fehlt", "ersetzt", "zwilling"):
+            for wann in ("vor", "nach"):
+                with self.subTest(fall, wann=wann):
+                    self.bereit()
+                    self.box(nfc, 90)
+                    neu = self.um("Reisen", ("Verträge", self.leg(nfc)))
+                    if wann == "nach":
+                        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu), 0)
+                        mehr = ("--ausfuehren", "--freigabe", self.freigabe_id())
+                    else:
+                        mehr = ()
+                    if fall == "ersetzt":
+                        self.s.ordner[m.utf7_schreiben(nfc).decode()]["val"] = 91
+                    else:
+                        self.s.ordner.pop(m.utf7_schreiben(nfc).decode())
+                        if fall == "zwilling":
+                            self.box(nfd, 90)
+                    vorher = self.eintraege()
+                    self.s.befehle.clear()
+                    self.assertEqual(self.lauf("zurueckholen", "--ordner", "Reisen", "--uid", neu, *mehr), 1)
+                    self.assertIn("Mit umraeumen lässt sie sich", self.aus)
+                    self.assertEqual((self.moves(), self.eintraege()), ([], vorher))
+                    self.um("Haus", ("Reisen", neu))  # der genannte Ausweg
+
+    # 13: Frist
+    def test_frist_in_der_vorschau_und_beim_ausfuehren(self):
+        self.bereit()
+        posten = [("Haus", self.leg("Haus")) for _ in range(3)]
+        d = self.z.parent / "u.json"
+        d.write_text(json.dumps([{"ordner": o, "uid": u} for o, u in posten]), encoding="utf-8")
+        echt, uhr = m.monotonic, [0.0]
+        with mock.patch.object(m, "monotonic", lambda: echt() + uhr[0]):
+            self.s.hook = lambda b, rest, s, *_: uhr.__setitem__(0, uhr[0] + 5000) if rest.startswith(f"UID FETCH {posten[1][1]} ") else None
+            self.assertEqual(self.lauf("umraeumen", "--datei", d, "--ziel", "Reisen"), 1)
+            self.assertIn("keine Freigabe", self.aus)
+            self.assertEqual(m.lade(self.z / "Freigaben.json", {}), {})
+            self.s.hook = None
+            zeile = m._umraeum_zeile
+            with mock.patch.object(m, "_umraeum_zeile", lambda *a: (zeile(*a), uhr.__setitem__(0, uhr[0] + 500))):  # nach der letzten Mail
+                self.assertEqual(self.lauf("umraeumen", "--datei", d, "--ziel", "Reisen"), 1)
+                self.assertIn("keine Freigabe", self.aus)
+            fid = self.vorschau("Reisen", *posten)
+            self.s.hook = lambda b, rest, s, *_: uhr.__setitem__(0, uhr[0] + 1500) if rest.startswith("UID MOVE") else None
+            self.aus_fuehren(fid, 0, "Gesamtfrist erreicht.")
+            self.assertIn("2 Mail(s) nicht mehr bearbeitet", self.aus)
+        self.assertEqual((len(self.mails("Haus")), len(self.mails("Reisen"))), (2, 1))
+        self.stimmig()
+        rest = [("Haus", u) for u in self.mails("Haus")]
+        fid = self.vorschau("Reisen", *rest)
+        with mock.patch.object(m, "monotonic", lambda: echt() + uhr[0]):  # mitten im Lesen der ersten Mail
+            self.s.hook = lambda b, rest, s, *_: uhr.__setitem__(0, uhr[0] + 1500) if rest.startswith("UID FETCH") else None
+            self.aus_fuehren(fid, 0, "2 Mail(s) nicht mehr bearbeitet")
+        self.assertEqual(self.moves(), [])
+
+    def test_abgeschlossene_rettung_bleibt_abgeschlossen(self):
+        """Die Freigabe einer erfolgten Rückholung blieb stehen. Umräumen darf sie nicht wieder als ungeklärt erscheinen lassen."""
+        self.bereit()
+        uid = self.aussortiert()
+        with mock.patch.object(m, "_verbrauche_freigabe", side_effect=OSError(errno.ENOSPC, "voll")):
+            self.zurueck("Gefiltert", uid, code=1)
+        uid, = self.mails("INBOX")
+        fid = self.vorschau("Reisen", ("INBOX", uid))
+        self.assertEqual(list(m.lade(self.z / "Freigaben.json", {})), [fid])
+        self.aus_fuehren(fid)
+        self.stimmig()
 
 
 class TestFehlerfall(MailTestBasis):
