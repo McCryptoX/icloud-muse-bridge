@@ -6725,7 +6725,7 @@ class TestAnker(MailTestBasis):
         alt = self.z / "MoveNachweis.alt.json"
         vorher = (self.z / "Freigaben.json").read_bytes()
         for inhalt in ("nicht lesbar", "[]", '{"sha256": 5}'):
-            alt.write_text(inhalt)
+            alt.write_text(inhalt, encoding="utf-8")
             self.s.befehle.clear()
             self.assertEqual(self.lauf("anker-erneuern"), 1)
             self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", self.freigabe_von(vorher)), 1)
