@@ -29,6 +29,8 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   retten --uid N [--ausfuehren --freigabe ID]        eine Mail aus "Junk" in die INBOX retten
   abmelden --ordner O --uid N [--ausfuehren --freigabe ID]  One-Click-Abmeldung (RFC 8058); nur auf ausdrücklichen Zuruf
   abmeldung-eintragen --datei D  Abmeldung eintragen, die im Browser oder durch den Nutzer erfolgt ist
+  klaeren --anker                Testmail und MOVE-Nachweis lesend in allen Ordnern prüfen, nennt den nächsten Handgriff
+  anker-erneuern [--ausfuehren --freigabe ID]   MOVE-Nachweis wiederherstellen, bewegt höchstens die Testmail
   klaeren [--vorgang ID --als E] abgebrochene Bewegungen nur lesend prüfen und abschließen, bewegt nichts
   freigabe-verwerfen --freigabe ID   ungenutzte Freigabe aus einem Probelauf verwerfen
   abmeldungen [--frist 14]       prüfen, ob trotz Abmeldung Werbung kommt -> zustand/Abmeldebericht.md/.json
@@ -55,8 +57,25 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-30.30"
-AENDERUNGEN = """2026-12-30.30
+VERSION = "2026-12-31.31"
+AENDERUNGEN = """2026-12-31.31
+  Neuer Befehl klaeren --anker: sucht die Testmail des MOVE-Nachweises lesend in allen Ordnern, nennt genau einen
+  Zustand, alle Fundorte und den nächsten Handgriff. Neuer Befehl anker-erneuern: stellt den Nachweis nach Vorschau und
+  Freigabe wieder her, mit dem kleinsten nötigen Eingriff. Er bewegt höchstens die Testmail und löscht nichts.
+  Nur dieser Befehl zählt Testmails im Papierkorb nicht mit. move-test bleibt so streng wie bisher.
+  verbindung zeigt den Stand des Ankers als erste Zeile. Fehlt nur die Testmail, läuft das Verschieben mit Warnung weiter.
+  Ordner werden bei lesen, suchen, korrigieren, anhaenge, abmelden und zurueckholen auch dann gefunden, wenn der Server
+  Umlaute anders speichert. Passt ein Name auf mehrere Ordner, stoppt jeder dieser Befehle, verbindung nennt sie vorab.
+  Dazu zählt auch ein Ordner mit / im Namen neben einem gleich lautenden Unterordner. Im Verlauf steht immer der Name,
+  den der Server benutzt. Entscheidungen gelten so auch nach einem Wechsel des Zielordners nur für denselben Ordner.
+  Bestätigte Ziel- und Themenordner gehören jetzt auch zum Namen auf dem Server. Nimmt ein gleich aussehender Ordner
+  ihren Platz ein, stoppen verschieben und sortieren bis zur neuen Bestätigung.
+  Eine vorgemerkte Mail in einem früheren Spamordner hält weder den Lauf noch den Wechsel des Zielordners auf.
+  zielordner --umziehen meldet die Testmail nur noch als vorhanden, wenn sie wirklich an ihrer Stelle liegt. Fehlt sie,
+  endet der Befehl jetzt mit Exit 1. Den Zielordner bestätigt er trotzdem.
+  verbindung warnt, wenn der Zielordner ersetzt und noch nicht bestätigt wurde.
+  Nach einer abgebrochenen Abmeldung nennen abmelden und klaeren den passenden Befehl samt Freigabe-ID.
+2026-12-30.30
   sortieren legt fehlende Unterordner aus themenordner beim ersten Gebrauch selbst an, samt Oberordnern und vor der
   ersten Bewegung. Fehlt ein schon benutzter Ordner, auch als Oberordner, stoppt der Lauf weiter, ohne etwas
   anzulegen. Neuer Befehl themenordner --aufnehmen: ergänzt genau einen Ordner in der Liste, wenn der Nutzer es mit
@@ -1072,6 +1091,8 @@ def verlauf_altbestand_hashes(verlauf):
 
 
 def verlauf_nach_instanz_oder_hash(verlauf, ordner, val, uid, h, allow_legacy_hash=True):
+    """Eintrag genau dieser Mail. ordner ist immer der Name auf dem Server (_servername), nie der aus den Einstellungen:
+    Zwei Ordner können gleich aussehen, der Servername gehört nur einem."""
     iid = instanz_id(ordner, val, uid, h)
     if iid in verlauf:
         return iid, verlauf[iid]
@@ -1409,16 +1430,34 @@ def verbinde(zustand, *, frist=None):
 
 def _bindung(c, ordner):
     """Nachweis an Konto, Server und den Ordner mit der Testmail binden."""
-    return sha(json.dumps([KONTO.casefold(), c.host, c.port, c.move_testmodus,
-                           "INBOX", ordner], ensure_ascii=True).encode())
+    return _bindungswert(c.host, c.port, c.move_testmodus, ordner)
+
+
+def _bindungswert(host, port, testmodus, ordner):
+    return sha(json.dumps([KONTO.casefold(), host, port, testmodus, "INBOX", ordner], ensure_ascii=True).encode())
+
+
+def _nachweis_ordner(z):
+    """Ordner, an den der Nachweis gebunden ist, ohne Anmeldung. Bricht eine Erneuerung ab, bevor die Einstellung
+    testordner entfernt ist, gilt der neue Nachweis schon dem Zielordner."""
+    test = os.environ.get("ICLOUD_MAIL_TESTSERVER")
+    host, port = test.split(":") if test else (HOST, PORT)
+    gebunden = lade(z / "MoveNachweis.json", {}).get("bindung")
+    return ZIEL if gebunden == _bindungswert(host, int(port), bool(test), ZIEL) else testordner()
+
+
+# In diesen Phasen kann ein Schreibbefehl des Tests schon beim Server angekommen sein. vor_hinweg stammt von alten Versionen.
+_ANKER_OFFEN = ("vor_append", "append_bestaetigt", "vor_hinweg", "hinweg_gestartet", "vor_rueckweg")
 
 
 def _uid_zahl(n):
     return type(n) is int and 0 < n <= 0xffffffff
 
 
-def _move_protokoll(c, *, fortsetzen=False, umzug=False):
-    """Offene Nachweise sind nur zur gezielten Prüfung vor dem ersten MOVE lesbar."""
+def _move_protokoll(c, *, fortsetzen=False, umzug=False, abgebrochen=False):
+    """Offene Nachweise sind nur zur gezielten Prüfung vor dem ersten MOVE lesbar.
+
+    abgebrochen: Die Anker-Diagnose liest auch einen mitten im Test abgebrochenen Nachweis."""
     z = getattr(c, "move_zustand", None)
     if z is None:
         return None
@@ -1443,12 +1482,20 @@ def _move_protokoll(c, *, fortsetzen=False, umzug=False):
         if u is not None and not umzug:
             raise Stopp("Umzug der Testmail nicht abgeschlossen. Nur mit zielordner --umziehen "
                         "weiter (prüft zuerst lesend, wo die Testmail liegt).")
-        if (not isinstance(d, dict) or type(d.get("format")) is not int or d["format"] != 1
-                or (d.get("bindung") != c.move_bindung
-                    and not (u is not None and u.get("neue_bindung") == c.move_bindung))
+        gebunden = isinstance(d, dict) and (
+            d.get("bindung") == c.move_bindung or (u is not None and u.get("neue_bindung") == c.move_bindung)
+            or (abgebrochen and d.get("phase") in _ANKER_OFFEN and d.get("bindung") == _bindung(c, ZIEL)))
+        if abgebrochen and isinstance(d, dict) and re.fullmatch(r"[a-f0-9]{64}", str(d.get("bindung", ""))) and not gebunden:
+            raise Stopp("Der MOVE-Nachweis gehört zu einem anderen Konto oder Zielordner als eingestellt. Nichts geändert. "
+                        "Der Nutzer stellt das Konto oder den früheren Zielordner wieder ein, dann klaeren --anker wiederholen.")
+        if (not isinstance(d, dict) or type(d.get("format")) is not int or d["format"] != 1 or not gebunden
                 or not re.fullmatch(r"[a-f0-9]{64}", d.get("sha256", ""))
-                or not all(_uid_zahl(d.get(k)) for k in ("inbox_val", "ziel_val", "append_uid"))):
+                or not all(_uid_zahl(d.get(k)) for k in ("inbox_val", "ziel_val"))
+                or not (_uid_zahl(d.get("append_uid")) or (abgebrochen and d.get("phase") == "vor_append"))):
             raise ValueError
+        if (abgebrochen and d.get("phase") in _ANKER_OFFEN
+                and re.fullmatch(r"[a-f0-9]{64}", d.get("server_sha256", d["sha256"]))):
+            return d
         if d.get("phase") in ("vor_hinweg", "append_bestaetigt"):
             if (set(d) != {"format", "phase", "bindung", "zeit_utc", "sha256", "ziel_val",
                            "inbox_val", "append_uid"}
@@ -1457,7 +1504,8 @@ def _move_protokoll(c, *, fortsetzen=False, umzug=False):
                 raise ValueError
             if fortsetzen:
                 return d
-            raise Stopp("Offener MOVE-Test. Nur mit move-test --fortsetzen lesend prüfen.")
+            raise Stopp("Offener MOVE-Test. Nur mit move-test --fortsetzen lesend prüfen. Lehnt der ab: Weiter mit "
+                        "klaeren --anker (liest nur).")
         if (d.get("phase") == "bestaetigt"
                 and re.fullmatch(r"[a-f0-9]{64}", d.get("server_sha256", d["sha256"]))
                 and all(_uid_zahl(d.get(k)) for k in ("inbox_uid", "ziel_uid"))
@@ -1471,7 +1519,8 @@ def _move_protokoll(c, *, fortsetzen=False, umzug=False):
             return d
     except (OSError, ValueError, TypeError, RecursionError):
         pass
-    raise Stopp("MOVE-Test ungeklärt oder Nachweis ungültig. Beide Ordner und MoveNachweis.json prüfen. Nicht wiederholen.")
+    raise Stopp("MOVE-Test ungeklärt oder Nachweis ungültig. Beide Ordner und MoveNachweis.json prüfen. Nicht wiederholen."
+                + ("" if abgebrochen else " Weiter mit klaeren --anker (liest nur)."))
 
 
 def hat_move(c):
@@ -1484,7 +1533,8 @@ def hat_move(c):
     o = ordnerliste(c)
     _testordner(o)
     if oeffne(c, o, "INBOX") != d["inbox_val"]:
-        raise Stopp("UIDVALIDITY seit dem MOVE-Test geändert. Nachweis und Ordner manuell prüfen.")
+        raise Stopp("UIDVALIDITY des Posteingangs seit dem MOVE-Test geändert. Nichts verschoben. "
+                    "Mit klaeren --anker prüfen.")
     if oeffne(c, o, testordner()) != _standort(d)["ordner_val"]:
         raise Stopp(f"UIDVALIDITY seit dem MOVE-Test geändert. „{testordner()}“ wurde ersetzt. Die Testmail mit "
                     "zielordner --umziehen suchen lassen.")
@@ -1504,11 +1554,16 @@ def _testordner(o):
         raise Stopp(f"Ordner „{t}“ mit der Testmail fehlt. Wurde er umbenannt oder gelöscht? Nichts verschoben. "
                     "Ordner wiederherstellen oder umbenennen rückgängig machen. Soll es ein anderer Ordner werden, "
                     "ihn als zielordner einstellen und die Testmail mit zielordner --umziehen suchen lassen.")
+    _pruefe_testpaar(o, t)
+
+
+def _pruefe_testpaar(o, t):
     if "INBOX" not in o or b"\\noselect" in o["INBOX"][1]:
         raise Stopp("MOVE-Test erfordert einen vorhandenen Posteingang und Testordner.")
-    if (t.casefold() == "inbox" or o["INBOX"][0] == o[t][0]
+    if (t.casefold() == "inbox" or (t in o and o["INBOX"][0] == o[t][0])
             or o["INBOX"][1] & {b"\\junk", b"\\trash", b"\\sent", b"\\drafts"}):
-        raise Stopp("Testordner nicht eindeutig.")
+        raise Stopp("Testordner nicht eindeutig. Der Server führt den Posteingang als Systemordner oder unter demselben "
+                    "Namen wie den Testordner. Nichts geändert. Dem Nutzer melden.")
 
 
 def _testmail(kennung, datum):
@@ -1517,6 +1572,25 @@ def _testmail(kennung, datum):
             f"Message-ID: <{kennung}@example.invalid>\r\n"
             f"Subject: Muse MOVE test {kennung}\r\n"
             "Auto-Submitted: auto-generated\r\n\r\nIMAP MOVE test.\r\n").encode("ascii")
+
+
+_TESTMAIL_KOPF = re.compile(rb"\r\nDate: ([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d \+0000)"
+                            rb"\r\nMessage-ID: <([a-f0-9]{48})@example\.invalid>\r\n")
+
+
+def _testmail_vorlage(roh):
+    """Vorlage, wenn roh Byte für Byte eine von diesem Programm angelegte Testmail ist, gleich aus welchem Test."""
+    t = _TESTMAIL_KOPF.search(roh)
+    if not t:
+        return None
+    datum = t[1].decode("ascii")
+    try:  # Nur ein Datum, das dieses Programm so schreiben würde.
+        if email.utils.format_datetime(email.utils.parsedate_to_datetime(datum)) != datum:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    vorlage = _testmail(t[2].decode("ascii"), datum)
+    return vorlage if roh in (vorlage, vorlage + b"\r\n") else None
 
 
 def _teststand(c, hd):
@@ -1553,8 +1627,7 @@ def _test_append_pruefen(c, o, d, *, fortsetzen):
     stand = _teststand(c, hd)
     roh = hd["roh"]
     # Auch beim Altstand muss die gesamte synthetische Vorlage zum gesendeten Hash passen.
-    treffer = re.search(rb"\r\nDate: ([A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d \+0000)"
-                        rb"\r\nMessage-ID: <([a-f0-9]{48})@example\.invalid>\r\n", roh)
+    treffer = _TESTMAIL_KOPF.search(roh)
     if not treffer:
         raise Stopp("An der APPEND-UID liegt keine passende Testmail.")
     kennung = treffer[2].decode("ascii")
@@ -1564,7 +1637,8 @@ def _test_append_pruefen(c, o, d, *, fortsetzen):
     # In 17.1 blieb diese Phase auch bei unklarem MOVE bestehen. Nur mit dem
     # Extra-CRLF musste die alte Hash-Prüfung bereits vor dem ersten MOVE stoppen.
     if d["phase"] == "vor_hinweg" and roh == vorlage:
-        raise Stopp("Altstand ohne CRLF-Abweichung. Früherer MOVE nicht auszuschließen.")
+        raise Stopp("Altstand ohne CRLF-Abweichung. Früherer MOVE nicht auszuschließen. Nichts geändert. Weiter mit "
+                    "klaeren --anker.")
     if fortsetzen:
         message_id = b"<" + treffer[2] + b"@example.invalid>"
         for name, val, erwartet in ((testordner(), d["ziel_val"], [d["append_uid"]]), ("INBOX", d["inbox_val"], [])):
@@ -1651,17 +1725,20 @@ def _testmail_bestand(c):
     return liste
 
 
-def _keine_fruehere_testmail(c, o):
-    """Vor jedem APPEND lesend in allen Ordnern suchen. Der lokale Nachweis allein genügt nicht."""
+def _keine_fruehere_testmail(c, o, ausser=frozenset()):
+    """Vor jedem APPEND lesend in allen Ordnern suchen. Der lokale Nachweis allein genügt nicht.
+
+    ausser: Ordner, deren Kopien nicht zählen. Nur anker-erneuern nimmt so den Papierkorb aus. Wandert eine
+    Testmail von dort zurück, ändert sich der Bestand eines geprüften Ordners, und es gibt kein APPEND."""
     bestand = {}
     for name in sorted(o, key=str.casefold):
-        if o[name][1] & {b"\\noselect", b"\\nonexistent"}:
+        if name in ausser or o[name][1] & {b"\\noselect", b"\\nonexistent"}:
             continue
         val = oeffne(c, o, name)
         for feld, wert in _TESTMAIL_MERKMALE:
             if _uid_suche(c, "Suche nach früherer Testmail", feld, zitat(wert)):
                 raise Stopp(f"Frühere Testmail in „{name}“ gefunden. Keine zweite Testmail. "
-                            "Nur mit dem ursprünglichen Nachweis und move-test --fortsetzen weiter.")
+                            "Nur mit dem ursprünglichen Nachweis und move-test --fortsetzen weiter. Fehlt er: klaeren --anker.")
         liste = _testmail_bestand(c)
         _testmail_kopfkontrolle(c, name, liste)
         bestand[name] = (val, sha(str(liste).encode()))
@@ -1710,11 +1787,12 @@ def _suchsperre_selbstpruefung(c, o, d):
             f"die Testmail an UID {d['append_uid']}.{zusatz}")
 
 
-def _test_anlegen(c, o, iv, zv, pfad):
+def _test_anlegen(c, o, iv, zv, pfad, gespeichert=lambda: None):
     daten = _testmail(secrets.token_hex(24), email.utils.format_datetime(dt.datetime.now(dt.timezone.utc)))
     d = {"format": 1, "bindung": c.move_bindung, "zeit_utc": jetzt(),
          "sha256": sha(daten), "ziel_val": zv, "inbox_val": iv, "phase": "vor_append"}
     schreibe(pfad, d)
+    gespeichert()
     c.response("APPENDUID")
     ok(c.append(zitat(o[testordner()][0]), r"(\Seen)", None, daten), "APPEND der Testmail")
     au = _uid_antwort(c, "APPENDUID", 2)
@@ -1725,15 +1803,98 @@ def _test_anlegen(c, o, iv, zv, pfad):
     return d
 
 
-def _nachweis_ablegen(z, pfad, d):
-    """Alten Nachweis aufheben, bevor ein neuer entsteht. Nach einem Abbruch denselben Befehl wiederholen."""
-    if d is not None:
+def _sicherung_lesen(z):
+    """MoveNachweis.alt.json oder None, wenn es sie nicht gibt."""
+    try:
+        alt = lade(z / "MoveNachweis.alt.json", {})
+    except Stopp:
+        alt = {"sha256": ""}
+    if alt and not re.fullmatch(r"[a-f0-9]{64}", str(alt.get("sha256", ""))):
+        raise Stopp("MoveNachweis.alt.json, die Sicherung des früheren MOVE-Nachweises, ist nicht lesbar. Nichts geändert. Dem "
+                    "Nutzer melden. Nach seinem Ja die Datei aus zustand/ an einen anderen Ort legen, nicht löschen, und den "
+                    "Befehl wiederholen.")
+    return alt or None
+
+
+def _nachweis_sichern(z, d):
+    """Alten Nachweis als Kopie aufheben. Ein abgebrochener Test oder Umzug verdrängt dort nie den letzten abgeschlossenen."""
+    def fertig(n):
+        return n is not None and n.get("phase") == "bestaetigt" and n.get("umzug") is None
+
+    if d is not None and (fertig(d) or not fertig(_sicherung_lesen(z))):
         schreibe(z / "MoveNachweis.alt.json", d)
-        pfad.unlink()
+
+
+def _testordner_vergessen(z):
+    """Erst wenn der neue Nachweis für den Zielordner gespeichert ist. So gibt es nie einen Stand ohne Nachweis."""
     pfad_e, datei = _einstellungen_datei(z)
     if "testordner" in datei:
         del datei["testordner"]
         schreibe(pfad_e, datei)
+
+
+def _append_nie_gesendet(c, d):
+    """Neuer Nachweis, aber die Einstellung testordner steht noch da: Sie fällt immer vor dem APPEND weg.
+
+    Der Abbruch lag also davor, es ist keine Testmail unterwegs."""
+    return d["phase"] == "vor_append" and d["bindung"] != c.move_bindung
+
+
+def _bewegung_offen(z):
+    return any(v.get("status") in ("in_arbeit", "unklar") or v.get("transfer") is not None
+               for v in (*lade(z / "Verlauf.json", {}).values(), *_freigaben(z).values()))
+
+
+def _bewegung_ungeklaert(z):
+    """Nur Bewegungen, die klaeren abschließen kann. Eine ungeklärte Abmeldung hat mit dem Anker nichts zu tun."""
+    return _offene_mailfreigabe(z) or any(v.get("transfer") is not None or v.get("status") == "in_arbeit"
+                                          for v in lade(z / "Verlauf.json", {}).values())
+
+
+def _neue_testmail(c, o, z, pfad, iv, zv, vorher=None, ausser=frozenset()):
+    """Erst suchen, dann genau ein APPEND in den Testordner.
+
+    vorher: Der Test ersetzt einen früheren. Es läuft nach der Suche und sichert den alten Nachweis."""
+    # Auch verschiedene --zustand-Pfade derselben Installation serialisieren.
+    with open(__file__, "rb") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stopp("Andere MOVE-Probe läuft. Kein APPEND.") from None
+        _keine_fruehere_testmail(c, o, ausser)
+        if status_uidvalidity(c, o, testordner()) != zv:
+            raise Stopp("Testordner ersetzt. Kein APPEND.")
+        if vorher is None:
+            return _test_anlegen(c, o, iv, zv, pfad)
+        vorher()
+        return _test_anlegen(c, o, iv, zv, pfad, lambda: _testordner_vergessen(z))
+
+
+def _probe_ausfuehren(c, o, pfad, d, digest, stand):
+    """Testmail in die INBOX und zurück. Schreibt jede Phase vor dem nächsten Schritt in den Nachweis."""
+    uid, iv, zv = d["append_uid"], d["inbox_val"], d["ziel_val"]
+    # Beide Quellen vor dem Hinweg prüfen, damit die Probe nicht in der INBOX strandet.
+    for name in (testordner(), "INBOX"):
+        oeffne(c, o, name)
+        sicher, grund = _pruefe_keine_deleted(c, name)
+        if not sicher:
+            raise Stopp(grund)
+
+    def hinweg_beginnen():
+        # Vor dem Senden dauerhaft sperren. Ein unklarer MOVE darf nie wiederholt werden.
+        d.update(phase="hinweg_gestartet", server_sha256=digest)
+        schreibe(pfad, d)
+
+    hin, angekommen = _test_schritt(c, o, testordner(), "INBOX", uid, zv, iv, digest,
+                                    stand=stand, vor_move=hinweg_beginnen)
+    d.update(phase="vor_rueckweg", hin=hin, inbox_uid=hin[2])
+    schreibe(pfad, d)
+    rueck, _ = _test_schritt(c, o, "INBOX", testordner(), hin[2], iv, zv, digest, stand=angekommen)
+    if rueck[2] <= uid:
+        raise Stopp("Ziel-UID nach Rückweg unplausibel. Testmail prüfen.")
+    d.update(phase="bestaetigt", zurueck=rueck, ziel_uid=rueck[2])
+    schreibe(pfad, d)
+    print(f"MOVE bestätigt. Beide COPYUIDs und Inhalte geprüft. Die Testmail bleibt in „{testordner()}“.")
 
 
 def cmd_move_test(a, z):
@@ -1747,19 +1908,24 @@ def cmd_move_test(a, z):
               f"UID MOVE nach INBOX und zurück. Sie bleibt in „{t}“. Keine Löschung.")
         return
     with sperre(z):
-        if any(v.get("status") in ("in_arbeit", "unklar") or v.get("transfer") is not None
-               for v in (*lade(z / "Verlauf.json", {}).values(), *_freigaben(z).values())):
+        if _bewegung_offen(z):
             raise Stopp("Offener Transfer oder laufende Freigabe. MOVE-Test gesperrt.")
         pfad = z / "MoveNachweis.json"
         with sitzung(z, frist=False) as c:
             if not c.move_endpoint_ok:
                 raise Stopp("Unerwarteter Server. Keine Testmail erstellt.")
-            d = _move_protokoll(c, fortsetzen=a.fortsetzen)
+            try:
+                d, neu_beginnen = _move_protokoll(c, fortsetzen=a.fortsetzen), False
+            except Stopp:
+                d = _move_protokoll(c, abgebrochen=True) if a.ersetzen else None
+                if d is None or not _append_nie_gesendet(c, d):
+                    raise
+                neu_beginnen = True
             if a.ersetzen:
                 o = ordnerliste(c)
-                if d is not None and not _testordner_verloren(c, o, d):
+                if d is not None and not neu_beginnen and not _testordner_verloren(c, o, d):
                     raise Stopp("Der MOVE-Nachweis und sein Ordner sind noch da. Kein neuer Test. "
-                                "Die Testmail nimmt zielordner --umziehen mit.")
+                                "Die Testmail nimmt zielordner --umziehen mit. Fehlt sie, klaeren --anker.")
                 if ZIEL not in o:
                     raise Stopp(f"Zielordner „{ZIEL}“ fehlt. Erst zielordner --anlegen. Keine Testmail erstellt.")
                 TESTORDNER = None  # Getestet wird im Zielordner. Gespeichert wird das erst nach der Suche.
@@ -1775,18 +1941,9 @@ def cmd_move_test(a, z):
                 if d is None or (iv, zv) != (d["inbox_val"], d["ziel_val"]):
                     raise Stopp("Nachweis fehlt oder UIDVALIDITY geändert. Keine Wiederaufnahme.")
             else:
-                # Auch verschiedene --zustand-Pfade derselben Installation serialisieren.
-                with open(__file__, "rb") as probe:
-                    try:
-                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        raise Stopp("Andere MOVE-Probe läuft. Kein APPEND.") from None
-                    _keine_fruehere_testmail(c, o)
-                    if status_uidvalidity(c, o, testordner()) != zv:
-                        raise Stopp("Testordner ersetzt. Kein APPEND.")
-                    if a.ersetzen:
-                        _nachweis_ablegen(z, pfad, d)
-                    d = _test_anlegen(c, o, iv, zv, pfad)
+                alt = d
+                d = _neue_testmail(c, o, z, pfad, iv, zv,
+                                   (lambda: _nachweis_sichern(z, alt)) if a.ersetzen else None)
             digest, stand = _test_append_pruefen(c, o, d, fortsetzen=a.fortsetzen)
             if a.fortsetzen:
                 print(_suchsperre_selbstpruefung(c, o, d))
@@ -1796,28 +1953,7 @@ def cmd_move_test(a, z):
                 print("Wiederaufnahme geprüft. Testmail eindeutig, kein APPEND, kein MOVE. Nachweis unverändert.")
                 return
 
-            # Beide Quellen vor dem Hinweg prüfen, damit die Probe nicht in der INBOX strandet.
-            for name in (testordner(), "INBOX"):
-                oeffne(c, o, name)
-                sicher, grund = _pruefe_keine_deleted(c, name)
-                if not sicher:
-                    raise Stopp(grund)
-
-            def hinweg_beginnen():
-                # Vor dem Senden dauerhaft sperren. Ein unklarer MOVE darf nie wiederholt werden.
-                d.update(phase="hinweg_gestartet", server_sha256=digest)
-                schreibe(pfad, d)
-
-            hin, angekommen = _test_schritt(c, o, testordner(), "INBOX", uid, zv, iv, digest,
-                                            stand=stand, vor_move=hinweg_beginnen)
-            d.update(phase="vor_rueckweg", hin=hin, inbox_uid=hin[2])
-            schreibe(pfad, d)
-            rueck, _ = _test_schritt(c, o, "INBOX", testordner(), hin[2], iv, zv, digest, stand=angekommen)
-            if rueck[2] <= uid:
-                raise Stopp("Ziel-UID nach Rückweg unplausibel. Testmail prüfen.")
-            d.update(phase="bestaetigt", zurueck=rueck, ziel_uid=rueck[2])
-            schreibe(pfad, d)
-            print(f"MOVE bestätigt. Beide COPYUIDs und Inhalte geprüft. Die Testmail bleibt in „{testordner()}“.")
+            _probe_ausfuehren(c, o, pfad, d, digest, stand)
 
 
 @contextlib.contextmanager
@@ -1889,6 +2025,11 @@ class Ordnerliste(dict):
         super().__init__()
         self.trenner = set()  # alle gemeldeten Trennzeichen, ohne NIL
         self.teile = {}       # lesbarer Name -> Ordnernamen je Ebene
+        self.leitung = {}     # lesbarer Name -> dieselben Ebenen, wie der Server sie schreibt
+
+    def umbenennen(self, alt, neu):
+        for d in (self, self.teile, self.leitung):
+            d[neu] = d.pop(alt)
 
 
 def _trennzeichen(feld):
@@ -1897,7 +2038,7 @@ def _trennzeichen(feld):
     return zeichen if len(zeichen) == 1 and 0x20 <= zeichen[0] <= 0x7e else None
 
 
-def _namensteile(roh, trenner):
+def _ebenen(roh, trenner):
     """Ebenen eines Ordners. Getrennt wird auf der Leitung: Ein kodiertes Trennzeichen gehört zum Namen."""
     teile = [b""]
     for stueck in re.findall(rb"&[^-]*-|[\s\S]", roh):
@@ -1905,7 +2046,7 @@ def _namensteile(roh, trenner):
             teile.append(b"")
         else:
             teile[-1] += stueck
-    return tuple(unicodedata.normalize("NFC", utf7_lesen(t)) for t in teile)
+    return tuple(teile)
 
 
 def _sauber_kodiert(roh):
@@ -1931,19 +2072,33 @@ def ordnerliste(c):
                 roh = re.sub(rb"\\(.)", rb"\1", roh[1:-1])
         if not m:
             raise Stopp("Ordnerliste nicht lesbar.")
-        if utf7_lesen(roh) in erg:
-            raise Stopp("Mehrdeutige Ordnerliste.")
-        name, trenner = utf7_lesen(roh), _trennzeichen(m[2])
+        trenner = _trennzeichen(m[2])
+        try:
+            name, ebenen = utf7_lesen(roh), _ebenen(roh, trenner)
+            teile = tuple(unicodedata.normalize("NFC", utf7_lesen(t)) for t in ebenen)
+        except ValueError:
+            raise Stopp(f"Der Name eines Ordners ist fehlerhaft kodiert ({ascii(roh)[2:-1]}). Nichts geändert. Der Nutzer "
+                        "benennt ihn in Mail um.") from None
+        if name in erg:
+            raise Stopp(f"Mehrdeutige Ordnerliste. Zwei Ordner werden beide als „{name}“ angezeigt, einer ist fehlerhaft "
+                        "kodiert. Nichts geändert. Der Nutzer benennt einen davon in Mail um.")
         erg[name] = (roh, set(m[1].lower().split()))
-        erg.teile[name] = _namensteile(roh, trenner)
+        erg.teile[name], erg.leitung[name] = teile, ebenen
         if trenner:
             erg.trenner.add(trenner.decode("ascii"))
     # Umlaute können auf dem Server zerlegt sein. Der eingestellte Name findet den Ordner trotzdem.
+    # Der Spamordner behält seinen Servernamen. Er ist Quelle, seine Mails stehen so in Prüfliste und Verlauf.
     for name in {ZIEL, testordner(), *FRUEHERE_ZIEL} - set(erg):
-        treffer = [n for n in erg if unicodedata.normalize("NFC", n) == name and _sauber_kodiert(erg[n][0])]
+        treffer = [n for n in erg if unicodedata.normalize("NFC", n) == name and _sauber_kodiert(erg[n][0])
+                   and b"\\junk" not in erg[n][1]]
         if len(treffer) == 1:
-            erg[name], erg.teile[name] = erg.pop(treffer[0]), erg.teile.pop(treffer[0])
+            erg.umbenennen(treffer[0], name)
     return erg
+
+
+def _servername(o, name):
+    """Name des Ordners in der Schreibweise des Servers. Nur eingestellte Ordner heißen in der Liste anders."""
+    return utf7_lesen(o[name][0]) if name in o else name
 
 
 def finde_ordner(ordner, name, attr=None):
@@ -1954,6 +2109,64 @@ def finde_ordner(ordner, name, attr=None):
         if matches:
             return matches[0]
     return name if name in ordner else None
+
+
+def _passende_ordner(o, name):
+    """Alle Ordner, die mit diesem Namen gemeint sein können: Name wie auf dem Server oder Pfad mit „/“.
+
+    Ein Ordner mit „/“ im eigenen Namen ist kein Unterordner. Er passt nur mit seinem ganzen Namen."""
+    gesucht = unicodedata.normalize("NFC", name)
+    return [n for n in o if gesucht in _rufnamen(o, n)]
+
+
+def _rufnamen(o, n):
+    namen = {unicodedata.normalize("NFC", n)}
+    if not any(PFAD in t for t in o.teile[n]):
+        namen.add(PFAD.join(o.teile[n]))
+    return namen
+
+
+def _zwillinge(o):
+    """Namen, die auf mehrere Ordner passen: [(Name, Ordner)]."""
+    gruppen = {}
+    for n in o:
+        for ruf in _rufnamen(o, n):
+            gruppen.setdefault(ruf, []).append(n)
+    # Unter einem anderen Trennzeichen hat dasselbe Paar zwei Rufnamen. Gemeldet wird es einmal, mit „/“.
+    einmal = {}
+    for ruf, namen in sorted(gruppen.items(), key=lambda x: (PFAD not in x[0], x[0])):
+        if len(namen) > 1:
+            einmal.setdefault(frozenset(namen), (ruf, namen))
+    return sorted(einmal.values())
+
+
+def _zwilling_text(o, name, treffer):
+    if len({o.teile[n] for n in treffer}) == 1:
+        return (f"{len(treffer)} Ordner heißen „{name}“, ihre Umlaute sind nur verschieden gespeichert. "
+                "Der Nutzer benennt in Mail einen davon um oder legt sie zusammen.")
+    return (f"„{name}“ passt auf {len(treffer)} Ordner: " + " und ".join(sorted(f"„{' › '.join(o.teile[n])}“" for n in treffer))
+            + f" (› trennt Ober- und Unterordner). Der Nutzer benennt in Mail den Ordner mit „{PFAD}“ im Namen um.")
+
+
+def waehle_ordner(o, name):
+    """Frei angegebener Ordner, so wie ihn die Ordnerliste führt. Umlaute dürfen in beiden Formen kommen.
+
+    Nur dieser Name kommt in Verlauf und Freigaben. Passt die Angabe auf mehrere Ordner, stoppt sie, auch bei genau
+    passender Schreibweise: Der Nutzer kann nicht erkennen, welcher gemeint ist."""
+    treffer = _passende_ordner(o, name)
+    if len(treffer) > 1:
+        raise Stopp(_zwilling_text(o, unicodedata.normalize("NFC", name), treffer) + " Nichts geändert.")
+    if treffer:
+        if treffer[0] != name and not _sauber_kodiert(o[treffer[0]][0]):
+            raise Stopp(f"Im Postfach sieht ein Ordner aus wie „{name}“, sein Name ist aber fehlerhaft kodiert. Nichts geändert. "
+                        "Der Nutzer benennt ihn in Mail um.")
+        return treffer[0]
+    gesucht = unicodedata.normalize("NFC", name).strip().casefold()
+    nah = sorted(n for n in o if gesucht in {unicodedata.normalize("NFC", n).strip().casefold(),
+                                             PFAD.join(o.teile[n]).strip().casefold()})
+    raise Stopp(f"Ordner „{name}“ gibt es nicht. Nichts geändert. "
+                + ("Gemeint ist vielleicht " + " oder ".join(f"„{n}“" for n in nah) + "." if nah
+                   else "verbindung zeigt alle Ordner."))
 
 
 def quellen(o):
@@ -1978,8 +2191,11 @@ _SYSTEMMERKMALE = {b"\\junk", b"\\trash", b"\\sent", b"\\drafts", b"\\archive", 
 
 def pruefe_ordner(o, target):
     gesucht = unicodedata.normalize("NFC", target).casefold()
+    if target not in o and any(unicodedata.normalize("NFC", n) == target and b"\\junk" in o[n][1] for n in o):
+        raise Stopp("Ein Systemordner darf nicht als Filterziel verwendet werden.")
     if any(n != target and unicodedata.normalize("NFC", n).casefold() == gesucht for n in o):
-        raise Stopp(f"Ordner „{target}“ hat eine uneindeutige Schreibweise.")
+        raise Stopp(f"Ordner „{target}“ hat eine uneindeutige Schreibweise: Es gibt mehrere, die sich nur in Umlauten oder Groß- "
+                    "und Kleinschreibung unterscheiden. Der Nutzer benennt in Mail einen davon um oder legt sie zusammen.")
     if target in o:
         flags = o[target][1]
         if flags & {b"\\noselect", *_SYSTEMMERKMALE}:
@@ -3307,6 +3523,7 @@ def cmd_verbindung(a, z):
             has_move = hat_move(c)
         except Stopp as ex:  # Die Ordnerliste hilft gerade dann, wenn ein Ordner umbenannt wurde.
             has_move, move_stopp = False, ex
+        print(_anker_zeile(c, o, move_stopp))
         has_uidplus = "UIDPLUS" in c.capabilities
         has_condstore = "CONDSTORE" in c.capabilities
         print(f"Serverfunktionen: MOVE={'ja' if has_move else 'nein'}, UIDPLUS={'ja' if has_uidplus else 'nein'}, CONDSTORE={'ja' if has_condstore else 'nein'}")
@@ -3317,6 +3534,9 @@ def cmd_verbindung(a, z):
             print("WARNUNG: Kein MOVE-Nachweis. Verschieben gesperrt. Selbsttest nur nach Freigabe.")
         else:
             print("WARNUNG: MOVE-Nachweis derzeit nicht nutzbar. Verschieben gesperrt. Grund am Ende.")
+        # Vor dem Zählen: Bricht es ab, ist die Warnung schon ausgegeben.
+        for name, treffer in _zwillinge(o):
+            print("WARNUNG: " + _zwilling_text(o, name, treffer) + f" Befehle mit „{name}“ sind gesperrt.")
         print(f"Anmeldung in Ordnung. Zugang: {ZUGANG_ART}. {len(o)} Ordner:")
         for name in sorted(o, key=str.casefold):
             if b"\\noselect" in o[name][1]:
@@ -3335,9 +3555,12 @@ def cmd_verbindung(a, z):
             n_del = len(_uid_suche(c, f"Prüfung auf \\Deleted in {name}", "DELETED"))
             hinweis = " (sperrt MOVE)" if n_del else ""
             print(f"  {name}: {n_del} \\Deleted{hinweis}")
+        ziel_befund = _ziel_befund(z, status_uidvalidity(c, o, ZIEL) if ZIEL in o else None, _servername(o, ZIEL))
         if ZIEL not in o:
             print(f"Zielordner „{ZIEL}“ fehlt. Anlegen mit zielordner --anlegen.")
-        bereit = ZIEL in o and has_move
+        elif ziel_befund:
+            print(f"WARNUNG: {ziel_befund} Verschieben gesperrt. Der Nutzer prüft den Ordner, dann zielordner.")
+        bereit = ziel_befund is None and has_move
         print("Schreibsimulation: " + ("Voraussetzungen erfüllt." if bereit else "Voraussetzungen fehlen.")
               + " Nur lesend geprüft. Schreibrechte bleiben ungetestet.")
         if move_stopp is not None:
@@ -3729,7 +3952,9 @@ def _schreibe_exklusiv(ordner, name, daten):
 
 def cmd_lesen(a, z):
     with sitzung(z) as c:
-        val_lesen = oeffne(c, ordnerliste(c), a.ordner)
+        o = ordnerliste(c)
+        a.ordner = waehle_ordner(o, a.ordner)
+        val_lesen, server_lesen = oeffne(c, o, a.ordner), _servername(o, a.ordner)
         roh, _, internal_utc = hole(c, a.uid)
     if roh is None:
         raise Stopp("Diese UID gibt es in dem Ordner nicht.")
@@ -3753,7 +3978,9 @@ def cmd_lesen(a, z):
         if not anhaenge_erlaubt(echt):
             raise Stopp("Echtheit nicht belegt. Anhänge nicht exportiert.")
         verlauf = lade(z / "Verlauf.json", {})
-        _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val_lesen, a.uid, sha(roh))
+        _, v = verlauf_nach_instanz_oder_hash(verlauf, server_lesen, val_lesen, a.uid, sha(roh))
+        if v is None:  # Eine Sperre unter dem eingestellten Namen gilt im Zweifel weiter. Freigeben kann er nichts.
+            _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val_lesen, a.uid, sha(roh))
         v = _eigener_eintrag(v)
         if v and (v.get("entscheidung") != "behalten" or v.get("anhaenge_status") == "gesperrt"):
             raise Stopp("Anhänge dieser Mail sind gesperrt oder nicht zum Behalten entschieden.")
@@ -3784,7 +4011,7 @@ def cmd_suchen(a, z):
     frist_erreicht = False
     with sitzung(z) as c:
         o, treffer, stop = ordnerliste(c), 0, False
-        namen = [a.ordner] if a.ordner else [n for n in o if b"\\noselect" not in o[n][1]]
+        namen = [waehle_ordner(o, a.ordner)] if a.ordner else [n for n in o if b"\\noselect" not in o[n][1]]
         try:
             for name in namen:
                 _pruefe_frist(c)
@@ -3837,6 +4064,9 @@ def cmd_suchen(a, z):
         print(f"{treffer} Treffer. WARNUNG UNVOLLSTÄNDIG: " + "; ".join(gruende) + ".")
     else:
         print(f"{treffer} Treffer (vollständig durchsucht).")
+    if not a.ordner:
+        for name, ordner in _zwillinge(o):
+            print("Hinweis: " + _zwilling_text(o, name, ordner) + ("" if gruende else " Durchsucht sind alle."))
 
 
 def cmd_entscheiden(a, z):
@@ -4065,12 +4295,21 @@ def _lernregel_anpassen(lern, dom, neu_ent, neu_art, alt_ent=None, alt_art=None,
         })
 
 
+def _quellen_erlaubt(o):
+    """Nur aus diesen Ordnern bewegen verschieben und sortieren etwas."""
+    return {"INBOX", finde_ordner(o, "Junk", b"\\junk")}
+
+
+_KEINE_QUELLE = "liegt weder im Posteingang noch im aktuellen Spamordner und bleibt dort"
+
+
 def cmd_korrigieren(a, z):
     if a.entscheidung not in ("behalten", "aussortieren") or a.art not in ARTEN or not a.grund:
         raise Stopp(f"entscheidung (behalten/aussortieren), art ({', '.join(sorted(ARTEN))}) und grund sind Pflicht.")
     with sperre(z), sitzung(z) as c:
         o = ordnerliste(c)
-        val = oeffne(c, o, a.ordner)
+        a.ordner = waehle_ordner(o, a.ordner)
+        val, servername = oeffne(c, o, a.ordner), _servername(o, a.ordner)
         hd = hole_detail(c, a.uid)
         if hd is None:
             raise Stopp(f"UID {a.uid} gibt es in „{a.ordner}“ nicht.")
@@ -4091,7 +4330,7 @@ def cmd_korrigieren(a, z):
             if a.art in BEHALTEN_ARTEN:
                 raise Stopp(f"Widerspruch: Art „{a.art}“ darf nicht aussortiert werden.")
         h = sha(roh)
-        iid = instanz_id(a.ordner, val, a.uid, h)
+        iid = instanz_id(servername, val, a.uid, h)
         verlauf = lade(z / "Verlauf.json", {})
         lern = _lern_laden(z, verlauf)
         lern_vorher = json.loads(json.dumps(lern))
@@ -4099,7 +4338,7 @@ def cmd_korrigieren(a, z):
             # Pflicht: Nach einem UIDVALIDITY-Wechsel kann unter derselben UID eine andere, ebenfalls
             # entschiedene Mail liegen.
             raise Stopp(f"Unter UID {a.uid} liegt eine andere Mail als erwartet. Nichts geändert. Erst pruefen.")
-        alt_k, alt_v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h)
+        alt_k, alt_v = verlauf_nach_instanz_oder_hash(verlauf, servername, val, a.uid, h)
         if not alt_v:
             # Nur eine schon entschiedene Mail korrigieren. Nach einem UIDVALIDITY-Wechsel kann unter
             # derselben UID eine andere Mail liegen.
@@ -4121,7 +4360,7 @@ def cmd_korrigieren(a, z):
             "grund": a.grund,
             "von": kopf(mail, "From"),
             "betreff": betr,
-            "ordner": a.ordner,
+            "ordner": servername,
             "uid": a.uid,
             "uidvalidity": val,
             "datum_utc": internal_utc or zeitpunkt(mail),
@@ -4131,6 +4370,11 @@ def cmd_korrigieren(a, z):
             "status": "offen" if a.entscheidung == "aussortieren" else "bleibt",
         }
         neu_v.pop("nicht_lesbar", None)  # oben vollständig gelesen
+        if neu_v.get("status_grund") == _KEINE_QUELLE:
+            del neu_v["status_grund"]
+        keine_quelle = a.entscheidung == "aussortieren" and servername not in _quellen_erlaubt(o)
+        if keine_quelle:  # etwa in einem früheren Spamordner. Offen bliebe die Entscheidung für immer offen.
+            neu_v.update(status="uebersprungen", status_grund=_KEINE_QUELLE)
         if a.entscheidung == "behalten" and inhalt["anhaenge"]:
             neu_v["anhaenge_status"] = "offen" if anhaenge_erlaubt(echt) else "gesperrt"
             if (alt_ent == "behalten" and anhaenge_erlaubt(echt)
@@ -4147,6 +4391,8 @@ def cmd_korrigieren(a, z):
             _lernregel_anpassen(lern, echt["originaldomain"], a.entscheidung, a.art, alt_ent, alt_art, a.grund)
         _verlauf_und_lern_speichern(z, verlauf, lern, lern_vorher, [iid])
         print(f"Korrigiert: {a.ordner} UID {a.uid} -> {a.entscheidung} ({a.art})")
+        if keine_quelle:
+            print(f"Nicht vorgemerkt: Die Mail {_KEINE_QUELLE}. Bei Bedarf verschiebt sie der Nutzer in Mail.")
 
 
 # ---------- Anhänge ----------
@@ -4274,7 +4520,9 @@ def cmd_anhaenge(a, z):
     """Legt die Anhänge unter zustand/anhaenge/ bereit. Schreibt nichts nach Dropbox."""
     with sperre(z):
         with sitzung(z) as c:
-            val = oeffne(c, ordnerliste(c), a.ordner)
+            o = ordnerliste(c)
+            a.ordner = waehle_ordner(o, a.ordner)
+            val, servername = oeffne(c, o, a.ordner), _servername(o, a.ordner)
             roh, _, _ = hole(c, a.uid)
         if roh is None:
             raise Stopp("Diese UID gibt es in dem Ordner nicht. Mail verschoben? Mit suchen finden.")
@@ -4286,11 +4534,12 @@ def cmd_anhaenge(a, z):
         if not anhaenge_erlaubt(echt):
             raise Stopp(f"Echtheit nicht belegt. Anhänge nicht anfassen, {NUTZER} melden.")
         verlauf, journal = lade(z / "Verlauf.json", {}), lade(z / "AnhangJournal.json", {})
-        _, v = verlauf_nach_instanz_oder_hash(verlauf, a.ordner, val, a.uid, h_mail)
+        _, v = verlauf_nach_instanz_oder_hash(verlauf, servername, val, a.uid, h_mail)
         v = _eigener_eintrag(v)
         if not v or v.get("entscheidung") != "behalten":
             raise Stopp("Anhänge nur für entschiedene Mails („behalten“) bereitlegen. Aktueller Stand/UID weicht ab.")
-        if v.get("ordner") and v.get("uid") is not None and (v["ordner"] != a.ordner or v["uid"] != a.uid or v.get("uidvalidity") != val):
+        if v.get("ordner") and v.get("uid") is not None and (v["ordner"] != servername or v["uid"] != a.uid
+                                                                   or v.get("uidvalidity") != val):
             raise Stopp("Ordner, UIDVALIDITY oder UID stimmt nicht mit dem Verlauf überein.")
         if v.get("anhaenge_status") == "gesperrt":
             raise Stopp("Anhänge dieser Mail sind gesperrt.")
@@ -4745,24 +4994,50 @@ def verschiebe(c, o, quelle, ziel, uid, val, soll_sha, zustand=None, verlauf=Non
         return status, grund, z_info
 
 
+_NUR_GLEICH = "jetzt ein anderer Ordner als der bestätigte. Er sieht nur gleich aus, der Server speichert die Umlaute anders."
+
+
+def _ziel_merken(z, val, server):
+    """server: Name auf dem Server. Zwei Ordner können gleich aussehen und dieselbe Kennung haben."""
+    alt = lade(z / "Zielordner.json", {})
+    if (alt.get("name"), alt.get("uidvalidity"), alt.get("server")) == (ZIEL, val, server):
+        return
+    schreibe(z / "Zielordner.json", {"name": ZIEL, "uidvalidity": val, "server": server, "zeit_utc": jetzt()})
+
+
+def _ziel_befund(z, val, server):
+    """Warum verschieben am Zielordner stoppen würde, sonst None. val: heutige Kennung, None wenn er fehlt."""
+    if val is None:
+        return f"Der Zielordner „{ZIEL}“ fehlt."
+    alt = lade(z / "Zielordner.json", {})
+    if isinstance(alt, dict) and alt.get("name") == ZIEL and alt.get("uidvalidity") != val:
+        return f"Die heutige Kennung von „{ZIEL}“ ist noch nicht bestätigt, der Ordner wurde ersetzt."
+    if isinstance(alt, dict) and alt.get("name") == ZIEL and alt.get("server", server) != server:
+        return f"„{ZIEL}“ ist {_NUR_GLEICH}"
+    return None
+
+
 def ziel_bestaetigen(c, o, z, *, merken=False):
     """Zielordner muss da sein und dieselbe Kennung (UIDVALIDITY) haben wie beim Einrichten.
 
-    Im Betrieb wird nie ein Ordner angelegt. Ein umbenannter oder ersetzter Ordner stoppt.
+    Im Betrieb wird nie ein Ordner angelegt. Ein umbenannter oder ersetzter Ordner stoppt, auch wenn ein anderer
+    Ordner jetzt genauso aussieht. Bis Release 15 fehlt der Name auf dem Server, er wird dann nachgetragen.
     """
     pruefe_ziel(o)
     if ZIEL not in o:
         raise Stopp(f"Zielordner „{ZIEL}“ fehlt. Wurde er umbenannt oder gelöscht? Nichts verschoben. "
                     "Neu anlegen nur bewusst mit zielordner --anlegen.")
-    val = oeffne(c, o, ZIEL)
+    val, server = oeffne(c, o, ZIEL), _servername(o, ZIEL)
     pfad = z / "Zielordner.json"
     alt = lade(pfad, {})
     gleich = isinstance(alt, dict) and alt.get("name") == ZIEL
     if gleich and alt.get("uidvalidity") != val and not merken:
         raise Stopp(f"Zielordner „{ZIEL}“ wurde ersetzt (andere Kennung als beim Einrichten). Nichts verschoben. "
                     "Ordner prüfen und mit zielordner bestätigen.")
-    if merken or not gleich:
-        schreibe(pfad, {"name": ZIEL, "uidvalidity": val, "zeit_utc": jetzt()})
+    if gleich and alt.get("server", server) != server and not merken:
+        raise Stopp(f"Zielordner „{ZIEL}“ ist {_NUR_GLEICH} Nichts verschoben. Der Nutzer prüft den Ordner, nach "
+                    "seinem Ja mit zielordner bestätigen.")
+    _ziel_merken(z, val, server)
     return o
 
 
@@ -4814,9 +5089,13 @@ def _wirksame_einstellungen(datei):
 
 
 def _offene_vorgaenge(z):
+    # Eine Mail, die schon im Zielordner liegt, verschiebt niemand mehr. Sie hält den Wechsel nicht auf.
+    verlauf = [v for v in lade(z / "Verlauf.json", {}).values() if isinstance(v, dict)
+               and not (v.get("status") == "offen" and v.get("transfer") is None and isinstance(v.get("ordner"), str)
+                        and unicodedata.normalize("NFC", v["ordner"]) == ZIEL)]
     return any(isinstance(v, dict) and (v.get("status") in ("offen", "in_arbeit", "unklar")
                                         or v.get("transfer") is not None)
-               for v in (*lade(z / "Verlauf.json", {}).values(), *_freigaben(z).values()))
+               for v in (*verlauf, *_freigaben(z).values()))
 
 
 def _einrichtung_fragen(move_nachweis):
@@ -4905,7 +5184,7 @@ def cmd_einrichten(a, z):
                             "Zielordner ändern. Nichts gespeichert.")
             if move_nachweis:
                 # Der Nachweis bleibt an den Ordner mit der Testmail gebunden. Kein neuer Test.
-                zusammen["testordner"] = testordner()
+                zusammen["testordner"] = _nachweis_ordner(z)
             # Bereits aussortierte Mails bleiben im bisherigen Ordner, auch ohne lokalen Nachweis.
             frueher = [x for x in zusammen.get("fruehere_zielordner", []) if x != neues_ziel]
             if ZIEL not in frueher:
@@ -4918,7 +5197,9 @@ def cmd_einrichten(a, z):
     if entfallen:
         print("Hinweis: Nicht mehr in themenordner: " + ", ".join(f"„{n}“" for n in entfallen)
               + ". Die Ordner und ihre Mails bleiben im Postfach.")
-    if move_nachweis and zusammen.get("testordner") and zusammen["testordner"] != ZIEL:
+    if move_nachweis and lade(z / "MoveNachweis.json", {}).get("phase") != "bestaetigt":
+        print("Hinweis: Ein MOVE-Test ist nicht abgeschlossen. Weiter mit klaeren --anker.")
+    elif move_nachweis and zusammen.get("testordner") and zusammen["testordner"] != ZIEL:
         print(f"Hinweis: Die Testmail liegt noch in „{zusammen['testordner']}“. Diesen Ordner nicht löschen. "
               "Mit zielordner --umziehen nehme ich sie in den neuen Zielordner mit.")
     print(json.dumps(_wirksame_einstellungen(zusammen), ensure_ascii=False, indent=1))
@@ -4951,7 +5232,7 @@ def _testmail_orte(c, o, namen, digest):
     return funde
 
 
-def _umzug_abschliessen(z, pfad, d, neue_uid):
+def _umzug_abschliessen(z, pfad, d, neue_uid, bewegt=True):
     """Reihenfolge: Nachweis (verschoben), Einstellungen, Nachweis (fertig). Jeder Schritt ist wiederholbar."""
     global TESTORDNER
     u = d["umzug"]
@@ -4968,8 +5249,11 @@ def _umzug_abschliessen(z, pfad, d, neue_uid):
     d["umzuege"] = (d.get("umzuege", []) + [{"von": u["von"], "nach": u["nach"], "zeit_utc": jetzt()}])[-5:]
     del d["umzug"]
     schreibe(pfad, d)
-    print(f"Testmail nach „{u['nach']}“ umgezogen. Der MOVE-Nachweis gilt weiter. "
-          f"„{u['von']}“ wird für die Testmail nicht mehr gebraucht.")
+    if not bewegt:
+        print(f"MOVE-Nachweis an der Testmail in „{u['nach']}“ neu verankert. Keine Mail bewegt.")
+    else:
+        print(f"Testmail nach „{u['nach']}“ umgezogen. Der MOVE-Nachweis gilt weiter. "
+              f"„{u['von']}“ wird für die Testmail nicht mehr gebraucht.")
 
 
 def _testordner_verloren(c, o, d):
@@ -4988,10 +5272,11 @@ def _testmail_wiederfinden(c, o, z, pfad, d, digest):
     orte = {n: ort for n, ort in _testmail_orte(c, o, namen, digest).items() if ort[1]}
     if not orte:
         raise Stopp(f"„{testordner()}“ mit der Testmail ist verschwunden, und sie liegt in keinem anderen Ordner. "
-                    "Nichts geändert. Nur nach dem Ja des Nutzers: move-test --ersetzen --ausfuehren.")
+                    "Nichts geändert. Nur nach dem Ja des Nutzers: move-test --ersetzen --ausfuehren. "
+                    "Lehnt der ab, weiter mit klaeren --anker.")
     if sum(len(u) for _, u in orte.values()) > 1:
         raise Stopp("Testmail nicht eindeutig, sie liegt mehrfach vor: " + ", ".join(f"„{n}“" for n in orte)
-                    + ". Nichts geändert.")
+                    + ". Nichts geändert. Weiter mit klaeren --anker.")
     (name, (val, (uid,))), = orte.items()
     if name != ZIEL:
         raise Stopp(f"Die Testmail (Betreff „{betreff}“) liegt jetzt in „{name}“. Nichts geändert. Der Nutzer legt "
@@ -5036,6 +5321,10 @@ def _testmail_umziehen(c, o, z):
             raise Stopp("Offene Vormerkungen, Freigaben oder Transfers. Erst abschließen. Nichts geändert.")
         return _testmail_wiederfinden(c, o, z, pfad, d, digest)
     if alt == neu:
+        ziel_bestaetigen(c, o, z, merken=True)
+        befund = _anker_stelle(c, o, d)
+        if befund:
+            raise Stopp(f"{befund} Keine Mail bewegt, der Zielordner ist bestätigt. Weiter mit klaeren --anker.")
         print(f"Die Testmail liegt bereits im Zielordner „{neu}“. Nichts zu tun.")
         return
     if _offene_vorgaenge(z):
@@ -5071,6 +5360,422 @@ def _testmail_umziehen(c, o, z):
 
     cu, _ = _test_schritt(c, o, alt, neu, st["uid"], von_val, nach_val, digest, vor_move=beginnen)
     _umzug_abschliessen(z, pfad, d, cu[2])
+
+
+# ---------- Anker: Testmail und MOVE-Nachweis prüfen und wiederherstellen ----------
+def _anker_stelle(c, o, d):
+    """Liegt die Testmail an der gemerkten Stelle? None oder ein Satz. Liest genau eine Mail."""
+    t, st = testordner(), _standort(d)
+    if t not in o or b"\\noselect" in o[t][1]:
+        return f"Der Ordner „{t}“ mit der Testmail fehlt."
+    if oeffne(c, o, t) != st["ordner_val"]:
+        return f"„{t}“ hat eine andere Kennung als beim MOVE-Test."
+    try:
+        hd = hole_detail(c, st["uid"])
+    except MailUnlesbar:
+        return f"Die Testmail in „{t}“ ist derzeit nicht lesbar."
+    if hd is None:
+        return f"Die Testmail liegt nicht mehr an der gemerkten Stelle in „{t}“."
+    if sha(hd["roh"]) != d.get("server_sha256", d["sha256"]):
+        return f"An der gemerkten Stelle in „{t}“ liegt eine andere Mail."
+    if not hd["flags_ok"] or hd["flags"] & {b"\\flagged", b"\\deleted"}:
+        return f"Die Testmail in „{t}“ ist mit Fahne oder zum Löschen markiert."
+    return None
+
+
+def _anker_zeile(c, o, move_stopp):
+    """Eine Zeile für verbindung. Prüft nur die gemerkte Stelle, weitere Kopien findet klaeren --anker."""
+    if move_stopp is not None:
+        return "MOVE-Anker: GESPERRT, kein Verschieben. Weiter mit klaeren --anker."
+    d = _move_protokoll(c)
+    if d is None:
+        return "MOVE-Anker: " + ("nicht nötig, der Server meldet MOVE." if "MOVE" in c.capabilities else "kein Nachweis.")
+    befund = _anker_stelle(c, o, d)
+    if befund:
+        return f"MOVE-Anker: WARNUNG. {befund} Der Nachweis gilt noch und sperrt das Verschieben nicht. Weiter mit klaeren --anker."
+    return f"MOVE-Anker: in Ordnung, Testmail an der gemerkten Stelle in „{testordner()}“."
+
+
+def _papierkorb(o):
+    """Papierkorb samt Unterordnern, nie die INBOX. Leer, wenn er nicht erkennbar ist, dann zählt jede Kopie."""
+    wurzeln = [n for n in o if b"\\trash" in o[n][1]] or [n for n in o if n == "Deleted Messages"]
+    return frozenset(n for n in o for w in wurzeln
+                     # Verglichen wird der Name auf der Leitung. Ein gleich aussehender Ordner ist nicht der Papierkorb.
+                     if o.leitung[n][:len(o.leitung[w])] == o.leitung[w] and "INBOX" not in (n, w))
+
+
+def _anker_kandidaten(c, o, name):
+    """(UIDVALIDITY, UIDs mit den Merkmalen der Testmail, Bestand vollständig gelesen)."""
+    for _ in range(2):  # Neue Post während des Lesens ändert den Bestand. Dann einmal neu lesen.
+        val = oeffne(c, o, name)
+        # Der Suchindex kann nachhinken: zusätzlich alle Köpfe des Ordners prüfen.
+        kandidaten = set(_uid_suche(c, "Testmail suchen", "FROM", zitat(_TESTMAIL_MERKMALE[0][1])))
+        liste = _uid_suche(c, "Ordnerbestand", "ALL")
+        voll = c.untagged_responses.get("EXISTS") == [str(len(liste)).encode()]
+        if voll:
+            break
+    return val, sorted(kandidaten | set(_testmail_kopf_treffer(c, liste, "Nichts geändert."))), voll
+
+
+def _testmail_suchen(c, o, passt, geprueft):
+    """Nur lesend: (Funde, Unklares) aus allen Ordnern. geprueft wächst mit jedem fertigen Ordner.
+
+    art: nachweis (die Testmail des Nachweises), andere (eigene Testmail aus einem anderen Test),
+    aehnlich (keine Testmail) oder unklar (nicht lesbar oder ohne Flags, darf nie als ähnlich gelten)."""
+    korb, funde, unklar = _papierkorb(o), [], []
+    for name in sorted(o, key=str.casefold):
+        if o[name][1] & {b"\\noselect", b"\\nonexistent"}:
+            continue
+        _pruefe_frist(c)
+        try:
+            val, kandidaten, voll = _anker_kandidaten(c, o, name)
+        except LaufzeitAbgelaufen:
+            raise
+        except Stopp as ex:
+            if name not in korb:
+                unklar.append(f"„{name}“ ließ sich nicht vollständig lesen: {ex}")
+            continue
+        if not voll and name not in korb:
+            unklar.append(f"Der Bestand von „{name}“ ließ sich nicht vollständig lesen.")
+        for uid in kandidaten:
+            try:
+                hd = hole_detail(c, uid)
+            except MailUnlesbar:
+                hd = {"roh": b"", "flags": set(), "flags_ok": False}
+            if hd is None:
+                continue
+            vorlage = _testmail_vorlage(hd["roh"])
+            art = ("unklar" if not hd["roh"] else "nachweis" if passt(hd["roh"]) else
+                   "andere" if vorlage is not None else "aehnlich")
+            if art in ("nachweis", "andere") and not hd["flags_ok"]:
+                art = "unklar"
+            if art == "unklar" and name not in korb:
+                unklar.append(f"UID {uid} in „{name}“ ließ sich nicht vollständig lesen.")
+            funde.append({"ordner": name, "val": val, "uid": uid, "sha256": sha(hd["roh"]), "art": art,
+                          "vorlage": sha(vorlage) if vorlage is not None else None,
+                          "markiert": bool(hd["flags"] & {b"\\flagged", b"\\deleted"}), "papierkorb": name in korb})
+        geprueft.append(name)
+    return funde, unklar
+
+
+def _anker_passt(d):
+    """Erkennt die Testmail eines Nachweises. Vor dem ersten MOVE darf der Server ein CRLF angehängt haben."""
+    if d is None:
+        return lambda roh: False
+    fest = d.get("server_sha256") or (d["sha256"] if d.get("phase") == "bestaetigt" else None)
+
+    def passt(roh):
+        if fest:
+            return sha(roh) == fest
+        return sha(roh) == d["sha256"] or (roh.endswith(b"\r\n") and sha(roh[:-2]) == d["sha256"])
+    return passt
+
+
+# So lange kann der Server eine Testmail noch ablegen, deren APPEND keine Antwort mehr bekam.
+APPEND_NACHLAUF = dt.timedelta(hours=1)
+
+
+def _append_ausstehend(d):
+    """Zeitpunkt, ab dem ein unbeantwortetes APPEND als verloren gilt. None, wenn keines mehr aussteht.
+
+    Eine zurückgestellte Uhr hebt die Wartezeit nicht auf. Mehr als einen Tag wartet das Programm deshalb aber nie."""
+    if d["phase"] != "vor_append":
+        return None
+    try:
+        ab = dt.datetime.fromisoformat(d["zeit_utc"])
+        alter = dt.datetime.now(dt.timezone.utc) - ab
+    except (KeyError, TypeError, ValueError):
+        return None
+    return ab + APPEND_NACHLAUF if -dt.timedelta(days=1) <= alter < APPEND_NACHLAUF else None
+
+
+def _ziel_handgriff(val):
+    """Zustand und Handgriff, wenn nur der Zielordner das Verschieben sperrt."""
+    if val is None:
+        return {"zustand": "Ziel fehlt", "handgriff": "Nach dem Ja des Nutzers zielordner --anlegen, dann klaeren --anker "
+                                                      "wiederholen."}
+    return {"zustand": "Ziel nicht bestätigt",
+            "handgriff": f"Der Nutzer prüft, ob „{ZIEL}“ der richtige Ordner ist. Nach seinem Ja: zielordner."}
+
+
+def _gesperrte_quellen(c, o):
+    """Quellordner, aus denen wegen \\Deleted oder einer gescheiterten Prüfung nichts bewegt wird."""
+    gesperrt = []
+    for name in dict.fromkeys(("INBOX", finde_ordner(o, "Junk", b"\\junk"))):
+        if name in o and b"\\noselect" not in o[name][1]:
+            oeffne(c, o, name)
+            if not _pruefe_keine_deleted(c, name)[0]:
+                gesperrt.append(name)
+    return gesperrt
+
+
+def _anker_lage(c, o, z, geprueft):
+    """Nur lesend: genau ein Zustand, der nächste Handgriff und, wenn möglich, der Weg für anker-erneuern.
+
+    verankern: Testmail liegt schon im Zielordner, nur der Nachweis wird umgeschrieben.
+    wiederholen: Hin- und Rückweg mit der vorhandenen Testmail.
+    neu: Außerhalb des Papierkorbs gibt es keine Testmail mehr. Eine neue wird angelegt."""
+    global TESTORDNER
+    d = bekannt = _move_protokoll(c, umzug=True, abgebrochen=True)
+    lage = {"zustand": "", "handgriff": "", "weg": None, "funde": [], "hinweise": [], "fund": None,
+            "bekannt": None, "nachweis": d, "verschieben": False, "ausser": []}
+    if d is None:
+        if "MOVE" in c.capabilities:
+            pruefe_ziel(o)
+            lage["ziel_val"] = oeffne(c, o, ZIEL) if ZIEL in o else None
+            befund = _ziel_befund(z, lage["ziel_val"], _servername(o, ZIEL))
+            if befund:
+                lage["hinweise"] += ["Einen Anker braucht es nicht, der Server meldet MOVE.", befund]
+                lage.update(_ziel_handgriff(lage["ziel_val"]))
+            else:
+                lage.update(zustand="nicht nötig", handgriff="Keiner. Der Server meldet MOVE.", verschieben=True,
+                            ausser=_gesperrte_quellen(c, o))
+            return lage
+        bekannt = _sicherung_lesen(z)
+    warten = None if d is None or _append_nie_gesendet(c, d) else _append_ausstehend(d)
+    if d is not None and d.get("umzug") is None and d["bindung"] != c.move_bindung:
+        TESTORDNER = None  # Der neue Test gilt schon dem Zielordner, nur die Einstellung wurde nicht mehr entfernt.
+        c.move_bindung = d["bindung"]
+    lage["bekannt"] = bekannt
+    umzug = d is not None and d.get("umzug") is not None
+    fest = d is not None and d["phase"] == "bestaetigt" and not umzug
+    t = testordner()
+    pruefe_ziel(o)
+    _pruefe_testpaar(o, ZIEL)
+    lage["inbox_val"] = oeffne(c, o, "INBOX")
+    lage["ziel_val"] = oeffne(c, o, ZIEL) if ZIEL in o else None
+    inbox_ok = fest and d["inbox_val"] == lage["inbox_val"]
+    ort_ok = fest and not _testordner_verloren(c, o, d)
+    if ort_ok:
+        try:
+            pruefe_ordner(o, t)  # Genau daran würden verschieben und zielordner --umziehen stoppen.
+        except Stopp:
+            ort_ok = False
+            lage["hinweise"].append(f"„{t}“ aus dem Nachweis ist jetzt ein Systemordner." if o[t][1] & _SYSTEMMERKMALE else
+                                    f"„{t}“ aus dem Nachweis gibt es jetzt mehrfach, nur verschieden geschrieben. Deshalb ist "
+                                    "er für das Programm gesperrt.")
+    ziel_befund = _ziel_befund(z, lage["ziel_val"], _servername(o, ZIEL))
+    lage["verschieben"] = inbox_ok and ort_ok and ziel_befund is None
+    if d is None:
+        lage["hinweise"].append("Es gibt keinen MOVE-Nachweis." if bekannt is None else
+                                "Eine frühere Erneuerung wurde abgebrochen, der alte Nachweis ist aufgehoben.")
+    elif umzug:
+        lage["hinweise"].append("Ein Umzug der Testmail wurde abgebrochen.")
+    elif not fest:
+        lage["hinweise"].append(f"Der MOVE-Test wurde abgebrochen (Phase {d['phase']}).")
+    else:
+        if t not in o:
+            lage["hinweise"].append(f"Der Ordner „{t}“ aus dem Nachweis fehlt.")
+        elif not ort_ok and not lage["hinweise"]:
+            lage["hinweise"].append(f"„{t}“ hat eine andere Kennung als beim MOVE-Test.")
+        if not inbox_ok:
+            lage["hinweise"].append("Der Posteingang hat eine andere Kennung als beim MOVE-Test.")
+    if ziel_befund:
+        lage["hinweise"].append(ziel_befund)
+    funde, unklar = _testmail_suchen(c, o, _anker_passt(bekannt), geprueft)
+    lage["funde"] = funde
+    lage["hinweise"] += unklar
+    echt = [f for f in funde if f["art"] in ("nachweis", "andere") and not f["papierkorb"]]
+    fremd = [f for f in funde if f["art"] == "aehnlich" and not f["papierkorb"]]
+    if any(f["art"] == "nachweis" for f in funde):
+        warten = None
+    if len(echt) > 1:
+        lage.update(zustand="mehrfach", handgriff=f"Der Nutzer lässt genau eine Testmail in „{ZIEL}“, gleich welche, und "
+                                                  "legt die übrigen in den Papierkorb. Dann klaeren --anker wiederholen.")
+    elif unklar:
+        lage.update(zustand="nicht bestimmt", handgriff="klaeren --anker später wiederholen. Bleibt es dabei, dem Nutzer "
+                                                        "Ordner und UID nennen. Bis dahin keine Testmail bewegen oder löschen.")
+    elif warten is not None:
+        minuten = int((warten - dt.datetime.now(dt.timezone.utc)) / dt.timedelta(minutes=1)) + 1
+        ab = (warten + dt.timedelta(minutes=1)).astimezone(BERLIN)
+        lage.update(zustand="Test abgebrochen",
+                    handgriff=f"Der Server kann die letzte Testmail noch ablegen. Frühestens um {ab:%H:%M} Uhr, in etwa "
+                              f"{minuten} Minuten, klaeren --anker wiederholen.")
+        if minuten > APPEND_NACHLAUF / dt.timedelta(minutes=1) + 1:
+            lage["hinweise"].append("Die Uhr dieses Rechners geht nach oder wurde zurückgestellt. Bitte prüfen.")
+    elif not echt:
+        lage.update(zustand="fehlt" if bekannt is not None else "kein Nachweis")
+        if fremd:
+            lage["handgriff"] = ("Außerhalb des Papierkorbs liegt eine Mail, die wie eine Testmail aussieht (siehe Fundorte). "
+                                 "Solange sie dort liegt, entsteht keine neue. Dem Nutzer zeigen: Braucht er sie nicht, "
+                                 "legt er sie in den Papierkorb.")
+        else:
+            lage["weg"] = "neu"
+    else:
+        f = lage["fund"] = echt[0]
+        eigene = f["art"] == "nachweis"
+        if f["markiert"]:
+            lage.update(zustand="markiert", handgriff=f"Der Nutzer entfernt in „{f['ordner']}“ die Fahne oder "
+                                                      "Löschmarkierung der Testmail.")
+        elif eigene and inbox_ok and ort_ok and (f["ordner"], f["uid"]) == (t, _standort(d)["uid"]):
+            if ziel_befund:
+                lage.update(_ziel_handgriff(lage["ziel_val"]))
+            else:
+                lage.update(zustand="eindeutig", handgriff="Keiner." if t == ZIEL else
+                            f"Keiner. Die Testmail liegt noch in „{t}“, zielordner --umziehen nimmt sie nach „{ZIEL}“ mit.")
+        elif f["ordner"] != ZIEL:
+            lage.update(zustand="falscher Ordner",
+                        handgriff=f"Der Nutzer legt die Testmail (Betreff „{_TESTMAIL_MERKMALE[1][1].decode()} …“) aus "
+                                  f"„{f['ordner']}“ in „{ZIEL}“. Dann klaeren --anker wiederholen.")
+        else:
+            lage["weg"] = "verankern" if inbox_ok and eigene else "wiederholen"
+            lage["zustand"] = ("kein Nachweis" if bekannt is None else "Umzug abgebrochen" if umzug else
+                               "Test abgebrochen" if not fest else "andere Testmail" if not eigene else
+                               "Ordner fehlt" if t not in o and inbox_ok else
+                               "neue Stelle" if inbox_ok and ort_ok else "Kennung gewechselt")
+    if lage["ziel_val"] is None and lage["zustand"] not in ("Ziel fehlt", "nicht bestimmt"):
+        lage.update(weg=None, handgriff=f"Der Zielordner „{ZIEL}“ fehlt. Zuerst nach dem Ja des Nutzers zielordner --anlegen "
+                                        "oder einen vorhandenen Ordner einstellen. Dann klaeren --anker wiederholen.")
+    if lage["weg"] in ("wiederholen", "neu"):
+        for name in (ZIEL, "INBOX"):
+            oeffne(c, o, name)
+            sicher, grund = _pruefe_keine_deleted(c, name)
+            if not sicher:
+                lage.update(weg=None, handgriff=grund + " Der Nutzer klärt das in Mail.")
+                break
+    if lage["weg"]:
+        lage["handgriff"] = "anker-erneuern zeigt den Plan und eine Freigabe-ID. Ausführen nur nach dem Ja des Nutzers."
+    if umzug:
+        lage["handgriff"] = "Zuerst zielordner --umziehen wiederholen. Nur wenn das stoppt: " + lage["handgriff"]
+    if lage["verschieben"]:
+        lage["ausser"] = _gesperrte_quellen(c, o)
+    if lage["zustand"] == "eindeutig" and (oeffne(c, o, "INBOX") != d["inbox_val"] or _anker_stelle(c, o, d)):
+        # Die Suche dauert bei großen Postfächern. Was sich dabei geändert hat, darf keine Entwarnung geben.
+        lage.update(zustand="nicht bestimmt", verschieben=False, handgriff="Das Postfach hat sich während der Prüfung "
+                    "geändert. klaeren --anker wiederholen.")
+    return lage
+
+
+_ANKER_ARTEN = {"nachweis": "Testmail", "andere": "Testmail aus einem anderen Test",
+                "aehnlich": "ähnliche Mail, keine Testmail", "unklar": "nicht vollständig lesbar, Art unbekannt"}
+
+
+def _anker_zeigen(lage):
+    print(f"Anker: {lage['zustand']}")
+    for h in lage["hinweise"]:
+        print(f"  {h}")
+    for f in lage["funde"]:
+        print(f"  {f['ordner']} | UID {f['uid']} | {_ANKER_ARTEN[f['art']]}" + (" | markiert" if f["markiert"] else "")
+              + (" | im Papierkorb, zählt nicht" if f["papierkorb"] else ""))
+    print("Verschieben: " + ("gesperrt." if not lage["verschieben"] else "läuft weiter." if not lage["ausser"] else
+          "läuft weiter, aber nicht aus " + " und ".join(f"„{n}“" for n in lage["ausser"])
+          + ". Dort sind Mails als gelöscht markiert, oder die Prüfung darauf ist gescheitert."))
+    print(f"Nächster Handgriff: {lage['handgriff']}")
+
+
+def _anker_klaeren(z):
+    """klaeren --anker: liest nur und schreibt weder ins Postfach noch in den Nachweis."""
+    geprueft = []
+    with sperre(z):
+        try:
+            with sitzung(z) as c:
+                lage = _anker_lage(c, ordnerliste(c), z, geprueft)
+        except LaufzeitAbgelaufen:
+            print(f"Anker: nicht bestimmt. Gesamtfrist nach {len(geprueft)} Ordnern erreicht. Nichts geändert.\n"
+                  "Nächster Handgriff: klaeren --anker später wiederholen.")
+            return 1
+        if _bewegung_ungeklaert(z):
+            lage["hinweise"].append("Eine frühere Bewegung ist ungeklärt.")
+            lage["handgriff"] = "Zuerst klaeren." + ("" if lage["handgriff"] == "Keiner." else f" Danach: {lage['handgriff']}")
+            if _offene_mailfreigabe(z) or _begonnen(lade(z / "Verlauf.json", {}), "behalten"):
+                lage["verschieben"] = False
+    _anker_zeigen(lage)
+    print("Nur gelesen, nichts geändert.")
+    return 0 if lage["zustand"] in ("eindeutig", "nicht nötig") else 1
+
+
+_ANKER_PLAN = {
+    "verankern": "Der Nachweis wird auf die Testmail in „{ziel}“ umgeschrieben. Im Postfach ändert sich nichts.",
+    "wiederholen": "Die vorhandene Testmail wandert aus „{ziel}“ in den Posteingang und zurück. Keine neue Mail.",
+    "neu": "Eine neue Testmail entsteht in „{ziel}“, wandert in den Posteingang und zurück und bleibt dann in „{ziel}“.",
+}
+
+
+def cmd_anker_erneuern(a, z):
+    """MOVE-Nachweis nach einer Freigabe wiederherstellen. Bewegt höchstens die Testmail und löscht nichts."""
+    global TESTORDNER
+    if a.ausfuehren and not a.freigabe:
+        raise Stopp("Für --ausfuehren ist die Freigabe-ID aus anker-erneuern nötig. Nichts geändert.")
+    with sperre(z):
+        if _bewegung_ungeklaert(z):
+            raise Stopp("Eine frühere Bewegung ist ungeklärt. Erst klaeren ausführen. Nichts geändert.")
+        with sitzung(z, frist=not a.ausfuehren) as c:
+            if not c.move_endpoint_ok:
+                raise Stopp("Unerwarteter Server. Nichts geändert.")
+            o = ordnerliste(c)
+            lage = _anker_lage(c, o, z, [])
+            _anker_zeigen(lage)
+            weg, fund, d = lage["weg"], lage["fund"], lage["nachweis"]
+            if weg is None:
+                print("Nichts geändert.")
+                return 0 if lage["zustand"] in ("eindeutig", "nicht nötig") else 1
+            if weg != "verankern":
+                _sicherung_lesen(z)  # Eine unlesbare Sicherung stoppt vor dem Plan, nicht erst nach verbrauchter Freigabe.
+            uid, zv, iv = fund["uid"] if fund else 0, lage["ziel_val"], lage["inbox_val"]
+            stand = sha(json.dumps([weg, ZIEL, _servername(o, ZIEL), zv, iv, testordner(), d and d["phase"],
+                                    lage["bekannt"] and lage["bekannt"]["sha256"],
+                                    [[f["ordner"], f["val"], f["uid"], f["sha256"]] for f in lage["funde"]
+                                     if not f["papierkorb"]]]).encode())
+            plan = _ANKER_PLAN[weg].format(ziel=ZIEL)
+            if not a.ausfuehren:
+                reg = lade(z / "Freigaben.json", {})
+                alte = [k for k, f in reg.items() if (f.get("konto"), f.get("aktion")) == (KONTO, "anker-erneuern")]
+                if alte:
+                    schreibe(z / "Freigaben.json", {k: f for k, f in reg.items() if k not in alte})
+                fid = _erstelle_freigabe(z, "anker-erneuern", ZIEL, zv, uid, stand, weg)
+                print(f"Plan: {plan}\nProbelauf, nichts geändert. Freigabe-ID: {fid}\n"
+                      "Nach dem Ja des Nutzers: anker-erneuern --ausfuehren --freigabe ID")
+                return 0
+            _pruefe_freigabe(z, a.freigabe, "anker-erneuern", ZIEL, zv, uid, stand, weg)
+            pfad = z / "MoveNachweis.json"
+
+            def beginnen():
+                # Der Zielordner wird vor dem Nachweis bestätigt. Bricht es danach ab, ist der Nachweis noch offen
+                # und klaeren --anker führt weiter. Umgekehrt bliebe verschieben trotz gutem Nachweis gesperrt.
+                _verbrauche_freigabe(z, a.freigabe)
+                _ziel_merken(z, zv, _servername(o, ZIEL))
+
+            if weg == "verankern":
+                _test_quelle(c, o, ZIEL, uid, zv, fund["sha256"], schreiben=False)
+                if status_uidvalidity(c, o, "INBOX") != iv or status_uidvalidity(c, o, ZIEL) != zv:
+                    raise Stopp("Posteingang oder Zielordner wurde gerade ersetzt. Nichts geändert. "
+                                "klaeren --anker wiederholen.")
+                beginnen()
+                st = _standort(d)
+                d["umzug"] = {"phase": "vor_move", "von": testordner(), "nach": ZIEL, "von_val": st["ordner_val"],
+                              "nach_val": zv, "uid": st["uid"], "neue_bindung": _bindung(c, ZIEL), "zeit_utc": jetzt()}
+                _umzug_abschliessen(z, pfad, d, uid, bewegt=False)
+                c.move_bindung = _bindung(c, ZIEL)
+            else:
+                TESTORDNER = None  # Getestet wird im Zielordner. Gespeichert wird das erst nach dem neuen Nachweis.
+                c.move_bindung = _bindung(c, ZIEL)
+
+                def sichern():
+                    beginnen()
+                    _nachweis_sichern(z, d)
+
+                if weg == "neu":
+                    neu = _neue_testmail(c, o, z, pfad, iv, zv, sichern, _papierkorb(o))
+                else:
+                    neu = {"format": 1, "bindung": c.move_bindung, "zeit_utc": jetzt(),
+                           "sha256": fund["vorlage"] or lage["bekannt"]["sha256"],
+                           "ziel_val": zv, "inbox_val": iv, "phase": "append_bestaetigt", "append_uid": uid}
+                    _test_append_pruefen(c, o, neu, fortsetzen=False)  # vor dem ersten Schreiben
+                    sichern()
+                    schreibe(pfad, neu)
+                    _testordner_vergessen(z)
+                digest, flags = _test_append_pruefen(c, o, neu, fortsetzen=False)
+                _probe_ausfuehren(c, o, pfad, neu, digest, flags)
+            # Andere Geräte können bis zuletzt eingreifen. Erfolg meldet nur eine neue, vollständige Prüfung.
+            print("Nachweis gespeichert. Schlussprüfung:")
+            lage = _anker_lage(c, ordnerliste(c), z, [])
+            _anker_zeigen(lage)
+            print("Keine andere Mail bewegt, nichts gelöscht.")
+            if lage["zustand"] != "eindeutig":
+                print("Während der Erneuerung hat sich das Postfach geändert. Der Handgriff oben ist noch nötig.")
+                return 1
+            print("Anker erneuert.")
+    return 0
 
 
 def cmd_zielordner(a, z):
@@ -5139,10 +5844,17 @@ def cmd_update_bereit(a, z):
             gruende.append("MOVE-Probe nicht abgeschlossen")
         elif nachweis.get("umzug") is not None:
             gruende.append("Testmail-Umzug offen")
+    if nachweis is not None and gruende and gruende[-1].startswith(("MOVE-Probe", "Testmail-Umzug")):
+        gruende[-1] += " (klaeren --anker nennt den Handgriff)"
     if gruende:
         raise Stopp("Update jetzt nicht möglich: " + "; ".join(gruende) + ". Erst klären, dann erneut versuchen."
-                    + (" Abgebrochene Bewegungen schließt klaeren ab." if any("ungeklärt" in g for g in gruende) else ""))
+                    + (" Abgebrochene Bewegungen schließt klaeren ab, Abmeldungen nennt es mit ihrem Befehl."
+                       if any("ungeklärt" in g for g in gruende) else ""))
     print("UPDATE-BEREIT: kein Vorgang mitten in einer Aktion.")
+
+
+_QUELLE_BEGONNEN = ("Der Quellordner einer begonnenen Bewegung ist weder INBOX noch der aktuelle Spamordner. Nichts verschoben. "
+                    "Erst klaeren ausführen.")
 
 
 def cmd_verschieben(a, z):
@@ -5153,7 +5865,7 @@ def cmd_verschieben(a, z):
              if v.get("entscheidung") == "aussortieren"
              and (v.get("status") in ("offen", "in_arbeit")
                   or (v.get("status") == "fehler" and v.get("transfer") is not None))
-             and v.get("ordner") and v["ordner"] != ZIEL),
+             and v.get("ordner") and unicodedata.normalize("NFC", v["ordner"]) != ZIEL),
             key=lambda x: (x[1].get("transfer") is None, x[1].get("datum_utc") or ""),
         )
         auswahl = getattr(a, "nur_instanz", None)
@@ -5225,9 +5937,9 @@ def cmd_verschieben(a, z):
             if not hat_move(c):
                 raise Stopp("Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Nichts verschoben.")
             o = ordnerliste(c)
-            erlaubt = {"INBOX", finde_ordner(o, "Junk", b"\\junk")}
-            if any(v["ordner"] not in erlaubt for _, v in offen):
-                raise Stopp("Quellordner ist weder INBOX noch der aktuelle Spamordner. Nichts verschoben.")
+            erlaubt = _quellen_erlaubt(o)
+            if any(v["ordner"] not in erlaubt and v.get("transfer") is not None for _, v in offen):
+                raise Stopp(_QUELLE_BEGONNEN)
             if ZIEL not in o and any(v.get("transfer") is not None for _, v in offen):
                 raise Stopp("Zielordner nach Transfer nicht gefunden. Beide Ordner prüfen.")
             o = ziel_bestaetigen(c, o, z)
@@ -5249,6 +5961,13 @@ def cmd_verschieben(a, z):
                             raise Stopp(f"Zielordner „{ZIEL}“ wurde während des Laufs ersetzt. Keine weiteren Mails verschoben.")
                         if ist_klaerung and v["transfer"].get("ziel") == ZIEL:
                             status, grund, z_info = _klaere_transfer(c, o, z, verlauf, h_key, v)
+                        elif v["ordner"] not in erlaubt and not v.get("move_versucht"):
+                            status, grund, z_info = "uebersprungen", _KEINE_QUELLE, None
+                        elif v["ordner"] not in erlaubt:
+                            stand_fehlt = True
+                            z_info = _verspaetet_angekommen(c, o, v, soll_sha, ZIEL)
+                            stand_fehlt = False
+                            status, grund = ("verschoben", _VERSPAETET) if z_info else ("uebersprungen", _KEINE_QUELLE)
                         else:
                             if not ist_klaerung:
                                 # Stand im Ziel vor dem MOVE. verschiebe speichert ihn mit dem Transfer, damit sich
@@ -5298,7 +6017,7 @@ def cmd_verschieben(a, z):
                 if status == "verschoben":
                     v.pop("transfer", None)
                     if z_info:
-                        v["ziel_ordner"], v["ziel_uidvalidity"], v["ziel_uid"] = ZIEL, z_info[0], z_info[1]
+                        _ziel_eintragen(v, ZIEL, _servername(o, ZIEL), z_info)
                 elif status == "zurueckgelegt":
                     v.pop("transfer", None)
                     if z_info:
@@ -5461,14 +6180,21 @@ def _themen_kennungen(z):
     return dict(d["ordner"]) if d.get("konto_hash") == _konto_hash() else {}
 
 
-def _themen_kennungen_speichern(z, kennungen):
-    schreibe(z / "ThemenKennungen.json", {"konto_hash": _konto_hash(), "ordner": kennungen})
+def _themen_server(z):
+    """Name jedes benutzten Themenordners auf dem Server. Bis Release 15 fehlt er."""
+    d = lade(z / "ThemenKennungen.json", {})
+    return dict(d.get("server", {})) if d.get("konto_hash") == _konto_hash() else {}
+
+
+def _themen_kennungen_speichern(z, kennungen, server):
+    schreibe(z / "ThemenKennungen.json", {"konto_hash": _konto_hash(), "ordner": kennungen,
+                                          "server": {n: s for n, s in server.items() if n in kennungen}})
 
 
 def _thema_bereit(c, o, z, name, anlegen=True):
     """(Ordnerliste, Servername, UIDVALIDITY). Legt einen noch nie benutzten Ordner samt Oberordnern an. Stoppt,
     wenn ein benutzter fehlt oder ersetzt wurde. Der Ordner ist danach lesend geöffnet."""
-    kennungen = _themen_kennungen(z)
+    kennungen, server = _themen_kennungen(z), _themen_server(z)
     real = _finde_thema(o, name)
     if real is None:
         _pruefe_themen(o, [name], kennungen)
@@ -5479,12 +6205,15 @@ def _thema_bereit(c, o, z, name, anlegen=True):
         real = _finde_thema(o, name)
         if real is None:
             raise Stopp(f"Ordner „{name}“ fehlt gleich nach dem Anlegen. Nichts verschoben.")
-    val = oeffne(c, o, real)
-    if name not in kennungen:
-        _themen_kennungen_speichern(z, {**kennungen, name: val})
-    elif kennungen[name] != val:
+    val, heute = oeffne(c, o, real), _servername(o, real)
+    if kennungen.get(name, val) != val:
         raise Stopp(f"Themenordner „{name}“ wurde ersetzt (andere Kennung). Nichts dorthin verschoben. "
                     "Prüfen und mit themenordner --bestaetigen bestätigen.")
+    if name in kennungen and server.get(name, heute) != heute:
+        raise Stopp(f"Themenordner „{name}“ ist {_NUR_GLEICH} Nichts dorthin verschoben. Der Nutzer prüft den Ordner, "
+                    "nach seinem Ja mit themenordner --bestaetigen bestätigen.")
+    if name not in kennungen or name not in server:
+        _themen_kennungen_speichern(z, {**kennungen, name: val}, {**server, name: heute})
     return o, real, val
 
 
@@ -5648,21 +6377,21 @@ def cmd_sortieren(a, z):
             if not hat_move(c):
                 raise Stopp("Server meldet kein atomares MOVE und es fehlt ein gültiger Nachweis. Nichts verschoben.")
             o = ordnerliste(c)
-            erlaubt = {"INBOX", finde_ordner(o, "Junk", b"\\junk")}
-            if any(v["ordner"] not in erlaubt for _, v in (*begonnen, *offen)):
-                raise Stopp("Quellordner ist weder INBOX noch der aktuelle Spamordner. Nichts verschoben.")
+            erlaubt = _quellen_erlaubt(o)
+            if any(v["ordner"] not in erlaubt for _, v in begonnen):
+                raise Stopp(_QUELLE_BEGONNEN)
 
             def verbuche(k, v, status, grund, z_info, alarm=None):
                 """Ergebnis speichern und melden. True, wenn der Lauf enden muss."""
                 nonlocal fehler, bewegt
-                liegt = status == "uebersprungen" and "markiert" in grund
+                liegt, thema = status == "uebersprungen" and "markiert" in grund, v["zielordner"]
                 if status in ("verschoben", "zurueckgelegt"):
-                    v.pop("transfer", None)
+                    real = (v.pop("transfer", None) or v.get("move_versucht"))["ziel"]
                     status = "einsortiert" if status == "verschoben" else status
                     v.update(status=status, sortierung=status)
                     if status == "einsortiert":
                         bewegt += 1
-                        v["ziel_ordner"], v["ziel_uidvalidity"], v["ziel_uid"] = v["zielordner"], *z_info
+                        _ziel_eintragen(v, thema, _servername(o, real), z_info)
                     else:
                         v["uidvalidity"], v["uid"] = v["rueck_uidvalidity"], v["rueck_uid"] = z_info
                 elif status == "nicht_bewegt":
@@ -5672,6 +6401,9 @@ def cmd_sortieren(a, z):
                 elif v.get("transfer") is not None:
                     status = "in_arbeit"
                     v.update(status=status, sortierung=status)
+                elif status == "aufgehoben":
+                    for x in ("zielordner", "sortierung", "move_versucht"):
+                        v.pop(x, None)
                 elif status == "uebersprungen" and not liegt:
                     status = v["sortierung"] = "nicht_gefunden"
                 if v.get("transfer") is None:
@@ -5683,8 +6415,8 @@ def cmd_sortieren(a, z):
                 if alarm:
                     v["quellalarm"] = alarm
                 schreibe(z / "Verlauf.json", verlauf)
-                fehler += bool(alarm) or status not in ("einsortiert", "zurueckgelegt", "nicht_bewegt") and not liegt
-                print(f"  {status}: {v['von'][:60]} | {v['betreff'][:80]} -> {v['zielordner']}" + (f" ({grund})" if grund else ""))
+                fehler += bool(alarm) or status not in ("einsortiert", "zurueckgelegt", "nicht_bewegt", "aufgehoben") and not liegt
+                print(f"  {status}: {v['von'][:60]} | {v['betreff'][:80]} -> {thema}" + (f" ({grund})" if grund else ""))
                 if status == "in_arbeit":
                     print("Transfer unklar. Keine weiteren Mails verschoben. Mit klaeren abschließen.")
                 if alarm:
@@ -5695,6 +6427,12 @@ def cmd_sortieren(a, z):
                 for k, v in begonnen:
                     if verbuche(k, v, *_klaere_transfer(c, o, z, verlauf, k, v)):
                         return 1
+            for k, v in [(k, v) for k, v in offen if v["ordner"] not in erlaubt]:
+                # Etwa aus einem früheren Spamordner. Die übrigen Mails gehen weiter.
+                m = v.get("move_versucht") or {}
+                stelle = _verspaetet_angekommen(c, o, v, verlauf_hash(k, v), m["ziel"]) if m.get("ziel") in o else None
+                verbuche(k, v, *(("verschoben", _VERSPAETET, stelle) if stelle else ("aufgehoben", _KEINE_QUELLE, None)))
+            offen = [(k, v) for k, v in offen if v["ordner"] in erlaubt]
             frei = _freie_bewegungen(z)
             if offen and not frei:
                 print(f"{_GRENZE_ERREICHT} {len(offen)} offen.")
@@ -5781,7 +6519,7 @@ def cmd_vormerken(a, z):
     return 0
 
 
-def _thema_stand(c, o, name, kennungen):
+def _thema_stand(c, o, name, kennungen, server):
     """(Text, nutzbar) für die Übersicht."""
     try:
         real = _finde_thema(o, name)
@@ -5795,7 +6533,8 @@ def _thema_stand(c, o, name, kennungen):
         return "fehlt, wird bei Bedarf angelegt" + (" (samt " + ", ".join(f"„{x}“" for x in ober) + ")" if ober else ""), True
     if name not in kennungen:
         return "vorhanden, noch nicht benutzt", True
-    return "in Ordnung" if oeffne(c, o, real) == kennungen[name] else "ERSETZT", True
+    heute = _servername(o, real)
+    return "in Ordnung" if (oeffne(c, o, real), server.get(name, heute)) == (kennungen[name], heute) else "ERSETZT", True
 
 
 def _thema_aufnehmen(z, name):
@@ -5834,7 +6573,7 @@ def cmd_themenordner(a, z):
         print("Keine Themenordner eingestellt. Behaltene Mails bleiben liegen.")
         return 0
     with sperre(z), sitzung(z) as c:
-        o, kennungen = ordnerliste(c), _themen_kennungen(z)
+        o, kennungen, server = ordnerliste(c), _themen_kennungen(z), _themen_server(z)
         if a.bestaetigen is not None:
             if _begonnen(lade(z / "Verlauf.json", {}), "behalten"):
                 raise Stopp("Begonnene Einsortierung ungeklärt. Erst sortieren --ausfuehren.")
@@ -5845,8 +6584,8 @@ def cmd_themenordner(a, z):
                 o = _pfad_anlegen(c, o, name)
                 real = _finde_thema(o, name)
             if real is not None:
-                kennungen[name] = oeffne(c, o, real)
-            _themen_kennungen_speichern(z, kennungen)
+                kennungen[name], server[name] = oeffne(c, o, real), _servername(o, real)
+            _themen_kennungen_speichern(z, kennungen, server)
             print(f"„{name}“ bestätigt" + ("." if real is not None else ". Er fehlt und wird beim nächsten Einsortieren angelegt."))
             return 0
         if any(PFAD in n for n in THEMENORDNER):
@@ -5854,7 +6593,7 @@ def cmd_themenordner(a, z):
                   + f". Pfade stehen hier immer mit „{PFAD}“.")
         alle_nutzbar = True
         for name in THEMENORDNER:
-            stand, nutzbar = _thema_stand(c, o, name, kennungen)
+            stand, nutzbar = _thema_stand(c, o, name, kennungen, server)
             alle_nutzbar &= nutzbar
             print(f"  {name}: {stand}")
     return 0 if alle_nutzbar else 1
@@ -5880,7 +6619,19 @@ def _klaerbare_freigabe(f):
             and _uid_zahl(f.get("uid")) and _uid_zahl(f.get("uidvalidity")))
 
 
-def _buche_transfer(v, status, grund, stelle):
+def _ziel_eintragen(v, ziel, server, stelle):
+    """Wohin die Mail bewegt wurde: Name aus den Einstellungen und Name auf dem Server."""
+    v["ziel_ordner"], v["ziel_ordner_server"], v["ziel_uidvalidity"], v["ziel_uid"] = ziel, server, *stelle
+
+
+def _ziel_passt(v, server):
+    """Liegt die verschobene Mail in diesem Ordner des Servers? Release 15 schreibt den Servernamen nicht und lässt
+    einen älteren stehen. Er zählt nur, wenn er zum eingestellten Namen gehört."""
+    alt = v.get("ziel_ordner_server", server)
+    return alt == server or unicodedata.normalize("NFC", alt) != v["ziel_ordner"]
+
+
+def _buche_transfer(v, o, status, grund, stelle):
     """Ergebnis einer Klärung in den Verlaufseintrag übernehmen. Der Aufrufer speichert."""
     thema = v.get("entscheidung") == "behalten"
     if status == "nicht_bewegt" and stelle:
@@ -5888,8 +6639,8 @@ def _buche_transfer(v, status, grund, stelle):
     else:
         v.pop("move_versucht", None)
     if status == "verschoben":
-        v["ziel_ordner"] = v["zielordner"] if thema else v["transfer"]["ziel"]
-        v["ziel_uidvalidity"], v["ziel_uid"] = stelle
+        real = v["transfer"]["ziel"]
+        _ziel_eintragen(v, v["zielordner"] if thema else real, _servername(o, real), stelle)
         v["status"] = "einsortiert" if thema else "verschoben"
     elif status == "zurueckgelegt":
         v["uidvalidity"], v["uid"] = v["rueck_uidvalidity"], v["rueck_uid"] = stelle
@@ -5965,7 +6716,8 @@ def _verspaetete_rettungen(c, o, z):
         if not hd or sha(hd["roh"]) != soll or not hd["flags_ok"] or b"\\deleted" in hd["flags"]:
             continue
         neu_uid = treffer[0]
-        _rettung_verbuchen(z, f["aktion"], k, quelle, val, uid, soll, _rettung_angaben(hd["roh"]), (inbox_val, neu_uid))
+        _rettung_verbuchen(z, f["aktion"], k, quelle, val, uid, soll, _rettung_angaben(hd["roh"]), (inbox_val, neu_uid),
+                           _servername(o, quelle))
         print(f"Frühere {'Rettung' if f['aktion'] == 'retten' else 'Rückholung'} aus „{quelle}“ (UID {uid}) wurde verspätet "
               f"ausgeführt und ist jetzt verbucht (INBOX UID {neu_uid}).")
         zahl += 1
@@ -5976,6 +6728,10 @@ def cmd_klaeren(a, z):
     """Abgebrochene Bewegungen abschließen. Liest nur, bewegt nichts und sendet nichts.
 
     Eindeutige Fälle klärt der Befehl selbst. Die übrigen nur mit --vorgang und --als, nach Angabe des Nutzers."""
+    if a.anker:
+        if a.vorgang is not None or a.als is not None:
+            raise Stopp("--anker steht allein, ohne --vorgang und --als. Nichts geändert.")
+        return _anker_klaeren(z)
     if (a.vorgang is None) != (a.als is None):
         raise Stopp("--vorgang und --als gehören zusammen. Nichts geändert.")
     with sperre(z):
@@ -5989,8 +6745,12 @@ def cmd_klaeren(a, z):
             freigaben = [x for x in freigaben if x[0] == a.vorgang]
             if not transfers and not freigaben:
                 raise Stopp("Diesen ungeklärten Vorgang gibt es nicht. Nichts geändert.")
+        if a.vorgang is None:
+            for k in _offene_abmeldungen(z):
+                print(f"Eine Abmeldung ist ungeklärt, klaeren schließt sie nicht ab. Den Nutzer nach dem Ergebnis fragen, dann: "
+                      f"abmelden --klaeren --freigabe {k} --als nicht_gesendet|angenommen.")
         if not transfers and not freigaben and not _versuchte_rettungen(z):
-            print("Nichts zu klären.")
+            print("Keine Bewegung zu klären." if _offene_abmeldungen(z) else "Nichts zu klären.")
             return 0
         offen = 0
         with sitzung(z, frist=False) as c:
@@ -6062,12 +6822,12 @@ def cmd_klaeren(a, z):
                 elif a.als is not None:
                     print("   Auf dem Server eindeutig, die Angabe --als wurde nicht gebraucht.")
                 if transfer:
-                    _buche_transfer(v, status, grund, stelle)
+                    _buche_transfer(v, o, status, grund, stelle)
                     schreibe(z / "Verlauf.json", verlauf)
                 elif status == "verschoben":
                     hd = next(hd for u, hd in lage["kopien"] if u == stelle[1])
                     _rettung_verbuchen(z, v["aktion"], k, quelle, v["uidvalidity"], v["uid"], soll,
-                                       _rettung_angaben(hd["roh"]), stelle)
+                                       _rettung_angaben(hd["roh"]), stelle, _servername(o, quelle))
                     verlauf = lade(z / "Verlauf.json", {})
                 else:
                     if status == "nicht_bewegt":
@@ -6130,6 +6890,12 @@ def cmd_freigabe_verwerfen(a, z):
     return 0
 
 
+def _offene_abmeldungen(z):
+    """Freigaben abgebrochener Abmeldungen dieses Kontos. Nur abmelden --klaeren schließt sie ab."""
+    return [k for k, f in _freigaben(z).items() if (f.get("konto"), f.get("aktion")) == (KONTO, "abmelden")
+            and f.get("status") in ("in_arbeit", "unklar")]
+
+
 def _erstelle_freigabe(z, aktion, ordner, val, uid, mail_sha, ziel):
     reg = lade(z / "Freigaben.json", {})
     erledigt = set(reg) - set(_freigaben(z))
@@ -6140,12 +6906,12 @@ def _erstelle_freigabe(z, aktion, ordner, val, uid, mail_sha, ziel):
         if (alt.get("konto"), alt.get("aktion"), alt.get("ordner"), alt.get("uidvalidity"),
                 alt.get("uid"), alt.get("mail_sha256")) != (KONTO, aktion, ordner, val, uid, mail_sha):
             continue
-        if alt.get("status") == "in_arbeit":
-            raise Stopp("Letzter Versuch ungeklärt (in_arbeit). Erst klaeren ausführen.")
-        if alt.get("status") == "unklar":
-            raise Stopp(f"Letzter Versuch ungeklärt (status=unklar, Freigabe-ID {key}). "
+        if alt.get("status") == "unklar" or (aktion == "abmelden" and alt.get("status") == "in_arbeit"):
+            raise Stopp(f"Letzter Versuch ungeklärt (status={alt['status']}, Freigabe-ID {key}). "
                         f"Erst Ergebnis prüfen und mit 'abmelden --klaeren --freigabe {key} "
                         "--als nicht_gesendet|angenommen' klären.")
+        if alt.get("status") == "in_arbeit":
+            raise Stopp("Letzter Versuch ungeklärt (in_arbeit). Erst klaeren ausführen.")
         versucht = alt.get("move_versucht") or versucht
         del reg[key]
     fid = secrets.token_hex(16)
@@ -6224,7 +6990,7 @@ def _rettung_angaben(roh):
     return {"von": von, "betreff": betreff, "echt": echt, "anhaenge": anhaenge, "unlesbar": unlesbar}
 
 
-def _rettung_verbuchen(z, aktion, fid, quelle, val, uid, h, angaben, stelle, alarm=None):
+def _rettung_verbuchen(z, aktion, fid, quelle, val, uid, h, angaben, stelle, servername, alarm=None):
     """Erfolgte Rettung oder Rückholung in Verlauf und Lernregeln festhalten, danach die Freigabe entfernen."""
     ziel_status = "gerettet" if aktion == "retten" else "zurueckgeholt"
     grund_text = f"auf Wunsch von {NUTZER} " + ("aus Junk in INBOX gerettet" if aktion == "retten" else "zurückgeholt")
@@ -6232,12 +6998,13 @@ def _rettung_verbuchen(z, aktion, fid, quelle, val, uid, h, angaben, stelle, ala
     verlauf = lade(z / "Verlauf.json", {})
     lern = _lern_laden(z, verlauf)
     lern_vorher = json.loads(json.dumps(lern))
-    alt_k, alt = verlauf_nach_instanz_oder_hash(verlauf, quelle, val, uid, h)
+    alt_k, alt = verlauf_nach_instanz_oder_hash(verlauf, servername, val, uid, h)
     if _eigener_eintrag(alt) is None and aktion == "zurueckholen":
         # Nach verschieben steht die Mail unter ihrer Quelle im Verlauf, der Zielort in ziel_*.
         alt_k, alt = next(((k, v) for k, v in verlauf.items()
                            if isinstance(v, dict) and _eigener_eintrag(v) and v.get("status") == "verschoben"
                            and (v.get("ziel_ordner"), v.get("ziel_uidvalidity"), v.get("ziel_uid")) == (quelle, val, uid)
+                           and _ziel_passt(v, servername)
                            and verlauf_hash(k, v) == h), (alt_k, alt))
     alt = _eigener_eintrag(alt) or {"sha256": h, "von": angaben["von"], "betreff": angaben["betreff"], "art": "sonstiges"}
     neu_val, neu_uid = stelle
@@ -6246,13 +7013,13 @@ def _rettung_verbuchen(z, aktion, fid, quelle, val, uid, h, angaben, stelle, ala
     neu_e = {**alt, "konto_hash": _konto_hash(), "sha256": h, "ordner": "INBOX", "uidvalidity": neu_val, "uid": neu_uid,
              "entscheidung": "behalten", "status": ziel_status, "grund": grund_text, "status_utc": jetzt(),
              "freigabe": {"id": fid, "quelle": quelle_iid}}
-    for k in ("zielordner", "sortierung", "ziel_ordner", "ziel_uidvalidity", "ziel_uid", "rueck_uidvalidity", "rueck_uid",
+    for k in ("zielordner", "sortierung", "ziel_ordner", "ziel_ordner_server", "ziel_uidvalidity", "ziel_uid", "rueck_uidvalidity", "rueck_uid",
               "status_grund", "quellalarm", "transfer", "lern_token", "nicht_lesbar", "move_versucht", "klaerung"):
         neu_e.pop(k, None)
     if angaben["unlesbar"]:
         neu_e["nicht_lesbar"] = True
     # Alte Prüflisten nennen die frühere Stelle. Dort wird die Mail nicht neu entschieden.
-    frueher = [k for k in (*(alt.get("fruehere_instanzen") or []), alt_k, quelle_iid)
+    frueher = [k for k in (*(alt.get("fruehere_instanzen") or []), alt_k, instanz_id(servername, val, uid, h))
                if isinstance(k, str) and "|" in k and k != neu_iid]
     neu_e["fruehere_instanzen"] = list(dict.fromkeys(frueher))[-20:]
     if alarm:
@@ -6317,7 +7084,8 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, quell_attr=No
         print(f"{status} {grund}".strip())
         if status == "verschoben":
             alarm = info_move.get("quellalarm")
-            _rettung_verbuchen(z, aktion, a.freigabe, quell_real, val, a.uid, h, angaben, z_info or (val, a.uid), alarm)
+            _rettung_verbuchen(z, aktion, a.freigabe, quell_real, val, a.uid, h, angaben, z_info or (val, a.uid),
+                               _servername(o, quell_real), alarm)
             if alarm:
                 print(f"ALARM: Quellordner nach MOVE unerwartet verändert. {NUTZER} melden.")
                 return 1
@@ -6359,7 +7127,7 @@ def _testmail_sperre(z, ordner, val, uid, digest=None):
 
 
 def cmd_zurueckholen(a, z):
-    quelle = a.ordner or ZIEL
+    quelle = unicodedata.normalize("NFC", a.ordner or ZIEL)  # Einstellungen stehen immer in dieser Form.
     if quelle not in dict.fromkeys((ZIEL, testordner(), *FRUEHERE_ZIEL)):
         raise Stopp("zurueckholen nur aus dem Zielordner oder einem früheren Zielordner.")
     return _in_inbox_retten_oder_zurueckholen(a, z, quelle, "zurueckholen")
@@ -6537,7 +7305,9 @@ def cmd_abmelden(a, z):
         reg = lade(z / "Abmeldungen.json", {"eintraege": []})
         with sitzung(z) as c:
             o = ordnerliste(c)
-            if a.ordner.casefold() == "junk" or (a.ordner in o and b"\\junk" in o[a.ordner][1]):
+            if a.ordner.casefold() != "junk":
+                a.ordner = waehle_ordner(o, a.ordner)
+            if a.ordner.casefold() == "junk" or b"\\junk" in o[a.ordner][1]:
                 raise Stopp("Abmeldung aus dem Spamordner (Junk) ist nicht erlaubt.")
             val = oeffne(c, o, a.ordner)
             roh, _, _ = hole(c, a.uid, "BODY.PEEK[]")
@@ -6656,6 +7426,10 @@ def cmd_abmeldungen(a, z):
                     for soll_name in UEBERWACHT:
                         _pruefe_frist(c)
                         name = finde_ordner(o, soll_name, attr_map.get(soll_name))
+                        if any(n == unicodedata.normalize("NFC", name or soll_name) for n, _ in _zwillinge(o)):
+                            fehlende_ordner.append(f"{soll_name} (mehrere Ordner mit diesem Namen, höchstens einer geprüft)")
+                            if not name:
+                                continue
                         if not name:
                             if soll_name not in FRUEHERE_ZIEL:
                                 fehlende_ordner.append(soll_name)
@@ -6724,7 +7498,7 @@ def cmd_abmeldungen(a, z):
                                     if ab_ts:
                                         if dt.datetime.fromisoformat(wann_utc) <= dt.datetime.fromisoformat(ab_ts):
                                             continue
-                                inst = verlauf.get(instanz_id(name, val, uid, h_roh))
+                                inst = verlauf.get(instanz_id(_servername(o, name), val, uid, h_roh))
                                 k = inst.get("art") if inst else art_sha.get(h_roh)
                                 if tage == 0 and not ab_ts:
                                     k = None
@@ -6906,6 +7680,9 @@ def main(argv=None):
     x = s.add_parser("klaeren", help="Abgebrochene Bewegungen nur lesend prüfen und abschließen. Bewegt nichts.")
     x.add_argument("--vorgang", metavar="ID", help="Ein nicht eindeutiger Vorgang aus der Ausgabe von klaeren")
     x.add_argument("--als", choices=("angekommen", "nicht_bewegt", "erledigt"), help="Angabe des Nutzers zu diesem Vorgang")
+    x.add_argument("--anker", action="store_true", help="Testmail und MOVE-Nachweis lesend in allen Ordnern prüfen")
+    x = s.add_parser("anker-erneuern", help="MOVE-Nachweis nach klaeren --anker wiederherstellen. Ohne --ausfuehren nur Plan.")
+    x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe")
     x = s.add_parser("freigabe-verwerfen"); x.add_argument("--freigabe", required=True)
     x = s.add_parser("abmelden"); x.add_argument("--ordner"); x.add_argument("--uid", type=int); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--freigabe")
     x.add_argument("--klaeren", action="store_true", help="Unklare Abmelde-Freigabe nach Prüfung durch den Nutzer abschließen")

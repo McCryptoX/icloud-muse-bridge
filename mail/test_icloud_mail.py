@@ -238,6 +238,14 @@ class Sitzung(socketserver.StreamRequestHandler):
                     else:
                         aus("* SEARCH " + " ".join(map(str, tr)))
                     aus(t + " OK fertig")
+                elif bef == "FETCH" and "," in teile[2]:
+                    # Köpfe mehrerer Mails in einem Abruf, wie bei der Suche nach der Testmail.
+                    assert "BODY.PEEK[HEADER.FIELDS (" in rest
+                    for u in map(int, teile[2].split(",")):
+                        if u in aktuell["mails"]:
+                            roh = aktuell["mails"][u][0].split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                            aus(f"* 1 FETCH (UID {u} BODY[HEADER.FIELDS (FROM SUBJECT)] {{{len(roh)}}}".encode() + b"\r\n" + roh + b")")
+                    aus(t + " OK fertig")
                 elif bef == "FETCH":
                     u = int(teile[2])
                     x = aktuell["mails"].get(u)
@@ -338,7 +346,8 @@ class MailTestBasis(unittest.TestCase):
         self.addCleanup(self.s.shutdown)
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
-        self.z = Path(t.name)
+        self.z = Path(t.name) / "zustand"  # Der Ordner darüber gehört nur diesem Test, auch bei parallelen Läufen.
+        self.z.mkdir(mode=0o700)
         p = mock.patch.dict(os.environ, {
             "ICLOUD_APP_PASSWORT": PW,
             "ICLOUD_MAIL_TESTMODUS": "1",
@@ -5451,7 +5460,9 @@ class TestUnterordner(MailTestBasis):
         v[iid] = {**v[e["instanz_id"]], "sha256": h, "ordner": "Finanzen/Rechnungen", "uidvalidity": 7, "uid": uid,
                   "zielordner": "Finanzen/Steuer", "sortierung": "offen"}
         m.schreibe(self.z / "Verlauf.json", v)
-        self.assertIn("Quellordner ist weder INBOX", self.ausfuehren(1))
+        self.assertIn("aufgehoben", self.ausfuehren())
+        self.assertNotIn("sortierung", self.verlauf()[iid])
+        self.assertEqual(self.anzahl("Finanzen/Rechnungen"), 1)
         self.assertEqual(self.lauf("zurueckholen", "--ordner", "Finanzen/Rechnungen", "--uid", uid), 1)
         self.assertEqual((self.moves(), self.anzahl("Finanzen/Rechnungen")), ([], 1))
 
@@ -5955,6 +5966,1630 @@ class TestZielordnerFrei(MailTestBasis):
         self.assertEqual(self.lauf("zielordner", "--anlegen"), 1)
         self.assertIn("Trennzeichen", self.aus)
         self.assertEqual(self.aendernd(), [])
+
+
+class TestAnker(MailTestBasis):
+    """klaeren --anker nennt genau einen Zustand, anker-erneuern stellt den MOVE-Nachweis nach Freigabe wieder her."""
+    setUp, lege, bereit, box, setze, werbung, entscheide, aendernd = (
+        getattr(TestZielordnerFrei, n) for n in ("setUp", "lege", "bereit", "box", "setze", "werbung", "entscheide",
+                                                 "aendernd"))
+    NEU, ROH, KORB = TestZielordnerFrei.NEU, TestZielordnerFrei.ROH, "Deleted Messages"
+
+    def lauf(self, *args):
+        m.ZIEL, m.TESTORDNER, m.FRUEHERE_ZIEL, m.THEMENORDNER = m.ZIEL_STANDARD, None, (), ()
+        return super().lauf(*args)
+
+    def mails(self, name="Gefiltert"):
+        return self.s.ordner[name]["mails"]
+
+    def probemail(self):
+        return next(iter(self.mails().values()))
+
+    def in_ordner(self, name, uid=70, mail=None):
+        self.mails(name)[uid] = copy.deepcopy(mail or self.probemail())
+
+    def anker(self, zustand, handgriff=""):
+        """Diagnose mit erwartetem Zustand. Sie darf nichts ändern."""
+        vorher = {p.name: p.read_bytes() for p in self.z.iterdir() if p.suffix == ".json"}
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("klaeren", "--anker"), 0 if zustand in ("eindeutig", "nicht nötig") else 1, self.aus)
+        self.assertIn(f"Anker: {zustand}\n", self.aus)
+        self.assertIn(handgriff, self.aus)
+        self.assertIn("Nächster Handgriff: ", self.aus)
+        self.assertIn("nichts geändert", self.aus)
+        self.assertEqual(self.aendernd(), [])
+        self.assertEqual({p.name: p.read_bytes() for p in self.z.iterdir() if p.suffix == ".json"}, vorher)
+
+    def plan(self, text):
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("anker-erneuern"), 0, self.aus)
+        self.assertIn(text, self.aus)
+        self.assertEqual(self.aendernd(), [])
+        return self.freigabe_id()
+
+    def erneuere(self, text, befehle):
+        """Plan, Freigabe, Ausführung. befehle: erwartete ändernde IMAP-Befehle, ohne UID und Ordner."""
+        fid = self.plan(text)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.assertEqual([b.split(" ")[0] if b.startswith("APPEND") else " ".join(b.split(" ")[:2]) for b in self.aendernd()],
+                         befehle)
+        self.assertEqual(m.lade(self.z / "Freigaben.json", {}), {})
+        self.gesund()
+
+    def gesund(self):
+        self.anker("eindeutig")
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.assertTrue(self.aus.startswith("MOVE-Anker: in Ordnung"), self.aus)
+        self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
+
+    def sperrt_ohne_weg(self, zustand, handgriff):
+        self.anker(zustand, handgriff)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("anker-erneuern"), 1)
+        self.assertNotIn("Freigabe-ID:", self.aus)
+        self.assertEqual(self.aendernd(), [])
+
+    def test_plan_gilt_nicht_fuer_einen_gleich_aussehenden_ordner(self):
+        self.bereit()
+        self.s.ordner.pop("Gefiltert")
+        self.box(self.ROH, 777)
+        self.setze(zielordner=self.NEU)
+        fid = self.plan("Eine neue Testmail")
+        zerlegt = m.utf7_schreiben(unicodedata.normalize("NFD", self.NEU)).decode()
+        self.assertNotEqual(zerlegt, self.ROH)
+        self.s.ordner["Umbenannt"] = self.s.ordner.pop(self.ROH)
+        self.box(zerlegt, 777)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid), 1)
+        self.assertIn("stimmt nicht mit aktuellem Stand", self.aus)
+        self.assertEqual(self.aendernd(), [])
+
+    def fremd_bot(self):
+        """30.12.2026: Zielordner gelöscht, Testmail im Papierkorb und als Kopie im neuen Zielordner."""
+        alt = self.s.ordner.pop("Gefiltert")["mails"]
+        kopie = next(iter(alt.values()))
+        self.box(self.ROH, 777)
+        self.in_ordner(self.ROH, 50, kopie)
+        self.in_ordner(self.KORB, 7, kopie)
+        self.setze(zielordner=self.NEU)
+
+    MOVES = ["UID MOVE", "UID MOVE"]
+
+    def test_eindeutig(self):
+        self.bereit()
+        self.gesund()
+        self.assertEqual(self.lauf("anker-erneuern"), 0)
+        self.assertNotIn("Freigabe-ID:", self.aus)
+        self.assertFalse((self.z / "Freigaben.json").exists())
+
+    def test_fehlendes_ziel_bei_gutem_frueherem_anker(self):
+        self.bereit()
+        self.setze(zielordner=self.NEU)
+        self.sperrt_ohne_weg("Ziel fehlt", "zielordner --anlegen")
+        self.assertIn("Verschieben: gesperrt.", self.aus)
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        self.anker("eindeutig", "zielordner --umziehen")
+        self.assertIn("Verschieben: läuft weiter.", self.aus)
+
+    def test_ordner_geloescht_testmail_im_papierkorb_und_im_neuen_ziel(self):
+        self.bereit()
+        self.fremd_bot()
+        self.assertEqual(self.lauf("verbindung"), 1)
+        self.assertTrue(self.aus.startswith("MOVE-Anker: GESPERRT"), self.aus)
+        self.anker("Ordner fehlt", "anker-erneuern")
+        self.assertIn("im Papierkorb, zählt nicht", self.aus)
+        self.erneuere("Im Postfach ändert sich nichts", [])
+        self.werbung()
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(len(self.mails(self.ROH)), 2)
+        self.assertEqual(len(self.mails(self.KORB)), 1)
+
+    def test_testmail_fehlt(self):
+        for im_papierkorb in (False, True):
+            with self.subTest(im_papierkorb=im_papierkorb):
+                self.setUp()
+                self.bereit()
+                if im_papierkorb:
+                    self.in_ordner(self.KORB)
+                self.mails().clear()
+                self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+                self.assertTrue(self.aus.startswith("MOVE-Anker: WARNUNG"), self.aus)
+                self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+                self.assertIn("klaeren --anker", self.aus)
+                self.anker("fehlt", "anker-erneuern")
+                self.assertIn("Verschieben: läuft weiter.", self.aus)
+                alt = (self.z / "MoveNachweis.json").read_bytes()
+                self.erneuere("neue Testmail", ["APPEND", *self.MOVES])
+                self.assertEqual((self.z / "MoveNachweis.alt.json").read_bytes(), alt)
+                self.assertEqual(len(self.mails()), 1)
+                self.assertEqual(len(self.mails(self.KORB)), int(im_papierkorb))
+
+    def test_papierkorb_nur_bei_anker_erneuern_ausgenommen(self):
+        self.bereit()
+        self.in_ordner(self.KORB)
+        self.s.ordner.pop("Gefiltert")
+        self.box("Gefiltert", 500)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("move-test", "--ersetzen", "--ausfuehren"), 1)
+        self.assertIn("Keine zweite Testmail", self.aus)
+        self.assertEqual(self.aendernd(), [])
+        self.erneuere("neue Testmail", ["APPEND", *self.MOVES])
+
+    def test_unterordner_des_papierkorbs_zaehlt_als_papierkorb(self):
+        self.bereit()
+        self.box(self.KORB + "/Alt", 41)
+        self.box("Deleted Messages 2", 42)
+        self.in_ordner(self.KORB + "/Alt")
+        self.anker("eindeutig")
+        self.in_ordner("Deleted Messages 2")
+        self.sperrt_ohne_weg("mehrfach", "genau eine")
+
+    def test_mehrfach_und_falscher_ordner(self):
+        self.bereit()
+        self.box("Haus", 60)
+        self.in_ordner("Haus")
+        self.sperrt_ohne_weg("mehrfach", "genau eine Testmail in „Gefiltert“")
+        testmail = copy.deepcopy(self.probemail())
+        self.mails().clear()
+        self.sperrt_ohne_weg("falscher Ordner", "aus „Haus“ in „Gefiltert“")
+        self.mails("Haus").clear()
+        self.in_ordner("Gefiltert", 95, testmail)  # vom Nutzer zurückgelegt: neue UID, Nachweis zeigt ins Leere
+        self.anker("neue Stelle", "anker-erneuern")
+        self.erneuere("Im Postfach ändert sich nichts", [])
+
+    def test_kennung_gewechselt(self):
+        for ordner, plan, befehle in (("INBOX", "Keine neue Mail", self.MOVES),
+                                      ("Gefiltert", "Im Postfach ändert sich nichts", [])):
+            with self.subTest(ordner=ordner):
+                self.setUp()
+                self.bereit()
+                self.s.ordner[ordner]["val"] = 4711
+                self.assertEqual(self.lauf("verbindung"), 1)
+                self.anker("Kennung gewechselt", "anker-erneuern")
+                self.assertIn("Verschieben: gesperrt.", self.aus)
+                self.erneuere(plan, befehle)
+                self.werbung()
+                self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+
+    def test_markierte_testmail(self):
+        for flag in (r"\Flagged", r"\Deleted"):
+            with self.subTest(flag=flag):
+                self.setUp()
+                self.bereit()
+                self.probemail()[1].add(flag)
+                self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+                self.assertTrue(self.aus.startswith("MOVE-Anker: WARNUNG"), self.aus)
+                self.sperrt_ohne_weg("markiert", "entfernt in „Gefiltert“")
+
+    def test_fremde_mail_die_wie_eine_testmail_aussieht(self):
+        self.bereit()
+        self.mails().clear()
+        self.box("Haus", 60)
+        self.s.neu("Haus", mail("Freund <f@example.test>", "AW: Muse MOVE test von gestern"))
+        self.sperrt_ohne_weg("fehlt", "in den Papierkorb")
+        self.assertIn("ähnliche Mail, keine Testmail", self.aus)
+        self.in_ordner(self.KORB, 5, self.mails("Haus").pop(90))
+        self.erneuere("neue Testmail", ["APPEND", *self.MOVES])
+
+    def test_fremde_geloescht_markierte_mail_sperrt(self):
+        self.bereit()
+        self.mails().clear()
+        self.s.neu("INBOX", mail("A <a@example.test>", "x"), [r"\Deleted"])
+        self.sperrt_ohne_weg("fehlt", "als gelöscht markiert")
+
+    def test_zielordner_fehlt(self):
+        self.bereit()
+        self.s.ordner.pop("Gefiltert")
+        self.sperrt_ohne_weg("fehlt", "zielordner --anlegen")
+
+    def test_ohne_nachweis(self):
+        self.start(move_capability=False)
+        self.box("Gefiltert", 99)
+        self.anker("kein Nachweis", "anker-erneuern")
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.assertTrue(self.aus.startswith("MOVE-Anker: kein Nachweis"), self.aus)
+        self.erneuere("neue Testmail", ["APPEND", *self.MOVES])
+        self.start(move_capability=True)
+        self.anker("nicht nötig")
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.assertTrue(self.aus.startswith("MOVE-Anker: nicht nötig"), self.aus)
+
+    def test_ohne_erkennbaren_papierkorb_zaehlt_jede_kopie(self):
+        self.bereit()
+        self.s.ordner["Weg"] = self.s.ordner.pop(self.KORB)
+        self.s.ordner["Weg"]["attrs"] = []
+        self.in_ordner("Weg")
+        self.sperrt_ohne_weg("mehrfach", "genau eine")
+
+    def test_freigabe_gilt_genau_fuer_den_gezeigten_stand(self):
+        self.bereit()
+        self.mails().clear()
+        alt = self.plan("neue Testmail")
+        fid = self.plan("neue Testmail")
+        self.s.befehle.clear()
+        for f in ([], ["--freigabe", alt], ["--freigabe", "0" * 32]):
+            self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", *f), 1)
+        self.s.ordner["INBOX"]["val"] = 4711
+        self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid), 1)
+        self.assertIn("stimmt nicht mit aktuellem Stand überein", self.aus)
+        self.assertEqual(self.aendernd(), [])
+        self.assertEqual(self.lauf("freigabe-verwerfen", "--freigabe", fid), 0, self.aus)
+
+    def test_offener_transfer_sperrt_offene_vormerkung_nicht(self):
+        self.bereit()
+        self.werbung()
+        self.mails().clear()
+        fid = self.plan("neue Testmail")
+        verlauf = m.lade(self.z / "Verlauf.json", {})
+        gesperrt = copy.deepcopy(verlauf)
+        next(iter(gesperrt.values())).update(status="in_arbeit")
+        m.schreibe(self.z / "Verlauf.json", gesperrt)
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid), 1)
+        self.assertIn("Erst klaeren", self.aus)
+        self.assertEqual(self.aendernd(), [])
+        m.schreibe(self.z / "Verlauf.json", verlauf)
+        for aktion in ("retten", "zurueckholen"):
+            with m.sperre(self.z):
+                offen = m._erstelle_freigabe(self.z, aktion, "INBOX", 1, 1, "5" * 64, "beispiel.test")
+                m._setze_freigabe_status(self.z, offen, "in_arbeit")
+            self.assertEqual(self.lauf("anker-erneuern"), 1)
+            self.assertIn("Erst klaeren", self.aus)
+            reg = m.lade(self.z / "Freigaben.json", {})
+            del reg[offen]
+            m.schreibe(self.z / "Freigaben.json", reg)
+        with m.sperre(self.z):  # klaeren ist für Abmeldungen nicht zuständig, also sperren sie auch nicht.
+            ab = m._erstelle_freigabe(self.z, "abmelden", "INBOX", 1, 1, "4" * 64, "beispiel.test")
+            m._setze_freigabe_status(self.z, ab, "unklar")
+        self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+
+    def test_nur_die_testmail_wird_bewegt(self):
+        self.bereit()
+        self.s.neu("INBOX", mail("A <a@example.test>", "bleibt"))
+        self.s.neu(self.KORB, mail("B <b@example.test>", "bleibt auch"))
+        self.s.neu("Gefiltert", mail("C <c@example.test>", "bleibt hier"))
+        vorher = {n: {u: x[0] for u, x in o["mails"].items() if b"Muse MOVE test" not in x[0]} for n, o in self.s.ordner.items()}
+        self.s.ordner["INBOX"]["val"] = 4711
+        self.erneuere("Keine neue Mail", self.MOVES)
+        self.assertEqual({n: {u: x[0] for u, x in o["mails"].items() if b"Muse MOVE test" not in x[0]}
+                          for n, o in self.s.ordner.items()}, vorher)
+        self.assertFalse(any(re.search(r"\b(EXPUNGE|COPY|STORE|CLOSE|DELETE|CREATE)\b", b) for b in self.s.befehle))
+
+    def test_testmail_mit_zusaetzlichem_crlf_wie_bei_icloud(self):
+        fid = self._lage("neu")
+        self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid), 0, self.aus)
+        self.assertTrue(self.probemail()[0].endswith(b".\r\n\r\n"))
+        self.gesund()
+        self.s.ordner["INBOX"]["val"] = 99
+        self.erneuere("Keine neue Mail", self.MOVES)
+
+    def test_gesamtfrist_endet_ohne_befund(self):
+        self.bereit()
+        echt, zahl = m._pruefe_frist, []
+
+        def frist(c):
+            zahl.append(1)
+            if len(zahl) > 2:
+                raise m.LaufzeitAbgelaufen(m._FRIST_MELDUNG)
+            echt(c)
+        with mock.patch.object(m, "_pruefe_frist", frist):
+            self.assertEqual(self.lauf("klaeren", "--anker"), 1)
+        self.assertIn("Anker: nicht bestimmt. Gesamtfrist nach 2 Ordnern", self.aus)
+        self.assertEqual(self.aendernd(), [])
+
+    def test_anker_nur_allein(self):
+        self.bereit()
+        self.assertEqual(self.lauf("klaeren", "--anker", "--vorgang", "x", "--als", "erledigt"), 1)
+        self.assertIn("steht allein", self.aus)
+
+    def test_abgebrochener_umzug_ohne_testmail(self):
+        self.bereit()
+        self.box(self.ROH, 88)
+        self.setze(zielordner=self.NEU)
+        self.s.move = False  # Server lehnt den MOVE ab, der Umzug bleibt vermerkt.
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.s.move = True
+        self.assertIn("umzug", m.lade(self.z / "MoveNachweis.json", {}))
+        self.anker("falscher Ordner", "zielordner --umziehen")
+        self.mails().clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.erneuere("neue Testmail", ["APPEND", *self.MOVES])
+
+    def ausfuehren(self, fid, code):
+        rc = self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid)
+        self.s.hook = None
+        self.assertEqual(rc, code, self.aus)
+
+    def lege_um(self, von, nach):
+        uid = next(u for u, x in self.mails(von).items() if b"Muse MOVE test" in x[0])
+        self.s.neu(nach, *self.mails(von).pop(uid)[:3])
+
+    def test_ordner_waehrend_der_erneuerung_ersetzt(self):
+        fid = self._lage("verankern")
+        self.s.befehle.clear()
+
+        def inbox(b, rest, s, name, aktuell):
+            if len(s.befehle) == 8:
+                s.ordner["INBOX"]["val"] = 222
+        self.s.hook = inbox
+        self.ausfuehren(fid, 1)
+        self.assertNotIn("Anker erneuert.", self.aus)
+        self._heile()
+        self.setUp()
+        self.bereit()
+        self.lege_um("Gefiltert", "Gefiltert")
+        fid = self.plan("Im Postfach ändert sich nichts")
+        self.s.befehle.clear()
+
+        def ziel(b, rest, s, name, aktuell):
+            if b == "LIST" and len(s.befehle) > 5:
+                s.ordner["Vorher"] = s.ordner.pop("Gefiltert")
+                self.box("Gefiltert", 778)
+                s.neu("Gefiltert", mail("A <a@example.test>", "Andere Mail"))
+        self.s.hook = ziel
+        self.ausfuehren(fid, 1)
+        self.assertIn("hat sich das Postfach geändert", self.aus)
+        self.assertNotIn("Anker erneuert.", self.aus)
+        self.sperrt_ohne_weg("falscher Ordner", "aus „Vorher“ in „Gefiltert“")
+        self.lege_um("Vorher", "Gefiltert")
+        self._heile()
+
+    def test_posteingang_ersetzt_direkt_vor_dem_umschreiben(self):  # Stopp vor dem Schreiben, nicht erst danach
+        fid = self._lage("verankern")
+        vorher = m.lade(self.z / "MoveNachweis.json", {})
+        echt = m._test_quelle
+
+        def quelle(*k, **kw):
+            try:
+                return echt(*k, **kw)
+            finally:
+                self.s.ordner["INBOX"]["val"] = 222
+        with mock.patch.object(m, "_test_quelle", quelle):
+            self.ausfuehren(fid, 1)
+        self.assertIn("gerade ersetzt. Nichts geändert.", self.aus)
+        self.assertEqual(m.lade(self.z / "MoveNachweis.json", {}), vorher)
+        self._heile()
+
+    def test_nur_die_kopie_des_nachweises_ist_da(self):  # Stand einer früheren Fassung, abgebrochen zwischen beiden Schritten
+        self.bereit()
+        (self.z / "MoveNachweis.json").rename(self.z / "MoveNachweis.alt.json")
+        self.anker("Test abgebrochen", "anker-erneuern")
+        self.assertIn("der alte Nachweis ist aufgehoben", self.aus)
+        self.erneuere("Keine neue Mail", self.MOVES)
+
+    def test_angekommene_testmail_mit_zusaetzlichem_zeilenende_beendet_das_warten(self):
+        fid = self._lage("neu")
+
+        def abriss(roh):
+            self.s.neu("Gefiltert", roh + b"\r\n")
+            raise ConnectionResetError("Abriss")
+        self.s.append_transform = abriss
+        self.ausfuehren(fid, 1)
+        self.s.append_transform = lambda roh: roh
+        self.anker("Test abgebrochen", "anker-erneuern")
+        self.assertNotIn("Frühestens um", self.aus)
+        self.erneuere("Keine neue Mail", self.MOVES)
+
+    def test_alte_testmail_kehrt_kurz_vor_append_zurueck(self):
+        fid = self._lage("neu")
+
+        def zurueck(b, rest, s, name, aktuell):
+            if b == "APPEND":
+                self.lege_um(self.KORB, "INBOX")
+        self.s.hook = zurueck
+        self.ausfuehren(fid, 1)
+        self.assertIn("Anker: mehrfach", self.aus)
+        self.assertNotIn("Anker erneuert.", self.aus)
+        self.sperrt_ohne_weg("mehrfach", "gleich welche")
+        self.assertIn("Testmail aus einem anderen Test", self.aus)
+        # Der Nutzer behält ausgerechnet die alte. Auch damit geht es weiter.
+        self.lege_um("Gefiltert", self.KORB)
+        self.anker("falscher Ordner")
+        self.lege_um("INBOX", "Gefiltert")
+        self.anker("andere Testmail", "anker-erneuern")
+        self.erneuere("Keine neue Mail", self.MOVES)
+
+    def test_verspaetetes_append_nach_abbruch(self):
+        for ankunft in ("in der Wartezeit", "danach"):
+            with self.subTest(ankunft):
+                fid = self._lage("neu")
+                offen = []
+
+                def haengt(roh):
+                    offen.append(roh)
+                    raise ConnectionResetError("Abriss")
+                self.s.append_transform = haengt
+                self.ausfuehren(fid, 1)
+                self.s.append_transform = lambda roh: roh
+                self.sperrt_ohne_weg("Test abgebrochen", "Frühestens um")
+                if ankunft == "danach":
+                    self.warten()
+                    fid = self.plan("neue Testmail")
+
+                    def spaet(b, rest, s, name, aktuell):
+                        if b == "APPEND":
+                            s.neu("Gefiltert", offen[0])
+                    self.s.hook = spaet
+                    self.ausfuehren(fid, 1)
+                    self.sperrt_ohne_weg("mehrfach", "genau eine")
+                    self.lege_um("Gefiltert", self.KORB)
+                    self._heile()
+                else:
+                    self.s.neu("Gefiltert", offen[0])
+                    self.anker("Test abgebrochen", "anker-erneuern")
+                    self.erneuere("Keine neue Mail", self.MOVES)
+
+    def test_abbruch_vor_dem_append_braucht_keine_wartezeit(self):
+        self.bereit()
+        self.fremd_bot()
+        self.mails(self.ROH).clear()
+        with mock.patch.object(m, "_testordner_vergessen", side_effect=OSError(errno.ENOSPC, "voll")):
+            fid = self.plan("neue Testmail")
+            self.ausfuehren(fid, 1)
+        self.assertEqual(m.lade(self.z / "MoveNachweis.json", {})["phase"], "vor_append")
+        self.assertIn("testordner", m.lade(self.z / "einstellungen.json", {}))
+        self.assertFalse(any(b.startswith("APPEND") for b in self.s.befehle))
+        self.assertEqual(self.lauf("update-bereit"), 1)
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 1)  # ohne --ersetzen bleibt es streng
+        self.erneuere("neue Testmail", ["APPEND", *self.MOVES])
+
+    def test_unbestaetigter_zielordner_gibt_keine_entwarnung(self):
+        self.bereit()
+        m.schreibe(self.z / "Zielordner.json", {"name": "Gefiltert", "uidvalidity": 44, "zeit_utc": m.jetzt()})
+        self.sperrt_ohne_weg("Ziel nicht bestätigt", "Nach seinem Ja: zielordner.")
+        self.assertIn("Verschieben: gesperrt.", self.aus)
+        self.assertEqual(self.lauf("verbindung"), 0)
+        self.assertIn("noch nicht bestätigt", self.aus)
+        self.assertIn("Voraussetzungen fehlen", self.aus)
+        self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+        self.gesund()
+
+    def test_letzter_bestaetigter_nachweis_bleibt_gesichert(self):
+        fid = self._lage("wiederholen")
+        gut = m.lade(self.z / "MoveNachweis.json", {})
+        self.s.abbruch_bei = "move_nach"
+        self.ausfuehren(fid, 1)
+        self.lege_um("INBOX", "Gefiltert")
+        self.erneuere("Keine neue Mail", self.MOVES)
+        self.assertEqual(m.lade(self.z / "MoveNachweis.alt.json", {}), gut)
+
+    def test_nicht_lesbar_ist_nie_aehnlich_oder_fehlend(self):
+        for kopie in (True, False):
+            with self.subTest(kopie=kopie):
+                self.setUp()
+                self.bereit()
+                if kopie:
+                    self.box("Kopie", 456)
+                    self.in_ordner("Kopie", 91)
+
+                def gemischt(b, rest, s, name, aktuell):
+                    s.gemischtes_fetch = (b"* 2 FETCH (UID 91 BODY[] {1}\r\nx)"
+                                          if "BODY.PEEK[]" in rest and name == ("Kopie" if kopie else "Gefiltert") else None)
+                self.s.hook = gemischt
+                self.sperrt_ohne_weg("nicht bestimmt", "später wiederholen")
+                self.assertIn("UID 91 in „" + ("Kopie" if kopie else "Gefiltert"), self.aus)
+                self.s.hook = self.s.gemischtes_fetch = None
+                self.anker("mehrfach" if kopie else "eindeutig")
+        self.s.ohne_flags = True
+        self.sperrt_ohne_weg("nicht bestimmt", "später wiederholen")
+
+    def test_unvollstaendiger_bestand_gibt_keine_entwarnung(self):
+        self.bereit()
+        self.box("Haus", 60)
+        self.in_ordner("Haus", 70)
+        echt = m._uid_suche
+        with mock.patch.object(m, "_uid_suche", lambda c, was, *k: [u for u in echt(c, was, *k) if u != 70]):
+            self.sperrt_ohne_weg("nicht bestimmt", "später wiederholen")
+            self.assertIn("Bestand von „Haus“", self.aus)
+        self.anker("mehrfach")
+
+    def test_neue_post_waehrend_der_diagnose_stoert_nicht(self):
+        self.bereit()
+        einmal = []
+
+        def post(b, rest, s, name, aktuell):
+            if name == "INBOX" and rest.startswith("UID SEARCH") and "ALL" in rest and not einmal:
+                einmal.append(s.neu("INBOX", mail("A <a@example.test>", "neu")))
+        self.s.hook = post
+        self.anker("eindeutig")
+        self.assertTrue(einmal)
+
+    def test_aenderung_waehrend_der_diagnose(self):
+        for was in ("INBOX", "Testmail"):
+            with self.subTest(was):
+                self.setUp()
+                self.bereit()
+
+                def aendern(b, rest, s, name, aktuell):
+                    if rest == 'EXAMINE "Junk"':  # letzter Ordner der Suche
+                        if was == "INBOX":
+                            s.ordner["INBOX"]["val"] = 222
+                        elif self.mails():
+                            self.lege_um("Gefiltert", self.KORB)
+                self.s.hook = aendern
+                self.anker("nicht bestimmt", "während der Prüfung geändert")
+                self.s.hook = None
+                self.anker("Kennung gewechselt" if was == "INBOX" else "fehlt")
+
+    def test_posteingang_als_systemordner(self):
+        self.bereit()
+        self.s.ordner["INBOX"]["attrs"] = [r"\Trash"]
+        self.assertEqual(self.lauf("klaeren", "--anker"), 1)
+        self.assertIn("Testordner nicht eindeutig. Der Server führt", self.aus)
+        self.assertNotIn("INBOX", m._papierkorb(self._ordner()))
+
+    def _ordner(self):
+        with m.sitzung(self.z) as c:
+            return m.ordnerliste(c)
+
+    def test_frueherer_testordner_ist_jetzt_systemordner(self):
+        self.bereit()
+        self.box(self.ROH, 777)
+        self.setze(zielordner=self.NEU)
+        self.lege_um("Gefiltert", self.ROH)
+        self.s.ordner["Gefiltert"]["attrs"] = [r"\Archive"]
+        self.anker("Kennung gewechselt", "anker-erneuern")
+        self.assertIn("ist jetzt ein Systemordner", self.aus)
+        self.erneuere("Im Postfach ändert sich nichts", [])
+
+    def test_umziehen_bestaetigt_das_ziel_auch_ohne_testmail(self):
+        self.bereit()
+        m.schreibe(self.z / "Zielordner.json", {"name": "Gefiltert", "uidvalidity": 44, "zeit_utc": m.jetzt()})
+        self.mails().clear()
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.assertIn("der Zielordner ist bestätigt", self.aus)
+        self.assertEqual(m.lade(self.z / "Zielordner.json", {})["uidvalidity"], 99)
+
+    def test_kein_nachweis_aber_testmail(self):
+        self.bereit()
+        (self.z / "MoveNachweis.json").unlink()
+        self.assertEqual(self.lauf("move-test", "--ausfuehren"), 1)
+        self.assertIn("klaeren --anker", self.aus)
+        self.box("Haus", 60)
+        self.lege_um("Gefiltert", "Haus")
+        self.sperrt_ohne_weg("falscher Ordner", "aus „Haus“ in „Gefiltert“")
+        self.lege_um("Haus", "Gefiltert")
+        self.anker("kein Nachweis", "anker-erneuern")
+        self.erneuere("Keine neue Mail", self.MOVES)
+
+    def test_als_geloescht_markierte_post_schraenkt_die_zusage_ein(self):
+        self.bereit()
+        self.s.neu("INBOX", mail("A <a@example.test>", "x"), [r"\Deleted"])
+        self.anker("eindeutig")
+        self.assertIn("aber nicht aus „INBOX“", self.aus)
+
+
+    def test_gleich_aussehender_ordner_ist_nicht_der_papierkorb(self):  # N2
+        nfc, nfd = (m.utf7_schreiben(unicodedata.normalize(f, "Büropläne")).decode() for f in ("NFC", "NFD"))
+        for sub, trenner in (("", '"/"'), ("/Kind", '"/"'), (".Kind", '"."')):
+            with self.subTest(sub):
+                self.setUp()
+                self.bereit()
+                self.s.trenner = trenner
+                self.s.ordner[self.KORB]["attrs"] = []
+                self.box(nfc, 501)
+                self.s.ordner[nfc]["attrs"] = [r"\Trash"]
+                self.box(nfd, 502)
+                if sub:
+                    self.box(nfd + sub, 503)
+                    self.box(nfc + sub, 504)
+                self.lege_um("Gefiltert", nfd + sub)
+                self.sperrt_ohne_weg("falscher Ordner", "in „Gefiltert“")
+                self.assertNotIn("zählt nicht", self.aus)
+                self.lege_um(nfd + sub, nfc + sub)
+                self.anker("fehlt", "anker-erneuern")
+                self.assertIn("im Papierkorb, zählt nicht", self.aus)
+
+    def test_frueherer_testordner_doppelt_vorhanden(self):  # N3
+        nfc, nfd = (m.utf7_schreiben(unicodedata.normalize(f, "Büropläne")).decode() for f in ("NFC", "NFD"))
+        self.bereit()
+        self.box(nfc, 501)
+        self.setze(zielordner="Büropläne")
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.box("Neu", 502)
+        self.setze(zielordner="Neu")
+        self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+        self.anker("eindeutig", "zielordner --umziehen")
+        self.box(nfd, 503)
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.assertIn("Der Nutzer benennt", self.aus)
+        self.sperrt_ohne_weg("falscher Ordner", "aus „Büropläne“ in „Neu“")
+        self.assertIn("Verschieben: gesperrt.", self.aus)
+        self.assertIn("gibt es jetzt mehrfach", self.aus)
+        self.lege_um(nfc, "Neu")
+        self.anker("Kennung gewechselt", "anker-erneuern")
+        self.erneuere("Im Postfach ändert sich nichts", [])
+
+    def test_zurueckgestellte_uhr_hebt_die_wartezeit_nicht_auf(self):  # N4
+        self._lage("neu")
+        d = m.lade(self.z / "MoveNachweis.json", {})
+        d.pop("server_sha256", None)
+        jetzt = dt.datetime.now(dt.timezone.utc)
+        for vor, wartet in ((-7200, False), (-3590, True), (2, True), (7200, True), (90000, False)):
+            with self.subTest(vor):
+                d.update(phase="vor_append", sha256="9" * 64, zeit_utc=(jetzt + dt.timedelta(seconds=vor)).isoformat(timespec="seconds"))
+                m.schreibe(self.z / "MoveNachweis.json", d)
+                self.anker("Test abgebrochen" if wartet else "fehlt", "Frühestens um" if wartet else "anker-erneuern")
+                self.assertEqual("Uhr dieses Rechners" in self.aus, vor == 7200)
+                if vor == 7200:
+                    self.assertRegex(self.aus, r"in etwa 18[01] Minuten")
+
+    def test_zielwechsel_nach_abgebrochener_erneuerung(self):  # N5
+        for weg in ("neu", "wiederholen"):
+            with self.subTest(weg):
+                self.setUp()
+                self.bereit()
+                self.fremd_bot()
+                self.box("Gefiltert", 98)
+                if weg == "neu":
+                    self.mails(self.ROH).clear()
+                else:
+                    self.s.ordner["INBOX"]["val"] = 4711
+                self.assertEqual(self.lauf("anker-erneuern"), 0, self.aus)
+                fid = self.freigabe_id()
+                with mock.patch.object(m, "_testordner_vergessen", side_effect=OSError(errno.ENOSPC, "voll")):
+                    self.ausfuehren(fid, 1)
+                testmail = next(iter(self.mails(self.KORB).values()))
+                self.s.ordner.pop(self.ROH)
+                self.box("Ersatz", 600)
+                self.setze(zielordner="Ersatz")
+                self.assertIn("MOVE-Test ist nicht abgeschlossen. Weiter mit klaeren --anker", self.aus)
+                self.assertNotIn("Die Testmail liegt noch", self.aus)
+                self.assertEqual(m.lade(self.z / "einstellungen.json", {})["testordner"], self.NEU)
+                self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+                self.assertIn("Weiter mit klaeren --anker", self.aus)
+                self.assertEqual(self.lauf("klaeren", "--anker"), 1)
+                self.assertNotIn("GESTOPPT", self.aus)
+                if weg == "neu":
+                    self.assertIn("Frühestens um", self.aus)
+                    self.warten()
+                    self.erneuere("neue Testmail", ["APPEND", *self.MOVES])
+                else:
+                    self.s.neu("Ersatz", *testmail[:3])
+                    self.erneuere("Keine neue Mail", self.MOVES)
+
+    def test_zweiter_zielwechsel_ohne_umzug_behaelt_den_testordner(self):  # N5
+        self.bereit()
+        for i, name in enumerate(("Zweiter", "Dritter")):
+            self.box(name, 800 + i)
+            self.setze(zielordner=name)
+            self.assertEqual(m.lade(self.z / "einstellungen.json", {})["testordner"], "Gefiltert")
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+        self.assertEqual((len(self.mails("Dritter")), len(self.mails())), (1, 0))
+        self.gesund()
+
+    def test_nachweis_eines_anderen_ordners_nennt_den_ausweg(self):  # N5, einstellungen.json von Hand geändert
+        self.bereit()
+        self.box("Ersatz", 600)
+        d = m.lade(self.z / "einstellungen.json", {})
+        m.schreibe(self.z / "einstellungen.json", {**d, "zielordner": "Ersatz"})
+        for befehl in (("klaeren", "--anker"), ("anker-erneuern",)):
+            self.assertEqual(self.lauf(*befehl), 1)
+            self.assertIn("früheren Zielordner wieder ein", self.aus)
+        m.schreibe(self.z / "einstellungen.json", d)
+        self.gesund()
+
+    def test_offener_umzug_verdraengt_die_sicherung_nicht(self):  # N6
+        fid = self._lage("wiederholen")
+        self.ausfuehren(fid, 0)
+        gut = m.lade(self.z / "MoveNachweis.alt.json", {})
+        self.box("Neu", 800)
+        self.setze(zielordner="Neu")
+        self.s.abbruch_bei = "move_nach"
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.s.abbruch_bei = None
+        self.lege_um("Neu", "Neu")
+        self.s.ordner.pop("Gefiltert")
+        self.s.ordner["Neu"]["val"] = 801
+        self.s.ordner["INBOX"]["val"] = 4712
+        self.assertEqual(self.lauf("zielordner", "--umziehen"), 1)
+        self.erneuere("Keine neue Mail", self.MOVES)
+        self.assertEqual(m.lade(self.z / "MoveNachweis.alt.json", {}), gut)
+
+    def test_server_meldet_move_aber_das_ziel_sperrt(self):  # N7
+        self.bereit()
+        (self.z / "MoveNachweis.json").unlink()
+        self.mails().clear()
+        self.s.move_capability = True
+        self.anker("nicht nötig", "Keiner.")
+        self.assertIn("Verschieben: läuft weiter.", self.aus)
+        self.s.neu("INBOX", mail("A <a@example.test>", "x"), [r"\Deleted"])
+        self.anker("nicht nötig")
+        self.assertIn("aber nicht aus „INBOX“", self.aus)
+        self.s.ordner["Gefiltert"]["val"] = 777
+        self.sperrt_ohne_weg("Ziel nicht bestätigt", "Nach seinem Ja: zielordner.")
+        self.assertIn("Verschieben: gesperrt.", self.aus)
+        self.s.ordner.pop("Gefiltert")
+        self.sperrt_ohne_weg("Ziel fehlt", "zielordner --anlegen")
+        self.assertEqual(self.lauf("zielordner", "--anlegen"), 0, self.aus)
+        self.anker("nicht nötig")
+
+    def test_vorlage_nur_mit_moeglichem_datum(self):  # N8
+        for datum, gilt in (("Thu, 31 Dec 2026 08:00:00 +0000", True), ("Fri, 31 Dec 2026 08:00:00 +0000", False),
+                            ("Xyz, 91 Zzz 2026 75:80:91 +0000", False), ("Thu, 31 Dec 2026 25:00:00 +0000", False)):
+            roh = m._testmail("0" * 48, datum)
+            for ende in (b"", b"\r\n"):
+                self.assertEqual(m._testmail_vorlage(roh + ende) is not None, gilt, datum)
+            self.assertIsNone(m._testmail_vorlage(roh + b"\r\n\r\n"))
+
+    def test_bestaetigtes_ziel_wird_nicht_noch_einmal_gespeichert(self):  # N10
+        self.bereit()
+        with mock.patch.object(m, "schreibe", side_effect=OSError(errno.ENOSPC, "voll")):
+            for _ in range(2):
+                self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+
+    def test_unlesbare_sicherung_stoppt_vor_dem_plan(self):  # N11
+        self._lage("neu")
+        alt = self.z / "MoveNachweis.alt.json"
+        vorher = (self.z / "Freigaben.json").read_bytes()
+        for inhalt in ("nicht lesbar", "[]", '{"sha256": 5}'):
+            alt.write_text(inhalt)
+            self.s.befehle.clear()
+            self.assertEqual(self.lauf("anker-erneuern"), 1)
+            self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", self.freigabe_von(vorher)), 1)
+            self.assertIn("aus zustand/ an einen anderen Ort legen", self.aus)
+            self.assertEqual((self.aendernd(), (self.z / "Freigaben.json").read_bytes()), ([], vorher))
+        alt.rename(self.z.parent / "beiseite.json")
+        self._heile()
+
+    @staticmethod
+    def freigabe_von(roh):
+        return next(iter(json.loads(roh)))
+
+    def test_unlesbarer_ordner_beendet_die_diagnose_nicht(self):  # Frage 9
+        self.bereit()
+        self.box("Haus", 60)
+        self.s.neu("Haus", mail("A <a@example.test>", "x"))
+
+        def kopf(b, rest, s, name, aktuell):
+            s.gemischtes_fetch = b"* 2 FETCH (UID 5 BODY[] {1}\r\nx)" if name == "Haus" and "HEADER.FIELDS" in rest else None
+        self.s.hook = kopf
+        self.sperrt_ohne_weg("nicht bestimmt", "später wiederholen")
+        self.assertIn("„Haus“ ließ sich nicht vollständig lesen", self.aus)
+        self.s.hook = self.s.gemischtes_fetch = None
+        self.anker("eindeutig")
+
+    def test_altstand_vor_hinweg_hat_einen_ausweg(self):  # Frage 9
+        self.bereit()
+        d = m.lade(self.z / "MoveNachweis.json", {})
+        uid = next(iter(self.mails()))
+        m.schreibe(self.z / "MoveNachweis.json", {**{k: d[k] for k in ("format", "bindung", "zeit_utc", "sha256", "ziel_val",
+                                                                       "inbox_val")}, "phase": "vor_hinweg", "append_uid": uid})
+        self.assertEqual(self.lauf("move-test", "--fortsetzen"), 1)
+        self.assertIn("Weiter mit klaeren --anker", self.aus)
+        self.anker("Test abgebrochen", "anker-erneuern")
+        self.erneuere("Keine neue Mail", self.MOVES)
+
+    def test_ungeklaerte_bewegung_steht_in_der_diagnose(self):
+        self.bereit()
+        with m.sperre(self.z):
+            fid = m._erstelle_freigabe(self.z, "retten", "Junk", 1, 1, "5" * 64, "INBOX")
+            m._setze_freigabe_status(self.z, fid, "in_arbeit")
+        self.anker("eindeutig", "Zuerst klaeren.")
+        self.assertIn("Verschieben: gesperrt.", self.aus)
+
+    def test_abgebrochene_abmeldung_nennt_ihren_befehl(self):  # N15
+        self.bereit()
+        uid = self.s.neu("INBOX", mail("Shop <news@shop.test>", "Aktuell", extra=Test.OC, dkim_sign=True))
+        befehl = ("abmelden", "--ordner", "INBOX", "--uid", uid)
+        with mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, [])), \
+                mock.patch.object(m, "abmelde_post", side_effect=OSError("unterbrochen")):
+            self.assertEqual(self.lauf(*befehl), 0, self.aus)
+            fid = self.freigabe_id()
+            self.lauf(*befehl, "--ausfuehren", "--freigabe", fid)
+            klaeren = f"abmelden --klaeren --freigabe {fid} --als nicht_gesendet|angenommen"
+            self.assertEqual(self.lauf(*befehl), 1)
+            self.assertIn(klaeren, self.aus)
+            self.assertEqual(self.lauf("klaeren"), 0)
+            self.assertIn(klaeren, self.aus)
+            self.assertNotIn("Nichts zu klären", self.aus)
+            self.assertEqual(self.lauf("update-bereit"), 1)
+        self.assertEqual(self.lauf("abmelden", "--klaeren", "--freigabe", fid, "--als", "nicht_gesendet"), 0, self.aus)
+        self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
+        self.assertEqual(self.lauf("klaeren"), 0)
+        self.assertIn("Nichts zu klären.", self.aus)
+
+    # Ausgangslagen, mindestens eine pro Weg von anker-erneuern.
+    def _lage(self, weg):
+        self.setUp()
+        self.bereit()
+        self.s.handle_error = lambda *a: None
+        if weg == "verankern":
+            self.fremd_bot()
+        elif weg == "wiederholen":
+            self.s.ordner["INBOX"]["val"] = 4711
+        elif weg == "umgestellt":  # wie wiederholen, aber die Einstellung testordner nennt noch den alten Ordner
+            self.s.ordner["INBOX"]["val"] = 4711
+            self.fremd_bot()
+        else:
+            self.in_ordner(self.KORB)
+            self.mails().clear()
+            self.s.append_transform = lambda roh: roh + b"\r\n"  # wie iCloud
+        self.assertEqual(self.lauf("anker-erneuern"), 0, self.aus)
+        return self.freigabe_id()
+
+    def _heile(self):
+        """Nur mit den Anweisungen des Programms zurück zum gesunden Stand. Liegt die Testmail im falschen Ordner,
+        legt der Nutzer sie um. Ist noch ein APPEND offen, wartet er."""
+        ziel = self.ROH if self.ROH in self.s.ordner else "Gefiltert"
+        nachweis = m.lade(self.z / "MoveNachweis.json", {})
+        if nachweis.get("phase") != "bestaetigt" or "umzug" in nachweis:
+            self.assertEqual(self.lauf("update-bereit"), 1, self.aus)
+        for _ in range(5):
+            if self.lauf("klaeren", "--anker") == 0:
+                break
+            if "Frühestens um" in self.aus:
+                self.assertEqual(self.lauf("anker-erneuern"), 1)
+                self.warten()
+            elif "falscher Ordner" in self.aus:
+                uid = next(u for u, x in self.mails("INBOX").items() if b"Muse MOVE test" in x[0])
+                x = self.mails("INBOX").pop(uid)
+                self.s.neu(ziel, x[0], x[1])
+            elif "zielordner --umziehen" in self.aus or self.lauf("anker-erneuern") != 0:
+                self.assertEqual(self.lauf("zielordner", "--umziehen"), 0, self.aus)
+            else:
+                self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", self.freigabe_id())
+        self.gesund()
+        draussen = [n for n, o in self.s.ordner.items() for x in o["mails"].values()
+                    if b"Muse MOVE test" in x[0] and n != self.KORB]
+        self.assertEqual(draussen, [ziel])
+        self.assertEqual(m.lade(self.z / "Zielordner.json", {})["uidvalidity"], self.s.ordner[ziel]["val"])
+
+    def warten(self):
+        d = m.lade(self.z / "MoveNachweis.json", {})
+        d["zeit_utc"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).isoformat(timespec="seconds")
+        m.schreibe(self.z / "MoveNachweis.json", d)
+
+    def test_volle_platte_bei_jedem_speichern(self):
+        for weg in ("verankern", "wiederholen", "umgestellt", "neu"):
+            for stelle in range(1, 14):
+                with self.subTest(weg=weg, stelle=stelle):
+                    fid = self._lage(weg)
+                    echt, zahl = m.schreibe, []
+
+                    def voll(p, d):
+                        zahl.append(p)
+                        if len(zahl) == stelle:
+                            raise OSError(errno.ENOSPC, "voll")
+                        echt(p, d)
+                    with mock.patch.object(m, "schreibe", voll):
+                        rc = self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid)
+                    self._heile()
+                if rc == 0:
+                    break
+            self.assertGreater(stelle, 3)
+            self.assertEqual(rc, 0, self.aus)
+
+    def test_verbindungsabriss_vor_jedem_befehl_und_nach_jedem_move(self):
+        for weg in ("verankern", "wiederholen", "umgestellt", "neu"):
+            fid = self._lage(weg)
+            self.s.befehle.clear()
+            self.assertEqual(self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid), 0, self.aus)
+            schreibend = [i for i, b in enumerate(self.s.befehle) if b.startswith(("APPEND", "UID MOVE"))]
+            # Vor dem ersten und nach dem letzten Schreiben wird nur gelesen, die Schlussprüfung danach genügt am Anfang.
+            ab, bis = ((schreibend[0] - 2, schreibend[-1] + 10) if schreibend
+                       else (len(self.s.befehle) // 2 - 6, len(self.s.befehle) // 2 + 6))
+            faelle = [("vor", i) for i in range(ab, bis)] + [("nach", i) for i in schreibend]
+            for wann, i in faelle:
+                with self.subTest(weg=weg, wann=wann, befehl=i):
+                    fid = self._lage(weg)
+                    zahl = []
+
+                    def reisst(b, rest, s, name, aktuell):
+                        zahl.append(rest)
+                        if len(zahl) == i + 1 + (wann == "nach"):
+                            raise ConnectionResetError("Abriss")
+                    self.s.hook = reisst
+                    self.lauf("anker-erneuern", "--ausfuehren", "--freigabe", fid)
+                    self.s.hook = None
+                    self._heile()
+
+
+class TestOrdnersuche(MailTestBasis):
+    """Freie Ordnerangaben finden Umlaute in beiden Schreibweisen. Gleich heißende Ordner stoppen."""
+    NFC, NFD = (unicodedata.normalize(f, "Verträge") for f in ("NFC", "NFD"))
+
+    def ordner(self, *namen, **mehr):
+        """Ordner mit je einer behaltenen Mail samt Anhang und One-Click-Abmeldung, UID 90."""
+        for i, name in enumerate(namen):
+            roh = m.utf7_schreiben(name).decode()
+            self.s.ordner[roh] = {"val": 60 + i, "next": 90, "modseq": 1, "attrs": [], "mails": {}, **mehr}
+            brief = mail("Shop <news@shop.test>", f"Post {i}", anhang="Test.pdf", extra=Test.OC, dkim_sign=True)
+            self.s.neu(roh, brief)
+            verlauf = m.lade(self.z / "Verlauf.json", {})
+            verlauf[m.instanz_id(name, 60 + i, 90, m.sha(brief))] = {
+                "konto_hash": m._konto_hash(), "sha256": m.sha(brief), "ordner": name, "uidvalidity": 60 + i, "uid": 90,
+                "entscheidung": "behalten", "status": "bleibt", "art": "info", "anhaenge_status": "offen",
+                "von": "Shop <news@shop.test>", "betreff": f"Post {i}"}
+            m.schreibe(self.z / "Verlauf.json", verlauf)
+        self.sha = m.sha(brief)
+
+    def befehle(self, name):
+        return {"lesen": ("lesen", "--ordner", name, "--uid", 90),
+                "suchen": ("suchen", "--ordner", name),
+                "anhaenge": ("anhaenge", "--ordner", name, "--uid", 90),
+                "abmelden": ("abmelden", "--ordner", name, "--uid", 90),
+                "korrigieren": ("korrigieren", "--ordner", name, "--uid", 90, "--entscheidung", "behalten",
+                                "--art", "vertrag", "--grund", "Test", "--sha256", self.sha)}
+
+    def ohne_netz(self):
+        p = mock.patch.object(m, "abmelde_ziel_pruefen", return_value=(None, ["93.184.216.34"]))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_beide_schreibweisen_finden_denselben_ordner(self):
+        self.ohne_netz()
+        for auf_server in (self.NFC, self.NFD):
+            for eingabe in (self.NFC, self.NFD):
+                self.start()
+                self.ordner(auf_server)
+                for befehl, args in self.befehle(eingabe).items():
+                    with self.subTest(befehl, server=ascii(auf_server), eingabe=ascii(eingabe)):
+                        self.assertEqual(self.lauf(*args), 0, self.aus)
+                # Verlauf und Freigabe tragen den Namen des Servers, sonst passen alte Einträge nicht mehr.
+                v, = m.lade(self.z / "Verlauf.json", {}).values()
+                self.assertEqual((v["ordner"], v["art"]), (auf_server, "vertrag"))
+                f, = m.lade(self.z / "Freigaben.json", {}).values()
+                self.assertEqual(f["ordner"], auf_server)
+
+    def test_freigabe_gilt_in_beiden_schreibweisen(self):
+        self.ohne_netz()
+        self.start()
+        self.ordner(self.NFD)
+        self.assertEqual(self.lauf("abmelden", "--ordner", self.NFC, "--uid", 90), 0, self.aus)
+        with mock.patch.object(m, "abmelde_post", return_value=(202, "")) as post:
+            self.assertEqual(self.lauf("abmelden", "--ordner", self.NFD, "--uid", 90, "--ausfuehren",
+                                       "--freigabe", self.freigabe_id()), 0, self.aus)
+        post.assert_called_once()
+
+    def test_zwillinge_stoppen_jeden_befehl_mit_diesem_ordner(self):
+        self.ohne_netz()
+        self.start()
+        self.ordner(self.NFC, self.NFD)
+        vorher = (self.z / "Verlauf.json").read_bytes()
+        for eingabe in (self.NFC, self.NFD):
+            for befehl, args in self.befehle(eingabe).items():
+                with self.subTest(befehl, eingabe=ascii(eingabe)):
+                    self.s.befehle.clear()
+                    self.assertEqual(self.lauf(*args), 1)
+                    self.assertIn("2 Ordner heißen „Verträge“", self.aus)
+                    self.assertIn("Der Nutzer benennt", self.aus)
+                    self.assertIn("Nichts geändert", self.aus)
+                    self.assertFalse([b for b in self.s.befehle if b.startswith("UID")])
+        self.assertEqual((self.z / "Verlauf.json").read_bytes(), vorher)
+        self.assertFalse((self.z / "Freigaben.json").exists())
+
+    def test_zwillinge_sperren_unbeteiligte_befehle_nicht(self):
+        self.start()
+        self.ordner(self.NFC, self.NFD)
+        self.s.neu("INBOX", mail("A <a@x.test>", "x"))
+        self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+        self.assertEqual(self.aus.count("WARNUNG: 2 Ordner heißen „Verträge“"), 1)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(self.lauf("lesen", "--ordner", "INBOX", "--uid", 1), 0, self.aus)
+        self.assertEqual(self.lauf("suchen", "--ordner", "INBOX"), 0, self.aus)
+        self.assertNotIn("Hinweis", self.aus)
+        self.assertEqual(self.lauf("suchen"), 0, self.aus)
+        self.assertIn("3 Treffer (vollständig durchsucht)", self.aus)
+        self.assertIn("Hinweis: 2 Ordner heißen „Verträge“", self.aus)
+
+    def test_ohne_zwillinge_keine_warnung(self):
+        self.start()
+        self.ordner(self.NFD, "Verträge 2", "verträge")
+        for befehl in ("verbindung", "suchen"):
+            self.assertEqual(self.lauf(befehl), 0, self.aus)
+            self.assertNotIn("Ordner heißen", self.aus)
+
+    def test_unbekannter_ordner_nennt_aehnlichen_namen(self):
+        self.start()
+        self.ordner(self.NFD, "Haus", "haus")
+        for eingabe, hinweis in (("VERTRÄGE", f"vielleicht „{self.NFD}“"), (" Haus", "„Haus“ oder „haus“"),
+                                 ("Garten", "verbindung zeigt alle Ordner"), ("inbox", "vielleicht „INBOX“")):
+            with self.subTest(eingabe):
+                self.assertEqual(self.lauf("lesen", "--ordner", eingabe, "--uid", 90), 1)
+                self.assertIn(f"Ordner „{eingabe}“ gibt es nicht. Nichts geändert.", self.aus)
+                self.assertIn(hinweis, self.aus)
+        self.assertEqual(self.lauf("suchen", "--ordner", "haus"), 0)  # genau passende Schreibweise ist eindeutig
+        self.assertIn("Post 2", self.aus)
+        self.assertNotIn("Post 1", self.aus)
+
+    def test_unterordner(self):
+        for trenner, name in (('"/"', f"Haus/{self.NFD}"), ('"."', f"Haus.{self.NFD}")):
+            with self.subTest(trenner):
+                self.start()
+                self.s.trenner = trenner
+                self.ordner(name)
+                for eingabe in (f"Haus/{self.NFC}", name):
+                    self.assertEqual(self.lauf("lesen", "--ordner", eingabe, "--uid", 90), 0, self.aus)
+                self.ordner(name, name.replace(self.NFD, self.NFC))
+                self.assertEqual(self.lauf("lesen", "--ordner", f"Haus/{self.NFC}", "--uid", 90), 1)
+                self.assertIn("2 Ordner heißen", self.aus)
+                self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+                self.assertEqual(self.aus.count("WARNUNG: 2 Ordner heißen „Haus/Verträge“"), 1)
+                self.assertEqual(self.aus.count("Ordner heißen"), 1)
+
+    def test_ordner_mit_schraegstrich_im_namen(self):
+        self.ohne_netz()
+        for eingabe in (f"Haus/{self.NFC}", f"Haus/{self.NFD}"):
+            for namen in ((f"Haus.{self.NFD}", f"Haus/{self.NFC}"), (f"Haus/{self.NFD}", f"Haus.{self.NFC}")):
+                self.start()
+                self.s.trenner = '"."'
+                self.ordner(*namen)
+                vorher = (self.z / "Verlauf.json").read_bytes()
+                for befehl, args in self.befehle(eingabe).items():
+                    with self.subTest(befehl, eingabe=ascii(eingabe), namen=ascii(namen)):
+                        self.s.befehle.clear()
+                        self.assertEqual(self.lauf(*args), 1)
+                        self.assertIn("passt auf 2 Ordner: „Haus › Verträge“ und „Haus/Verträge“", self.aus)
+                        self.assertFalse([b for b in self.s.befehle if b.startswith(("UID", "EXAMINE", "SELECT"))])
+                self.assertEqual((self.z / "Verlauf.json").read_bytes(), vorher)
+                self.assertFalse((self.z / "Freigaben.json").exists())
+                self.assertEqual(self.lauf("verbindung"), 0, self.aus)
+                self.assertEqual(self.aus.count("WARNUNG: „Haus/Verträge“ passt auf 2 Ordner"), 1)
+                # Der Unterordner bleibt über den Namen erreichbar, den der Server nennt.
+                self.assertEqual(self.lauf("lesen", "--ordner", f"Haus.{self.NFC}", "--uid", 90), 0, self.aus)
+                self.assertIn(f"Post {[n[4] for n in namen].index('.')}", self.aus)
+
+    def test_schraegstrich_in_einer_ebene_ist_kein_unterordner(self):
+        self.start()
+        self.s.trenner = '"."'
+        self.ordner(f"Haus.{self.NFD}/Etage")
+        self.assertEqual(self.lauf("suchen", "--ordner", f"Haus/{self.NFC}/Etage"), 1)
+        self.assertIn(f"Gemeint ist vielleicht „Haus.{self.NFD}/Etage“", self.aus)
+        self.assertEqual(self.lauf("suchen", "--ordner", f"Haus.{self.NFC}/Etage"), 0, self.aus)
+        self.ordner(f"Haus.{self.NFC}.Etage")
+        self.assertEqual(self.lauf("suchen", "--ordner", f"Haus/{self.NFC}/Etage"), 0, self.aus)
+
+    def test_verlauf_passt_auch_nach_dem_wechsel_zum_zielordner(self):
+        for eingabe in (self.NFC, self.NFD):
+            self.start()
+            self.ordner(self.NFD)
+            d = self.z.parent / "antwort.json"
+            d.write_text(json.dumps({"zielordner": self.NFC}), encoding="utf-8")
+            self.assertEqual(self.lauf("einrichten", "--speichern", d), 0, self.aus)
+            for befehl in ("anhaenge", "korrigieren", "anhaenge"):
+                with self.subTest(befehl, eingabe=ascii(eingabe)):
+                    self.assertEqual(self.lauf(*self.befehle(eingabe)[befehl]), 0, self.aus)
+            (k, v), = m.lade(self.z / "Verlauf.json", {}).items()  # nicht verdoppelt, weiter unter dem Servernamen
+            self.assertEqual((v["ordner"], v["art"]), (self.NFD, "vertrag"))
+            self.assertEqual(k, m.instanz_id(self.NFD, v["uidvalidity"], v["uid"], v["sha256"]))
+
+    def stelle_ziel(self, name):
+        d = self.z.parent / "antwort.json"
+        d.write_text(json.dumps({"zielordner": name}), encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", d), 0, self.aus)
+
+    def eintraege(self):
+        return sorted((v["ordner"], v["art"], v["status"]) for v in m.lade(self.z / "Verlauf.json", {}).values())
+
+    def zwilling(self, entschieden, kopie):
+        """Entschiedener Ordner, daneben eine gleiche Kopie ohne Entscheidung. Dann heißt nur noch die Kopie so."""
+        self.start()
+        self.ordner(entschieden)
+        original, neu = (m.utf7_schreiben(n).decode() for n in (entschieden, kopie))
+        self.s.ordner[neu] = copy.deepcopy(self.s.ordner[original])
+        self.s.ordner["Umbenannt"] = self.s.ordner.pop(original)
+
+    def test_verlauf_nur_unter_dem_uebergebenen_namen(self):
+        verlauf = {"1": {"ordner": self.NFD, "uidvalidity": 60, "uid": 90, "sha256": "a" * 64}}
+        self.assertEqual(m.verlauf_nach_instanz_oder_hash(verlauf, self.NFC, 60, 90, "a" * 64), (None, None))
+        self.assertEqual(m.verlauf_nach_instanz_oder_hash(verlauf, self.NFD, 60, 90, "a" * 64)[0], "1")
+
+    def test_umbenannter_zwilling_vererbt_keine_entscheidung(self):
+        for entschieden, kopie in ((self.NFD, self.NFC), (self.NFC, self.NFD)):
+            for rolle in ("frei", "ziel", "frueher"):
+                self.zwilling(entschieden, kopie)
+                if rolle != "frei":
+                    self.stelle_ziel(self.NFC)
+                if rolle == "frueher":
+                    self.stelle_ziel("Gefiltert")
+                vorher = (self.z / "Verlauf.json").read_bytes()
+                for eingabe in (self.NFC, self.NFD):
+                    for befehl, text in (("korrigieren", "keine frühere Entscheidung"), ("anhaenge", "nur für entschiedene Mails")):
+                        with self.subTest(befehl, kopie=ascii(kopie), eingabe=ascii(eingabe), rolle=rolle):
+                            self.assertEqual(self.lauf(*self.befehle(eingabe)[befehl]), 1)
+                            self.assertIn(text, self.aus)
+                            self.assertEqual((self.z / "Verlauf.json").read_bytes(), vorher)
+
+    def test_rueckholung_der_kopie_laesst_den_fremden_eintrag_stehen(self):
+        for entschieden, kopie in ((self.NFD, self.NFC), (self.NFC, self.NFD)):
+            with self.subTest(ascii(kopie)):
+                self.zwilling(entschieden, kopie)
+                self.stelle_ziel(self.NFC)
+                self.assertEqual(self.lauf("zurueckholen", "--ordner", self.NFC, "--uid", 90), 0, self.aus)
+                self.assertEqual(self.lauf("zurueckholen", "--ordner", self.NFC, "--uid", 90, "--ausfuehren",
+                                           "--freigabe", self.freigabe_id()), 0, self.aus)
+                self.assertEqual(self.eintraege(), sorted([(entschieden, "info", "bleibt"),
+                                                           ("INBOX", "sonstiges", "zurueckgeholt")]))
+
+    def test_sperre_gilt_fuer_den_ordner_nicht_fuer_den_namen(self):
+        for gesperrt in (self.NFC, self.NFD):
+            self.zwilling(self.NFC, self.NFD)
+            verlauf = m.lade(self.z / "Verlauf.json", {})
+            (k, v), = verlauf.items()
+            verlauf[k.replace(self.NFC, self.NFD)] = {**v, "ordner": self.NFD}
+            for v in verlauf.values():
+                v["anhaenge_status"] = "gesperrt" if v["ordner"] == gesperrt else "offen"
+            m.schreibe(self.z / "Verlauf.json", verlauf)
+            self.stelle_ziel(self.NFC)  # Die Kopie im NFD-Ordner heißt jetzt wie der frühere NFC-Ordner.
+            for i, args in enumerate((("anhaenge",), ("lesen", "--anhaenge", self.z.parent / "export"))):
+                with self.subTest(args[0], gesperrt=ascii(gesperrt)):
+                    self.assertEqual(self.lauf(args[0], "--ordner", self.NFC, "--uid", 90, *args[1:]),
+                                     int(gesperrt == self.NFD), self.aus)
+
+    def test_korrektur_im_zielordner_bleibt_nach_dem_wechsel_erreichbar(self):
+        self.start()
+        self.ordner(self.NFD)
+        self.stelle_ziel(self.NFC)
+        self.assertEqual(self.lauf(*self.befehle(self.NFC)["korrigieren"]), 0, self.aus)
+        d = m.lade(self.z / "einstellungen.json", {})
+        m.schreibe(self.z / "einstellungen.json", {**d, "zielordner": "Gefiltert", "fruehere_zielordner": []})
+        for befehl in ("anhaenge", "korrigieren"):
+            self.assertEqual(self.lauf(*self.befehle(self.NFD)[befehl]), 0, self.aus)
+        self.assertEqual(self.eintraege(), [(self.NFD, "vertrag", "bleibt")])
+
+    def spam(self):
+        """Der Spamordner heißt zerlegt „Verträge“ und enthält eine behaltene Mail."""
+        self.start()
+        roh = m.utf7_schreiben(self.NFD).decode()
+        self.s.ordner[roh] = self.s.ordner.pop("Junk")
+        self.s.neu(roh, mail("Amt <post@amt.test>", "Vorgang"))
+        self.entscheide("behalten", "vorgang", 0)
+        return roh
+
+    def entscheide(self, was, art, code):
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = self.liste()
+        self.assertEqual(e["ordner"], self.NFD)
+        d = self.z.parent / "e.json"
+        d.write_text(json.dumps([{"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": was, "art": art,
+                                  "grund": "Test"}]), encoding="utf-8")
+        self.assertEqual(self.lauf("entscheiden", "--datei", d), code, self.aus)
+
+    def test_spamordner_behaelt_seinen_namen_auch_mit_frueherer_rolle(self):
+        roh = self.spam()
+        d = m.lade(self.z / "einstellungen.json", {})
+        m.schreibe(self.z / "einstellungen.json", {**d, "fruehere_zielordner": [self.NFC]})
+        self.entscheide("aussortieren", "werbung", 1)
+        self.assertIn("bereits mit 'behalten' entschieden", self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual((len(self.s.ordner[roh]["mails"]), len(self.eintraege())), (1, 1))
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", self.NFC, "--uid", 1), 1)
+        self.assertIn("Systemordner", self.aus)
+
+    def test_spamordner_wird_nie_zielordner(self):
+        self.spam()
+        self.stelle_ziel(self.NFC)
+        for befehl in (("zielordner",), ("zielordner", "--anlegen"), ("verbindung",)):
+            with self.subTest(befehl):
+                self.s.befehle.clear()
+                self.assertEqual(self.lauf(*befehl), 1, self.aus)
+                self.assertFalse([b for b in self.s.befehle if b.startswith("CREATE")])
+        self.assertIn("Systemordner", self.aus)
+
+    def test_alte_pruefliste_nach_korrektur_im_zielordner(self):
+        roh = self.spam()
+        self.s.ordner[roh]["attrs"] = []
+        self.s.ordner["Junk"] = {"val": 40, "next": 1, "modseq": 1, "attrs": [r"\Junk"], "mails": {}}
+        self.stelle_ziel(self.NFC)
+        h = self.liste()[0]["sha256"]
+        self.assertEqual(self.lauf("korrigieren", "--ordner", self.NFC, "--uid", 1, "--entscheidung", "behalten", "--art",
+                                   "vorgang", "--grund", "Test", "--sha256", h), 0, self.aus)
+        d = self.z.parent / "e.json"
+        self.assertEqual(self.lauf("entscheiden", "--datei", d), 0, self.aus)
+        self.assertIn("schon genauso entschieden", self.aus)
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", self.NFC, "--uid", 1), 0, self.aus)
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", self.NFC, "--uid", 1, "--ausfuehren", "--freigabe",
+                                   self.freigabe_id()), 0, self.aus)
+        alt, = json.loads(d.read_text(encoding="utf-8"))
+        d.write_text(json.dumps([{**alt, "entscheidung": "aussortieren", "art": "werbung"}]), encoding="utf-8")
+        self.assertEqual(self.lauf("entscheiden", "--datei", d), 1)
+        self.assertIn("bereits abgeschlossen", self.aus)
+        self.assertEqual(self.eintraege(), [("INBOX", "vorgang", "zurueckgeholt")])
+
+    def test_korrektur_auf_aussortieren_im_zielordner_blockiert_verschieben_nicht(self):
+        self.start()
+        self.ordner(self.NFD)
+        self.stelle_ziel(self.NFC)
+        args = [{"behalten": "aussortieren", "vertrag": "werbung"}.get(x, x) for x in self.befehle(self.NFC)["korrigieren"]]
+        self.assertEqual(self.lauf(*args), 0, self.aus)
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertIn("Nichts zu verschieben", self.aus)
+
+    def test_verschobene_mail_gehoert_zum_ordner_auf_dem_server(self):
+        for abbruch in (None, "move_nach"):
+            for tausch in (False, True, None):
+                with self.subTest(abbruch, tausch=tausch):
+                    self.start()
+                    roh, neu = (m.utf7_schreiben(n).decode() for n in (self.NFD, self.NFC))
+                    self.s.ordner[roh] = self.s.ordner.pop("Gefiltert")
+                    self.stelle_ziel(self.NFC)
+                    self.s.neu("INBOX", mail("Shop <a@shop.test>", "Angebot"))
+                    self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+                    self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                    e, = self.liste()
+                    d = self.z.parent / "e.json"
+                    d.write_text(json.dumps([{"instanz_id": e["instanz_id"], "sha256": e["sha256"],
+                                              "entscheidung": "aussortieren", "art": "werbung", "grund": "x"}]), encoding="utf-8")
+                    self.assertEqual(self.lauf("entscheiden", "--datei", d), 0, self.aus)
+                    self.s.abbruch_bei = abbruch
+                    self.lauf("verschieben", "--ausfuehren")
+                    self.s.abbruch_bei = None
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    v, = m.lade(self.z / "Verlauf.json", {}).values()
+                    self.assertEqual((v["ziel_ordner"], v["ziel_ordner_server"]), (self.NFC, self.NFD))
+                    if tausch is None:  # Von Release 15 verschoben: Der Servername fehlt im Eintrag.
+                        verlauf = m.lade(self.z / "Verlauf.json", {})
+                        for alt in verlauf.values():
+                            del alt["ziel_ordner_server"]
+                        m.schreibe(self.z / "Verlauf.json", verlauf)
+                    if tausch:  # Anderer Ordner mit gleich aussehendem Namen, gleicher Kennung und gleicher Mail.
+                        self.s.ordner[neu] = copy.deepcopy(self.s.ordner[roh])
+                        self.s.ordner["Umbenannt"] = self.s.ordner.pop(roh)
+                    uid = v["ziel_uid"]
+                    self.assertEqual(self.lauf("zurueckholen", "--uid", uid), 0, self.aus)
+                    self.assertEqual(self.lauf("zurueckholen", "--uid", uid, "--ausfuehren", "--freigabe",
+                                               self.freigabe_id()), 0, self.aus)
+                    self.assertEqual(self.eintraege(), [("INBOX", "sonstiges", "zurueckgeholt"), ("INBOX", "werbung", "verschoben")]
+                                     if tausch else [("INBOX", "werbung", "zurueckgeholt")])
+                    fertig, = (v for v in m.lade(self.z / "Verlauf.json", {}).values() if v["status"] == "zurueckgeholt")
+                    self.assertNotIn("ziel_ordner_server", fertig)
+                    self.assertIn(m.instanz_id(self.NFC if tausch else self.NFD, v["ziel_uidvalidity"], uid, v["sha256"]),
+                                  fertig["fruehere_instanzen"])
+
+    def test_gesperrte_anhaenge_bleiben_nach_dem_wechsel_zum_zielordner_gesperrt(self):
+        self.start()
+        self.ordner(self.NFD)
+        verlauf = m.lade(self.z / "Verlauf.json", {})
+        next(iter(verlauf.values()))["anhaenge_status"] = "gesperrt"
+        m.schreibe(self.z / "Verlauf.json", verlauf)
+        d = self.z.parent / "antwort.json"
+        d.write_text(json.dumps({"zielordner": self.NFC}), encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", d), 0, self.aus)
+        for args in (("anhaenge",), ("lesen", "--anhaenge", self.z.parent / "export")):
+            self.assertEqual(self.lauf(args[0], "--ordner", self.NFC, "--uid", 90, *args[1:]), 1, self.aus)
+            self.assertIn("gesperrt", self.aus)
+
+    def test_sperre_unter_dem_eingestellten_namen_gilt_im_zweifel_weiter(self):
+        self.start()
+        self.ordner(self.NFD)
+        (k, v), = m.lade(self.z / "Verlauf.json", {}).items()
+        self.stelle_ziel(self.NFC)
+        for status, code in (("gesperrt", 1), ("offen", 0)):
+            m.schreibe(self.z / "Verlauf.json", {k.replace(self.NFD, self.NFC): {**v, "ordner": self.NFC, "anhaenge_status": status}})
+            self.assertEqual(self.lauf("lesen", "--ordner", self.NFC, "--uid", 90, "--anhaenge", self.z.parent / "export"), code)
+            self.assertEqual(self.lauf("anhaenge", "--ordner", self.NFC, "--uid", 90), 1)  # Freigeben kann er nichts.
+
+    # Ein bestätigtes Ziel gehört zum Ordner auf dem Server, nicht zum Namen.
+    def ordner_leer(self, name, val=50, uid=90, attrs=()):
+        self.s.ordner[m.utf7_schreiben(name).decode()] = {"val": val, "next": uid, "modseq": 1, "attrs": list(attrs), "mails": {}}
+
+    def neue_mail(self, betreff, was, ordner="INBOX", thema=None):
+        """Mail ablegen und entscheiden. Liefert die instanz_id."""
+        art = "werbung" if was == "aussortieren" else "rechnung"
+        roh = mail("Shop <a@shop.test>", betreff)
+        self.s.neu(m.utf7_schreiben(ordner).decode(), roh)
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        e, = (x for x in self.liste() if x["sha256"] == m.sha(roh))
+        d = self.z.parent / "e.json"
+        d.write_text(json.dumps([{"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": was, "art": art,
+                                  "grund": "Test", **({"zielordner": thema} if thema else {})}]), encoding="utf-8")
+        self.assertEqual(self.lauf("entscheiden", "--datei", d), 0, self.aus)
+        return e["instanz_id"]
+
+    def stelle(self, **werte):
+        d = self.z.parent / "antwort.json"
+        d.write_text(json.dumps(werte), encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", d), 0, self.aus)
+
+    def inhalt(self, name):
+        return len(self.s.ordner[m.utf7_schreiben(name).decode()]["mails"])
+
+    def test_gleich_aussehender_ordner_uebernimmt_kein_bestaetigtes_ziel(self):
+        for befehl, was in (("verschieben", "aussortieren"), ("sortieren", "behalten")):
+            for alt, neu in ((self.NFC, self.NFD), (self.NFD, self.NFC)):
+                for r15 in (False, True):
+                    with self.subTest(befehl, alt=ascii(alt), r15=r15):
+                        self.start()
+                        self.ordner_leer(alt)
+                        thema = self.NFC if befehl == "sortieren" else None
+                        self.stelle(**({"themenordner": [self.NFC]} if thema else {"zielordner": self.NFC}))
+                        self.neue_mail("Eins", was, thema=thema)
+                        self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                        datei = self.z / ("ThemenKennungen.json" if thema else "Zielordner.json")
+                        if r15:  # Stand von Release 15 ohne den Servernamen. Der nächste Lauf trägt ihn nach.
+                            d = m.lade(datei, {})
+                            del d["server"]
+                            m.schreibe(datei, d)
+                            self.neue_mail("Nachtrag", was, thema=thema)
+                            self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                        self.assertEqual(m.lade(datei, {})["server"], {self.NFC: alt} if thema else alt)
+                        self.neue_mail("Zwei", was, thema=thema)
+                        self.s.ordner["Umbenannt"] = self.s.ordner.pop(m.utf7_schreiben(alt).decode())
+                        self.ordner_leer(neu)
+                        vorher = datei.read_bytes()
+                        self.assertEqual(self.lauf(befehl, "--ausfuehren"), 1, self.aus)
+                        self.assertIn("sieht nur gleich aus", self.aus)
+                        self.assertIn("nach seinem Ja mit", self.aus)
+                        self.assertEqual((self.inhalt(neu), datei.read_bytes()), (0, vorher))
+                        if thema:
+                            self.assertEqual(self.lauf("themenordner"), 0)
+                            self.assertIn("ERSETZT", self.aus)
+                            self.assertEqual(self.lauf("themenordner", "--bestaetigen", self.NFC), 0, self.aus)
+                        else:
+                            self.lauf("verbindung")
+                            self.assertIn("WARNUNG: „Verträge“ ist jetzt ein anderer Ordner", self.aus)
+                            self.lauf("klaeren", "--anker")
+                            self.assertIn("Ziel nicht bestätigt", self.aus)
+                            self.assertEqual(self.lauf("zielordner"), 0, self.aus)
+                        self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                        self.assertEqual(self.inhalt(neu), 1)
+
+    def test_themenordner_bestaetigen_vergisst_die_anderen_nicht(self):
+        self.start()
+        self.stelle(themenordner=[self.NFC, "Haus"])
+        for name in (self.NFC, "Haus"):
+            self.neue_mail(name, "behalten", thema=name)
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        self.assertEqual(self.lauf("themenordner", "--bestaetigen", "Haus"), 0, self.aus)
+        self.assertEqual(m.lade(self.z / "ThemenKennungen.json", {})["server"], {self.NFC: self.NFC, "Haus": "Haus"})
+
+    def test_themenziel_steht_mit_servernamen_im_verlauf(self):
+        for abbruch in (None, "move_nach", "spaet"):
+            with self.subTest(abbruch):
+                self.start()
+                self.s.trenner = '"."'
+                self.ordner_leer("Haus")
+                self.ordner_leer("Haus.Pläne")
+                self.stelle(themenordner=["Haus/Pläne"])
+                self.neue_mail("Eins", "behalten", thema="Haus/Pläne")
+                self.s.abbruch_bei = "move_vor" if abbruch == "spaet" else abbruch
+                self.lauf("sortieren", "--ausfuehren")
+                self.s.abbruch_bei = None
+                self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                if abbruch == "spaet":  # Der Server führt den MOVE erst nach der Klärung aus.
+                    self.s.neu(m.utf7_schreiben("Haus.Pläne").decode(), *self.s.ordner["INBOX"]["mails"].popitem()[1][:3])
+                    self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+                v, = m.lade(self.z / "Verlauf.json", {}).values()
+                self.assertEqual((v["status"], v["ziel_ordner"], v["ziel_ordner_server"]),
+                                 ("einsortiert", "Haus/Pläne", "Haus.Pläne"))
+
+    # Ein früherer Spamordner hält weder den Lauf noch den Zielwechsel auf.
+    def frueherer_spam(self, was, thema=None):
+        self.start()
+        self.s.ordner["Mappe"] = self.s.ordner.pop("Junk")
+        self.stelle(themenordner=["Haus"])
+        iid = self.neue_mail("Alt", was, "Mappe", thema)
+        self.s.ordner["Mappe"]["attrs"] = []
+        self.ordner_leer("Junk", 70, 1, [r"\Junk"])
+        return iid
+
+    def test_korrektur_ausserhalb_der_quellen_merkt_nichts_vor(self):
+        iid = self.frueherer_spam("behalten")
+        for ziel in ("Mappe", "Gefiltert"):
+            with self.subTest(ziel):
+                if ziel != m.ZIEL:
+                    self.stelle(zielordner=ziel)
+                h = iid.rsplit("|", 1)[1]
+                k = ("korrigieren", "--ordner", "Mappe", "--uid", 1, "--grund", "Test", "--sha256", h)
+                self.assertEqual(self.lauf(*k, "--entscheidung", "aussortieren", "--art", "werbung"), 0, self.aus)
+                self.assertIn("Nicht vorgemerkt: Die Mail liegt weder im Posteingang noch im aktuellen Spamordner", self.aus)
+                v = m.lade(self.z / "Verlauf.json", {})[iid]
+                self.assertEqual((v["entscheidung"], v["status"]), ("aussortieren", "uebersprungen"))
+                self.assertEqual(self.lauf(*k, "--entscheidung", "behalten", "--art", "vertrag"), 0, self.aus)
+                self.assertNotIn("Nicht vorgemerkt", self.aus)
+                self.assertNotIn("status_grund", m.lade(self.z / "Verlauf.json", {})[iid])
+                self.assertEqual(self.lauf(*k, "--entscheidung", "aussortieren", "--art", "werbung"), 0, self.aus)
+        self.stelle(zielordner="Weitere")  # Nichts ist offen, der Wechsel geht sofort.
+        self.assertEqual(self.inhalt("Mappe"), 1)
+
+    def test_offene_mail_aus_frueherem_spamordner_haelt_niemanden_auf(self):
+        for befehl, was, thema in (("verschieben", "aussortieren", None), ("sortieren", "behalten", "Haus")):
+            with self.subTest(befehl):
+                iid = self.frueherer_spam(was, thema)
+                self.neue_mail("Neu", was, thema=thema)
+                self.s.befehle.clear()
+                self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                self.assertIn("bleibt dort", self.aus)
+                self.assertEqual(len([b for b in self.s.befehle if b.startswith("UID MOVE")]), 1)
+                self.assertEqual((self.inhalt("Mappe"), self.inhalt("INBOX"), self.inhalt(thema or "Gefiltert")), (1, 0, 1))
+                v = m.lade(self.z / "Verlauf.json", {})[iid]
+                self.assertEqual((v["status"], "sortierung" in v, "zielordner" in v),
+                                 ("bleibt" if thema else "uebersprungen", False, False))
+                self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0)
+                self.assertNotIn("bleibt dort", self.aus)  # gemeldet wird einmal
+                self.stelle(zielordner="Weitere")
+
+    def test_nur_offene_mail_aus_frueherem_spamordner_legt_keinen_themenordner_an(self):
+        self.frueherer_spam("behalten", "Haus")
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        self.assertFalse([b for b in self.s.befehle if b.startswith(("CREATE", "UID MOVE"))])
+
+    def test_offene_mail_im_zielordner_sperrt_den_wechsel_nicht(self):
+        iid = self.frueherer_spam("aussortieren")
+        d = m.lade(self.z / "einstellungen.json", {})
+        m.schreibe(self.z / "einstellungen.json", {**d, "zielordner": "Mappe"})
+        self.stelle(zielordner="Weitere")
+        self.assertEqual(m.lade(self.z / "Verlauf.json", {})[iid]["status"], "offen")
+        self.ordner_leer("Weitere")
+        self.neue_mail("Neu", "aussortieren")
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual((self.inhalt("Mappe"), self.inhalt("Weitere")), (1, 1))
+        self.neue_mail("Offen", "aussortieren")  # Eine echte Vormerkung sperrt weiter.
+        d = self.z.parent / "antwort.json"
+        d.write_text('{"zielordner": "Gefiltert"}', encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", d), 1)
+        self.assertIn("Offene Vormerkungen", self.aus)
+
+    def test_offene_mail_im_zerlegt_gespeicherten_zielordner(self):
+        self.start()
+        self.ordner(self.NFD)
+        verlauf = m.lade(self.z / "Verlauf.json", {})
+        for v in verlauf.values():
+            v.update(entscheidung="aussortieren", art="werbung", status="offen")
+        m.schreibe(self.z / "Verlauf.json", verlauf)
+        self.assertEqual(self.lauf("verschieben"), 0)
+        self.assertIn("1 Mail würde", self.aus)
+        d = m.lade(self.z / "einstellungen.json", {})
+        m.schreibe(self.z / "einstellungen.json", {**d, "zielordner": self.NFC})
+        for args in (("verschieben",), ("verschieben", "--ausfuehren")):
+            self.assertEqual(self.lauf(*args), 0, self.aus)
+            self.assertIn("Nichts zu verschieben", self.aus)
+        self.stelle(zielordner="Weitere")
+
+    def test_offene_freigabe_im_zielordner_sperrt_den_wechsel_weiter(self):
+        self.start()
+        self.s.neu("Gefiltert", mail("Shop <a@shop.test>", "Angebot"))
+        self.assertEqual(self.lauf("zurueckholen", "--uid", 1), 0, self.aus)
+        d = self.z.parent / "antwort.json"
+        d.write_text('{"zielordner": "Weitere"}', encoding="utf-8")
+        self.assertEqual(self.lauf("einrichten", "--speichern", d), 1)
+
+    def test_abbruch_vor_dem_rollenwechsel_wird_noch_richtig_verbucht(self):
+        for befehl, was, thema in (("verschieben", "aussortieren", None), ("sortieren", "behalten", "Haus")):
+            for spaet in (False, True):
+                with self.subTest(befehl, spaet=spaet):
+                    self.start()
+                    self.s.ordner["Mappe"] = self.s.ordner.pop("Junk")
+                    self.ordner_leer("Haus")
+                    self.stelle(themenordner=["Haus"])
+                    self.neue_mail("Alt", was, "Mappe", thema)
+                    self.s.abbruch_bei = "move_vor"
+                    self.lauf(befehl, "--ausfuehren")
+                    self.s.abbruch_bei = None
+                    self.s.ordner["Mappe"]["attrs"] = []
+                    self.ordner_leer("Junk", 70, 1, [r"\Junk"])
+                    self.assertEqual(self.lauf(befehl, "--ausfuehren"), 1)
+                    self.assertIn("Erst klaeren ausführen", self.aus)
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    if spaet:
+                        self.s.neu(thema or "Gefiltert", *self.s.ordner["Mappe"]["mails"].popitem()[1][:3])
+                    self.s.befehle.clear()
+                    self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                    self.assertFalse([b for b in self.s.befehle if b.startswith("UID MOVE")])
+                    v, = m.lade(self.z / "Verlauf.json", {}).values()
+                    self.assertNotIn("move_versucht", v)
+                    self.assertEqual((v["status"], v.get("ziel_ordner")),
+                                     (("einsortiert" if thema else "verschoben"), thema or "Gefiltert") if spaet
+                                     else ("bleibt" if thema else "uebersprungen", None))
+
+    def test_ziel_im_verlauf_mit_altem_servernamen_von_release_15(self):
+        for name, server, passt in (("Neu", "Gefiltert", True), ("Neu", "Neu", True), (self.NFC, self.NFD, False)):
+            v = {"ziel_ordner": name, "ziel_ordner_server": server}
+            self.assertEqual(m._ziel_passt(v, name), passt)
+        self.assertTrue(m._ziel_passt({"ziel_ordner": "Neu"}, "Neu"))
+
+    def test_abmeldungen_nutzt_die_entscheidung_des_ordners(self):
+        self.start()
+        self.ordner(self.NFD)
+        (k, v), = m.lade(self.z / "Verlauf.json", {}).items()
+        self.stelle_ziel(self.NFC)
+        for art, stand in (("werbung", "TROTZ ABMELDUNG WERBUNG"), ("rechnung", "ruhig")):
+            # Zweiter Eintrag zur selben Mail mit anderer Art: Allein über den Inhalt ist nichts entschieden.
+            m.schreibe(self.z / "Verlauf.json", {k: {**v, "art": art}, "INBOX|1|5|" + v["sha256"]: {
+                **v, "ordner": "INBOX", "uidvalidity": 1, "uid": 5, "art": "info"}})
+            m.schreibe(self.z / "Abmeldungen.json", {"eintraege": [{
+                "id": "a1", "name": "Shop", "status": "abgemeldet", "domains": ["shop.test"], "datum": "2020-01-01"}]})
+            self.assertEqual(self.lauf("abmeldungen"), 0, self.aus)
+            self.assertIn(f"| Shop | 2020-01-01 | {stand} |", self.aus)
+
+    def test_rueckholung_uebernimmt_den_eintrag_unter_dem_servernamen(self):
+        for abbruch in (None, "move_nach"):
+            with self.subTest(abbruch):
+                self.start()
+                self.ordner(self.NFD)
+                alt, = m.lade(self.z / "Verlauf.json", {})
+                d = self.z.parent / "antwort.json"
+                d.write_text(json.dumps({"zielordner": self.NFC}), encoding="utf-8")
+                self.assertEqual(self.lauf("einrichten", "--speichern", d), 0, self.aus)
+                self.assertEqual(self.lauf("zurueckholen", "--ordner", self.NFC, "--uid", 90), 0, self.aus)
+                self.s.abbruch_bei = abbruch
+                self.lauf("zurueckholen", "--ordner", self.NFC, "--uid", 90, "--ausfuehren", "--freigabe", self.freigabe_id())
+                self.s.abbruch_bei = None
+                if abbruch:
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                v, = m.lade(self.z / "Verlauf.json", {}).values()  # umgeschrieben, nicht verdoppelt
+                self.assertEqual((v["ordner"], v["status"], v["art"]), ("INBOX", "zurueckgeholt", "info"))
+                self.assertIn(alt, v["fruehere_instanzen"])
+
+    def test_fehlerhaft_kodierte_namen(self):
+        self.start()
+        self.ordner(self.NFD, "Mappe")
+        self.s.ordner["Vertr&AOR-ge"] = self.s.ordner.pop(m.utf7_schreiben(self.NFD).decode())
+        self.assertEqual(self.lauf("lesen", "--ordner", self.NFD, "--uid", 90), 1)
+        self.assertIn("fehlerhaft kodiert. Nichts geändert.", self.aus)
+        self.assertEqual(self.lauf("lesen", "--ordner", self.NFC, "--uid", 90), 0, self.aus)  # genau wie angezeigt
+        self.s.ordner[m.utf7_schreiben(self.NFC).decode()] = copy.deepcopy(self.s.ordner["Mappe"])
+        self.assertEqual(self.lauf("lesen", "--ordner", "Mappe", "--uid", 90), 1)
+        self.assertIn("beide als „Verträge“ angezeigt", self.aus)
+        del self.s.ordner["Vertr&AOR-ge"]
+        self.s.ordner["&AA-"] = copy.deepcopy(self.s.ordner["Mappe"])
+        self.assertEqual(self.lauf("lesen", "--ordner", "Mappe", "--uid", 90), 1)
+        self.assertIn("fehlerhaft kodiert (&AA-)", self.aus)
+        self.assertNotIn("technischer Fehler", self.aus)
+
+    def test_hinweise_auf_zwillinge_stimmen_auch_bei_abbruch(self):
+        self.start()
+        self.ordner(self.NFC, self.NFD, "Mappe")
+        self.assertEqual(self.lauf("suchen", "--max", 1), 0, self.aus)
+        self.assertIn("Hinweis: 2 Ordner heißen", self.aus)
+        self.assertNotIn("Durchsucht sind alle", self.aus)
+        self.assertEqual(self.lauf("suchen", "--max", 0), 0, self.aus)
+        self.assertIn("Durchsucht sind alle", self.aus)
+        self.s.handle_error = lambda *a: None
+
+        def abriss(b, rest, s, name, aktuell):
+            if b == "EXAMINE" and "Mappe" in rest:
+                raise ConnectionResetError("Abriss")
+        self.s.hook = abriss
+        self.assertEqual(self.lauf("verbindung"), 1)
+        self.assertIn("WARNUNG: 2 Ordner heißen „Verträge“", self.aus)
+
+    def test_abmelden_aus_junk_bleibt_gesperrt(self):
+        self.start()
+        self.s.ordner["Spam-Verd&AOQ-chtig"] = self.s.ordner.pop("Junk")
+        for name in ("junk", "Junk", *(unicodedata.normalize(f, "Spam-Verdächtig") for f in ("NFC", "NFD"))):
+            self.assertEqual(self.lauf("abmelden", "--ordner", name, "--uid", 1), 1)
+            self.assertIn("aus dem Spamordner (Junk) ist nicht erlaubt", self.aus)
+
+    def _zielordner(self, *namen):
+        self.start()
+        m.schreibe(self.z / "einstellungen.json", {"konto": "name@example.invalid", "zielordner": self.NFC})
+        self.ordner(*namen)
+
+    def lauf(self, *args):
+        m.ZIEL, m.TESTORDNER, m.FRUEHERE_ZIEL, m.THEMENORDNER = m.ZIEL_STANDARD, None, (), ()
+        return super().lauf(*args)
+
+    def test_zurueckholen_aus_dem_zielordner(self):
+        for auf_server in (self.NFC, self.NFD):
+            for eingabe in (self.NFC, self.NFD):
+                with self.subTest(server=ascii(auf_server), eingabe=ascii(eingabe)):
+                    self._zielordner(auf_server)
+                    self.assertEqual(self.lauf("zurueckholen", "--ordner", eingabe, "--uid", 90), 0, self.aus)
+                    self.assertEqual(self.lauf("zurueckholen", "--ordner", eingabe, "--uid", 90, "--ausfuehren",
+                                               "--freigabe", self.freigabe_id()), 0, self.aus)
+                    self.assertEqual(len(self.s.ordner["INBOX"]["mails"]), 1)
+        self._zielordner(self.NFC, self.NFD)
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", self.NFD, "--uid", 90), 1)
+        self.assertEqual(self.lauf("zurueckholen", "--ordner", "Haus", "--uid", 90), 1)
+        self.assertIn("nur aus dem Zielordner", self.aus)
+
+    def test_abmeldungen_mit_doppeltem_zielordner_ist_unvollstaendig(self):
+        for namen, voll in (((self.NFD,), True), ((self.NFC, self.NFD), False)):
+            with self.subTest(voll=voll):
+                self._zielordner(*namen)
+                m.schreibe(self.z / "Abmeldungen.json", {"eintraege": [
+                    {"id": "x", "name": "X", "domains": ["x.test"], "status": "abgemeldet",
+                     "datum": dt.date.today().isoformat()}]})
+                self.lauf("abmeldungen")
+                b = m.lade(self.z / "Abmeldebericht.json", {})
+                self.assertEqual(b["vollstaendig"], voll, self.aus)
+                self.assertEqual("mehrere Ordner mit diesem Namen" in str(b["fehlende_ordner"]), not voll)
+                self.assertEqual(b["durchsucht"].get(self.NFC), 1)  # einer wird weiterhin geprüft
 
 
 class TestFehlerfall(MailTestBasis):

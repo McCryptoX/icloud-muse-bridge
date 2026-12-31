@@ -1,4 +1,4 @@
-# Mailbetrieb · 2026-12-30.30
+# Mailbetrieb · 2026-12-31.31
 
 `python3.12` steht in dieser Anleitung für das Python, mit dem Mail läuft. Getestet sind 3.12 und 3.13.
 
@@ -53,16 +53,19 @@ python3.12 -B icloud_mail.py zielordner [--anlegen] [--umziehen]  # übernehmen,
 - **Bisheriger Zielordner umbenannt, gelöscht oder ersetzt:** `verbindung` zeigt die vorhandenen Ordner und endet mit Exit 1. Verschieben und Einsortieren bleiben gesperrt, `pruefen` und `lesen` gehen weiter. So geht es weiter:
   1. Den Nutzer fragen, welcher Ordner es werden soll, und ihn mit `einrichten --speichern` als `zielordner` eintragen. Offene Vormerkungen zum Aussortieren vorher mit `korrigieren` auf Behalten setzen. Steht der Ordner in `themenordner`, dort zuerst entfernen.
   2. `zielordner --umziehen`. Fehlt der Ordner der Testmail oder hat er eine andere Kennung, sucht der Befehl sie lesend in allen Ordnern. Das dauert bei großen Postfächern. Liegt sie genau einmal im neuen Zielordner, gilt der Nachweis dort weiter. Es wird keine Mail bewegt.
-  3. Liegt sie in einem anderen Ordner, nennt der Befehl ihn. Der Nutzer legt sie in den Zielordner, dann den Befehl wiederholen. Bei mehreren Treffern stoppt er.
-  4. Ist sie nirgends mehr da, geht nur ein neuer Test, nach dem Ja des Nutzers: `move-test --ersetzen --ausfuehren`. Er sucht vorher selbst noch einmal in allen Ordnern und hebt den alten Nachweis als `MoveNachweis.alt.json` auf. Solange der alte Ordner mit seiner Kennung besteht, lehnt er ab.
+  3. Liegt sie in einem anderen Ordner, nennt der Befehl ihn. Der Nutzer legt sie in den Zielordner, dann den Befehl wiederholen. Bei mehreren Treffern stoppt er. Dann weiter mit `klaeren --anker` (siehe „Anker prüfen und erneuern“).
+  4. Ist sie nirgends mehr da, geht nur ein neuer Test, nach dem Ja des Nutzers: `move-test --ersetzen --ausfuehren`. Er sucht vorher selbst noch einmal in allen Ordnern und hebt den alten Nachweis als `MoveNachweis.alt.json` auf. Solange der alte Ordner mit seiner Kennung besteht, lehnt er ab. Liegt noch eine Testmail im Papierkorb, lehnt er ebenfalls ab. In beiden Fällen hilft `klaeren --anker`.
 - **Zurück auf 2026-12-30.29 oder älter:** Diese Fassungen erlauben im Zielordner nur Buchstaben, Ziffern, Leerzeichen, `-` und `_`. Enthält er oder ein früherer andere Zeichen, stoppt dort jeder Mailbefehl. Deshalb vor dem Zurücksetzen, noch mit der neuen Fassung und nach dem Ja des Nutzers:
   1. Mit `einrichten --speichern` einen Zielordner mit erlaubtem Namen eintragen, etwa `Gefiltert`.
   2. `zielordner --anlegen --umziehen` nimmt die Testmail mit.
   3. In `zustand/einstellungen.json` die Namen mit anderen Zeichen aus `fruehere_zielordner` streichen, Rechte 600 beibehalten. Das ist die einzige Ausnahme von „nicht von Hand setzen“. Die Mails bleiben in ihrem Ordner, `zurueckholen` erreicht ihn danach aber nicht mehr.
 - Bereits aussortierte Mails bleiben im früheren Ordner. `einrichten` merkt ihn sich bei jedem Wechsel unter `fruehere_zielordner`, mit oder ohne MOVE-Nachweis. `zurueckholen --ordner NAME --uid N` holt sie von dort zurück, zugelassen sind nur der aktuelle und frühere Zielordner, nie ein Systemordner. Die Testmail selbst ist für `zurueckholen` gesperrt: an jeder Stelle, die der Nachweis kennt (auch während eines offenen Tests oder Umzugs), und an ihrem Inhalt, auch mit neuer UID. Eine Freigabe gilt nur für den Ordner, für den sie erstellt wurde.
 - Die Abmelde-Überwachung schaut auch in frühere Zielordner.
-- `zielordner` übernimmt einen vorhandenen Ordner und merkt sich seine UIDVALIDITY in `zustand/Zielordner.json`. Fehlt er, legt ihn erst `--anlegen` an, mit IMAP CREATE und Kontrolle über die Ordnerliste. Systemordner und eine abweichende Groß- und Kleinschreibung sperren. Außer der Testmail bei `--umziehen` wird nie eine Mail bewegt.
+- `zielordner` übernimmt einen vorhandenen Ordner und merkt sich seine UIDVALIDITY und seinen Namen auf dem Server in `zustand/Zielordner.json`. Fehlt er, legt ihn erst `--anlegen` an, mit IMAP CREATE und Kontrolle über die Ordnerliste. Systemordner und eine abweichende Groß- und Kleinschreibung sperren. Außer der Testmail bei `--umziehen` wird nie eine Mail bewegt.
 - `verschieben` legt nie einen Ordner an. Fehlt der Zielordner (umbenannt, gelöscht) oder hat er eine andere UIDVALIDITY als gemerkt (gelöscht und neu angelegt), stoppt es, ohne etwas zu bewegen. Die Kennung wird vor jeder einzelnen Mail, per STATUS unmittelbar vor dem MOVE und im COPYUID erneut geprüft. Ein Restfenster von Sekundenbruchteilen bis zur Ausführung beim Server lässt sich mit IMAP nicht schließen; COPYUID deckt es auf. Ändert sie sich mitten im Lauf, bleibt der betroffene Transfer als unklar stehen und nichts Weiteres wird verschoben. Nach Prüfung bestätigt `zielordner` den Ordner neu.
+- **`… ist jetzt ein anderer Ordner als der bestätigte. Er sieht nur gleich aus …`:** Der bestätigte Ordner wurde umbenannt oder entfernt, und ein anderer heißt jetzt scheinbar genauso. Nichts wurde verschoben. Der Nutzer prüft in Mail, welcher Ordner gemeint ist. Nach seinem Ja `zielordner`, bei einem Themenordner `themenordner --bestaetigen NAME`. Nach dem Update von Release 15 trägt der erste Lauf den Servernamen nach, erst danach greift diese Prüfung.
+- **Frühere Spamordner:** `verschieben` und `sortieren` bewegen nur aus INBOX und dem aktuellen Spamordner. Liegt eine vorgemerkte Mail in einem anderen Ordner, etwa weil der Spamordner gewechselt hat, bleibt sie dort. Der Lauf meldet sie einmal mit `liegt weder im Posteingang noch im aktuellen Spamordner und bleibt dort`, hebt die Vormerkung auf und macht mit den übrigen weiter. `korrigieren` merkt eine solche Mail nicht vor und sagt `Nicht vorgemerkt`. Bei Bedarf verschiebt sie der Nutzer in Mail.
+- `Der Quellordner einer begonnenen Bewegung ist weder INBOX noch der aktuelle Spamordner …`: Nichts verschoben. Erst `klaeren`, dann den Befehl wiederholen.
 - Eine Mail wird nur mit einer Art vorgemerkt, die `aussortieren` erlaubt. Wird die Liste später verkleinert, bleiben bereits vorgemerkte Mails dieser Art liegen.
 
 ## Themenordner für behaltene Mails
@@ -90,7 +93,7 @@ Entscheidung mit Themenordner:
 - `zielordner` ist nur bei `behalten` erlaubt. Ein Ordner außerhalb der Liste oder ein `zielordner` bei `aussortieren` lehnt diese Entscheidung ganz ab (Exit 1), die übrigen der Datei gelten. Fehlt das Feld bei einer erneuten Entscheidung, bleibt eine frühere Vormerkung. `null` hebt sie auf.
 - `vormerken` nimmt eine Liste aus `instanz_id` (aus `Verlauf.json`) und `zielordner`. `null` hebt die Vormerkung auf. Stimmt ein Eintrag nicht, wird nichts übernommen.
 - Die Einstellung `sortieren` gilt auch hier. `aus`: kein Einsortieren. `vorschlagen`: nur einzeln mit `sortieren --nur-instanz ID --ausfuehren` nach Freigabe. `automatisch`: im Lauf.
-- **Anlegen:** Fehlt ein Ordner aus der Liste, legt ihn `sortieren --ausfuehren` beim ersten Gebrauch an, Unterordner samt Oberordnern. Das geschieht vor der ersten Bewegung. Scheitert es, wird nichts bewegt, und der nächste Lauf legt nur an, was noch fehlt. Die Vorschau meldet sich nicht an und nennt deshalb nur die noch nicht benutzten Ordner. Die UIDVALIDITY steht danach in `zustand/ThemenKennungen.json`.
+- **Anlegen:** Fehlt ein Ordner aus der Liste, legt ihn `sortieren --ausfuehren` beim ersten Gebrauch an, Unterordner samt Oberordnern. Das geschieht vor der ersten Bewegung. Scheitert es, wird nichts bewegt, und der nächste Lauf legt nur an, was noch fehlt. Die Vorschau meldet sich nicht an und nennt deshalb nur die noch nicht benutzten Ordner. UIDVALIDITY und Name auf dem Server stehen danach in `zustand/ThemenKennungen.json`.
 - **Benutzter Ordner fehlt oder wurde ersetzt:** Der Lauf stoppt, ohne etwas anzulegen oder zu bewegen, auch wenn nur ein Oberordner betroffen ist. Den Nutzer fragen:
   - Liegt der Ordner jetzt woanders, in `themenordner` den alten Namen durch den neuen Pfad ersetzen und offene Vormerkungen mit `vormerken` umstellen. Hier nicht `--bestaetigen` verwenden, sonst entsteht der alte Ordner ein zweites Mal.
   - Soll er neu entstehen oder wurde er bewusst ersetzt, `themenordner --bestaetigen NAME`.
@@ -99,7 +102,7 @@ Entscheidung mit Themenordner:
 - Mails mit `\Flagged` oder `\Deleted` bleiben liegen und werden beim nächsten Lauf erneut geprüft. Auffällige Mails dürfen einsortiert werden, ihre Anhänge bleiben gesperrt. Nicht lesbare Mails (`nicht_lesbar`) bleiben liegen.
 - **Höchstgrenze:** `verschieben` und `sortieren` bewegen zusammen höchstens 20 Mails je Lauf. Ein Lauf beginnt mit `pruefen` (`zustand/Lauf.json`). Weitere Aufrufe ohne neues `pruefen` zählen weiter.
 - **Nach einem Abbruch** klärt `sortieren --ausfuehren` den begonnenen Transfer zuerst und nur lesend. Liegt die Mail nur noch im Themenordner, gilt sie als einsortiert. Liegt sie nur in der Quelle, fand der MOVE nicht statt und sie bleibt vorgemerkt. Alles andere bleibt `in_arbeit`, sperrt auch `verschieben` und wird mit `klaeren` abgeschlossen (siehe „Nach einem Abbruch“). Kein MOVE wird blind wiederholt.
-- Im Verlauf stehen `zielordner`, `sortierung` (`offen`, `in_arbeit`, `einsortiert`, `zurueckgelegt`, `nicht_gefunden`) und nach dem Einsortieren `ziel_ordner`, `ziel_uidvalidity` und `ziel_uid`. `zurueckholen` gilt nur für aussortierte Post, nicht für Themenordner.
+- Im Verlauf stehen `zielordner`, `sortierung` (`offen`, `in_arbeit`, `einsortiert`, `zurueckgelegt`, `nicht_gefunden`) und nach dem Einsortieren `ziel_ordner`, `ziel_ordner_server` (Name auf dem Server), `ziel_uidvalidity` und `ziel_uid`. `zurueckholen` gilt nur für aussortierte Post, nicht für Themenordner.
 
 ### Unterordner
 
@@ -166,7 +169,7 @@ Die Wiederaufnahme prüft die gespeicherte APPEND-UID, die UIDVALIDITY beider Or
 
 | Stand | Sichere Fortsetzung |
 | --- | --- |
-| `offen` | Vor der Entscheidung die vollständige `instanz_id` aus `Pruefliste.json` sichern. Für einen einzigen Auftrag denselben Wert in `verschieben --nur-instanz "$ID"` verwenden. |
+| `offen` | Vor der Entscheidung die vollständige `instanz_id` aus `Pruefliste.json` sichern. Für einen einzigen Auftrag denselben Wert in `verschieben --nur-instanz "$ID"` verwenden. Das ist die Vorschau, bewegt wird erst mit `--ausfuehren`. |
 | `in_arbeit` mit `transfer.phase=vor_move` oder fehlender Bestätigung | Der Befehl kann bereits am Server angekommen sein. Der nächste `verschieben --ausfuehren` klärt das zuerst und nur lesend. Fehlt die Mail in der Quelle und liegt sie genau einmal neu im Zielordner, gilt sie als `verschoben`. Liegt sie nur in der Quelle, fand der MOVE nicht statt und sie wird wieder `offen`. Alles andere bleibt `in_arbeit` und sperrt weitere Bewegungen und Updates: mit `klaeren` abschließen (siehe unten). Von selbst nicht geklärt werden insbesondere eine widersprüchliche Bestätigung des Servers und Abbrüche aus Release 12 oder älter, bei denen die Mail schon im Ziel liegt. Führt der Server einen als nicht ausgeführt geklärten MOVE doch noch verspätet aus, erkennt der nächste Lauf die Mail im Ziel. Bei `retten` und `zurueckholen` erkennen es sieben Tage lang `pruefen`, `klaeren` und der nächste Aufruf desselben Befehls. Sie melden „wurde verspätet ausgeführt“ und verbuchen die Mail als gerettet oder zurückgeholt. Dem Nutzer berichten, nichts wiederholen. |
 | `transfer.phase=move_bestaetigt` | Beim Wiederanlauf prüft das Skript Quelle und Ziel anhand von UIDVALIDITY, UID und Hash. Es wiederholt diesen MOVE nicht. Bei fehlender Übereinstimmung (oder im Ziel mit `\Flagged`) anhalten. Der normale Sammelbefehl kann danach weitere offene Mails bearbeiten. |
 | `transfer.phase=vor_ruecklegen` | Ein Rück-MOVE kann schon gesendet worden sein. Das Skript prüft nur lesend und legt nichts ein zweites Mal zurück. Liegt die Mail noch unverändert und unmarkiert an der Ziel-UID, wird `verschoben` abgeschlossen; sonst bleibt `in_arbeit` bis zur Klärung durch den Nutzer. |
@@ -176,12 +179,12 @@ Die Wiederaufnahme prüft die gespeicherte APPEND-UID, die UIDVALIDITY beider Or
 | `verschoben` | Zielordner und Ziel-UID im Verlauf nachsehen. Keine neue Entscheidung erzeugen. |
 | `zurueckgelegt` | Mail wurde wegen `\Flagged` während des Aussortierens in die Quelle zurückgelegt (`uid`/`uidvalidity` aktualisiert, kein offener `transfer`). Für `verschieben` abgeschlossen; wird nicht erneut angefasst. |
 | Freigabe mit `offen` | Probelauf ohne Ausführung. Entscheidet sich der Nutzer dagegen, `freigabe-verwerfen --freigabe ID`. Danach ist die ID ungültig und Zielordner oder Testmail-Umzug sind wieder frei. Nur ungenutzte Freigaben des eigenen Kontos lassen sich verwerfen. |
-| Freigabe mit `in_arbeit` | Rückholung, Rettung oder Abmeldung kann schon erfolgt sein. Rückholung und Rettung mit `klaeren` abschließen, eine Abmeldung mit `abmelden --klaeren` (siehe `unklar`). Keine neue Freigabe als Ersatz erzeugen. Steht eine Rettung oder Rückholung mit genau dieser Freigabe, Quelle, Inhalt und Konto als abgeschlossen im Verlauf (nur das Entfernen der Freigabe ist gescheitert), sperrt die Freigabe nicht mehr. Der nächste Probelauf entfernt sie. |
+| Freigabe mit `in_arbeit` | Rückholung, Rettung oder Abmeldung kann schon erfolgt sein. Rückholung und Rettung mit `klaeren` abschließen, eine Abmeldung mit `abmelden --klaeren` (siehe `unklar`). `klaeren` und der nächste Versuch nennen dafür den Befehl samt Freigabe-ID. Keine neue Freigabe als Ersatz erzeugen. Steht eine Rettung oder Rückholung mit genau dieser Freigabe, Quelle, Inhalt und Konto als abgeschlossen im Verlauf (nur das Entfernen der Freigabe ist gescheitert), sperrt die Freigabe nicht mehr. Der nächste Probelauf entfernt sie. |
 | Freigabe mit `abgebrochen` | Geprüftes Nicht-Verschieben vor dem `UID MOVE` (z. B. fremde `\Deleted`-Mail). Es wurde nichts bewegt; ein neuer Probelauf ist erlaubt und `move-test` bleibt frei. |
 | Freigabe mit `nicht_gesendet` | One-Click-POST ist schon vor dem Absenden gescheitert (z. B. Proxy abgelehnt oder TLS-Fehler). Es wurde nichts gesendet; ein neuer Probelauf ist erlaubt und `move-test` bleibt frei. |
 | Freigabe mit `unklar` | One-Click-POST brach nach dem Senden ab (z. B. Timeout auf die HTTP-Antwort). Sperrt neue Probeläufe für dieselbe Mail und `move-test`. Erst nach ausdrücklicher Klärung durch den Nutzer auflösen mit `python3 -B icloud_mail.py abmelden --klaeren --freigabe ID --als nicht_gesendet|angenommen` (sendet nichts, protokolliert Wer/Wann/Was). Muse setzt diesen Schalter nur nach ausdrücklicher Angabe des Nutzers. Als angenommen gilt nur die Absenderdomain, die die Freigabe vor dem Senden festgehalten hat, nie der Host des Abmeldedienstes. Fehlt sie bei einer älteren Freigabe, klärt `--als angenommen` nur die Freigabe und lässt `Abmeldungen.json` unverändert. Den richtigen Absender danach mit `abmeldung-eintragen` festhalten, nur nach Angabe des Nutzers. Eine Ausnahme bleibt unverändert. |
-| `vor_hinweg` (ältere Version) oder `append_bestaetigt` | Nur `move-test --fortsetzen` lesend prüfen. Für die Fortsetzung gilt die gesonderte Freigabe oben. |
-| `vor_append`, `hinweg_gestartet` oder `vor_rueckweg` | Der Server kann einen Schreibbefehl bereits ausgeführt haben. Journal erhalten, Einrichtung pausieren und manuell klären. Keine automatische Wiederholung. |
+| `vor_hinweg` (ältere Version) oder `append_bestaetigt` | `move-test --fortsetzen` lesend prüfen. Für die Fortsetzung gilt die gesonderte Freigabe oben. Lehnt der Befehl ab, weiter mit `klaeren --anker`. |
+| `vor_append`, `hinweg_gestartet` oder `vor_rueckweg` | Der Server kann einen Schreibbefehl bereits ausgeführt haben. Journal erhalten, nichts von Hand wiederholen. `klaeren --anker` prüft lesend, wo die Testmail liegt, und nennt den nächsten Handgriff. |
 
 **`klaeren`** schließt abgebrochene Bewegungen von `verschieben`, `sortieren`, `retten` und `zurueckholen` ab. Der Befehl liest nur, bewegt keine Mail und wiederholt keinen MOVE.
 
@@ -189,9 +192,88 @@ Die Wiederaufnahme prüft die gespeicherte APPEND-UID, die UIDVALIDITY beider Or
 2. Bleibt etwas offen (Exit 1), nennt er den Vorgang, den Stand in Quelle und Ziel und die möglichen Antworten. Diese Angaben dem Nutzer zeigen und fragen.
 3. Nur mit seiner Antwort `klaeren --vorgang ID --als …` aufrufen: `angekommen` (Mail liegt im Ziel), `nicht_bewegt` (Mail liegt noch in der Quelle, eine Vormerkung gilt weiter) oder `erledigt` (abschließen, das Programm bewegt die Mail nicht mehr). Eine Antwort, die dem Stand auf dem Server widerspricht, lehnt der Befehl ab. Muse wählt die Antwort nie selbst.
 
-Ohne gemerkten Stand vergleicht der Befehl die neuesten 500 Mails im Ziel. Vorgänge eines anderen Kontos klärt nur dieses Konto. Für den MOVE-Nachweis und den Umzug der Testmail gilt `klaeren` nicht.
+Ohne gemerkten Stand vergleicht der Befehl die neuesten 500 Mails im Ziel. Vorgänge eines anderen Kontos klärt nur dieses Konto. Für den MOVE-Nachweis gibt es `klaeren --anker`, siehe unten. Einen abgebrochenen Umzug der Testmail schließt `zielordner --umziehen` ab.
 
 Ein verschobener Brief kann nach einer Unterbrechung noch als offen erscheinen. Die im Journal festgehaltene Instanz ist maßgeblich. Eine Rückkehr zu einer älteren Zustandskopie kann reale Verschiebungen oder bereits hochgeladene Anhänge nochmals auslösen. Weder Zustandsdateien noch Sperren zur Fehlerbehebung löschen.
+
+## Anker prüfen und erneuern
+
+Der Anker ist die Testmail „Muse MOVE test …“ zusammen mit `MoveNachweis.json`. `verbindung` zeigt seinen Stand in der ersten Zeile. Dafür liest es nur die gemerkte Stelle.
+
+| Erste Zeile von `verbindung` | Bedeutung |
+| --- | --- |
+| `MOVE-Anker: in Ordnung …` | Testmail unverändert an der gemerkten Stelle. Weitere Kopien fallen hier nicht auf. |
+| `MOVE-Anker: WARNUNG …` | Testmail fehlt dort, ist verändert oder markiert. Der Nachweis gilt noch und sperrt das Verschieben nicht. |
+| `MOVE-Anker: GESPERRT …` | Der Nachweis ist nicht nutzbar. Kein Verschieben, `pruefen` und `lesen` gehen weiter. |
+| `MOVE-Anker: nicht nötig …` oder `kein Nachweis` | Der Server meldet MOVE selbst, oder es gab noch keinen Test. |
+
+```bash
+python3.12 -B icloud_mail.py klaeren --anker                              # nur lesen
+python3.12 -B icloud_mail.py anker-erneuern                               # Plan und Freigabe-ID, Postfach unverändert
+python3.12 -B icloud_mail.py anker-erneuern --ausfuehren --freigabe ID    # nur nach dem Ja des Nutzers
+```
+
+`klaeren --anker` liest die Köpfe aller Mails in allen Ordnern, das dauert bei großen Postfächern. Es nennt einen Zustand, alle Fundorte mit Ordner und UID, ob das Verschieben läuft, und genau einen nächsten Handgriff. Exit 0 nur bei `eindeutig` und `nicht nötig`.
+
+Testmails erkennt der Befehl am genauen Inhalt, auch solche aus einem früheren Test. Er vergleicht jedes Byte mit der Vorlage. Wer die Mail angelegt hat, belegt das nicht: Eine absichtlich nachgebaute Testmail gilt als Testmail. Das Ergebnis ist eine Momentaufnahme: Was ein anderes Gerät danach ändert, zeigt erst der nächste Aufruf.
+
+| Zustand | Nächster Schritt |
+| --- | --- |
+| `eindeutig` | Keiner. Liegt die Testmail noch im früheren Zielordner, nimmt `zielordner --umziehen` sie mit. |
+| `fehlt` | `anker-erneuern` legt nach Freigabe eine neue Testmail an und testet Hin- und Rückweg. Liegt außerhalb des Papierkorbs eine ähnliche Mail, zuerst den Nutzer fragen. |
+| `mehrfach` | Der Nutzer lässt genau eine im Zielordner, gleich welche, und legt die übrigen in den Papierkorb. |
+| `falscher Ordner` | Der Nutzer legt sie in den Zielordner. Danach nennt `klaeren --anker` meist noch einen zweiten Schritt. Das gilt auch, wenn es den früheren Ordner inzwischen mehrfach in verschiedener Schreibweise gibt. |
+| `markiert` | Der Nutzer entfernt Fahne oder Löschmarkierung. |
+| `Ordner fehlt`, `neue Stelle`, `Kennung gewechselt`, `andere Testmail` | `anker-erneuern`. |
+| `Test abgebrochen` | `anker-erneuern`. Nennt der Handgriff eine Uhrzeit, bis dahin warten: Der Server kann die letzte Testmail noch ablegen, das Programm wartet dafür eine Stunde. |
+| `Umzug abgebrochen` | Zuerst `zielordner --umziehen` wiederholen, nur wenn das stoppt `anker-erneuern`. |
+| `Ziel fehlt` | Auch möglich, wenn der Server MOVE selbst meldet. Nach dem Ja des Nutzers `zielordner --anlegen`, dann `klaeren --anker` wiederholen. |
+| `Ziel nicht bestätigt` | Der Zielordner wurde ersetzt, oder ein anderer sieht jetzt genauso aus. Auch möglich, wenn der Server MOVE selbst meldet. Der Nutzer prüft ihn, nach seinem Ja `zielordner`. |
+| `nicht bestimmt` | Eine Mail oder ein Ordner war nicht vollständig lesbar, oder das Postfach hat sich während der Prüfung geändert. Später wiederholen. Bleibt es dabei, dem Nutzer den genannten Ordner und, falls angegeben, die UID nennen. |
+| `kein Nachweis` | `anker-erneuern`. Ohne vorhandene Testmail geht bei der Ersteinrichtung ebenso `move-test`, siehe oben. |
+| `nicht nötig` | Keiner. Der Server meldet MOVE selbst, der Zielordner ist da und bestätigt. |
+
+Meldet der Befehl `Verschieben: läuft weiter, aber nicht aus …`, liegen dort als gelöscht markierte Mails, oder die Prüfung darauf ist gescheitert. Aus diesen Ordnern bewegt das Programm nichts. Die Zeile bewertet Anker, Ordner und ungeklärte Bewegungen, nicht die Einstellung `sortieren`. Steht im Handgriff `Zuerst klaeren`, ist eine frühere Bewegung offen.
+
+`anker-erneuern` wählt den kleinsten Eingriff:
+
+1. Die Testmail des Nachweises liegt im Zielordner und die Kennung der INBOX stimmt: Nur der Nachweis wird umgeschrieben.
+2. Im Zielordner liegt eine Testmail aus einem anderen Test, die Kennung der INBOX hat gewechselt, ein Test brach ab oder es gibt keinen Nachweis: Hin- und Rückweg mit der vorhandenen Testmail.
+3. Außerhalb des Papierkorbs gibt es keine: neue Testmail, Hin- und Rückweg.
+
+Bei 2 und 3 den Nutzer bitten, Mail auf seinen Geräten so lange zu schließen.
+
+Zum Schluss durchsucht der Befehl das Postfach noch einmal. `Anker erneuert.` und Exit 0 gibt es nur, wenn danach alles `eindeutig` ist. Sonst nennt er den neuen Stand und den Handgriff (Exit 1). Exit 0 ohne diese Zeile heißt nur: Plan gezeigt oder nichts zu tun.
+
+**Grenzen:**
+- Bewegt wird nur die Testmail. Gelöscht wird nichts, Dubletten werden nur gemeldet.
+- Testmails im Papierkorb und seinen Unterordnern zählen nur für diese zwei Befehle nicht. Erkannt wird der Papierkorb am Merkmal des Servers, sonst am Namen `Deleted Messages`. Ist beides nicht da, zählt jede Kopie. Ein Ordner, der nur gleich aussieht wie der Papierkorb, zählt nicht als Papierkorb.
+- Eine Mail, die außerhalb des Papierkorbs nur wie eine Testmail aussieht, etwa „AW: Muse MOVE test“, verhindert eine neue Testmail.
+- Die Freigabe gilt einmal und nur für den gezeigten Stand. Änderungen im Papierkorb machen sie nicht ungültig. Ein neuer Plan ersetzt den alten. Soll nichts geschehen, `freigabe-verwerfen`.
+- Eine ungeklärte Bewegung sperrt `anker-erneuern`, nicht aber `klaeren --anker`. Offene Vormerkungen und Abmeldungen sperren keinen von beiden.
+- Der letzte abgeschlossene Nachweis bleibt bei 2 und 3 als `MoveNachweis.alt.json` erhalten, auch nach mehreren Abbrüchen oder einem abgebrochenen Umzug.
+- Die Wartezeit nach einem unbeantworteten Anlegen beträgt eine Stunde. Geht die Uhr des Rechners nach, wartet das Programm länger, höchstens gut einen Tag. Legt der Server die Mail noch später ab, entsteht eine zweite Testmail. Die Prüfung meldet dann `mehrfach`.
+- Den Zielordner nach einer abgebrochenen Erneuerung zu wechseln ist erlaubt. Danach `klaeren --anker`, eventuell beginnt dabei eine Wartezeit.
+- Zwischen der letzten Prüfung und dem MOVE bleibt ein kurzes Fenster. Ersetzt ein anderes Gerät genau dann den Ordner oder setzt eine Fahne, stoppt der Befehl erst nach dem MOVE. Betroffen ist nur die Testmail.
+- Bestätigt der Server einen MOVE dauerhaft nicht mit COPYUID, lässt sich der Nachweis nicht erneuern. Nach dem zweiten Versuch aufhören und dem Nutzer melden.
+- Nach einem Abbruch mit `klaeren --anker` neu beginnen. Es gibt keine blinde Wiederholung.
+
+| Meldung | Handgriff |
+| --- | --- |
+| `Anker: nicht bestimmt. Gesamtfrist …` | Nichts geändert. Später wiederholen. |
+| `Freigabe … stimmt nicht mit aktuellem Stand überein` | Nichts geändert. `anker-erneuern` ohne `--ausfuehren` zeigt den neuen Plan. |
+| `Eine frühere Bewegung ist ungeklärt …` | Zuerst `klaeren`. |
+| `Während der Erneuerung hat sich das Postfach geändert …` | Der Nachweis ist gespeichert, aber noch nicht nutzbar oder nicht eindeutig. Dem Handgriff darüber folgen. |
+| `Posteingang oder Zielordner wurde gerade ersetzt …` | Nichts geändert. `klaeren --anker` wiederholen. |
+| `Testordner nicht eindeutig …` | Der Server führt die INBOX als Systemordner oder unter demselben Namen wie den Testordner. Nichts geändert, dem Nutzer melden. |
+| `MoveNachweis.alt.json … ist nicht lesbar` | Nichts geändert. Dem Nutzer melden. Nach seinem Ja die Datei aus `zustand/` an einen anderen Ort legen, nicht löschen, dann wiederholen. |
+| `Der MOVE-Nachweis gehört zu einem anderen Konto oder Zielordner …` | Nichts geändert. Die Einstellungen passen nicht zum Nachweis. Der Nutzer stellt das Konto oder den früheren Zielordner wieder ein. |
+| `Ordner „…“ hat eine uneindeutige Schreibweise …` | Der Nutzer benennt in Mail einen der ähnlich heißenden Ordner um oder legt sie zusammen. |
+| `… Keine Mail bewegt, der Zielordner ist bestätigt.` (`zielordner --umziehen`) | Der Ordner ist übernommen, nur die Testmail fehlt dort oder passt nicht. Weiter mit `klaeren --anker`. |
+| `Der Zielordner … fehlt` | Nach dem Ja des Nutzers `zielordner --anlegen`. |
+| `… als gelöscht markiert …` | Der Nutzer klärt die markierten Mails in Mail, siehe nächster Abschnitt. |
+
+**Zurück auf 2026-12-30.30:** Format des Nachweises und Einstellungen sind unverändert, ein erneuerter Anker gilt dort weiter. Vorher `anker-erneuern` zu Ende bringen.
 
 ## Als gelöscht markierte Mails (\Deleted)
 
@@ -200,6 +282,29 @@ Meldet `verbindung`, `verschieben`, `retten` oder `zurueckholen`, dass in einem 
 - Muse meldet die Meldung wörtlich an den Nutzer und ändert oder löscht selbst keine Flags und leert keinen Ordner (`STORE`, `EXPUNGE` und `CLOSE` bleiben verboten).
 - Der Nutzer entscheidet selbst in der eigenen Mail-App (etwa „Gelöschte Objekte endgültig löschen“ oder Wiederherstellen der markierten Mails).
 - Meldet `verschieben` in der Quellkontrolle nach einem MOVE unerwartet fehlende UIDs, stoppt der laufende Durchgang sofort; auch dies wörtlich an den Nutzer melden.
+
+## Ordner angeben
+
+`lesen`, `suchen`, `korrigieren`, `anhaenge`, `abmelden` und `zurueckholen` nehmen mit `--ordner` einen Ordnernamen. Der Server kann Umlaute auf zwei Arten speichern, die gleich aussehen. Beide Schreibweisen finden denselben Ordner. Unterordner gehen mit `/`, auch wenn der Server ein anderes Trennzeichen nutzt. Der Name aus `verbindung` geht ebenso. `zurueckholen` nimmt nur den Zielordner und frühere Zielordner.
+
+- Im Verlauf steht der Name so, wie der Server ihn schreibt, auch beim Zielordner. Freigaben nennen den Zielordner wie in den Einstellungen, das Ziel einer Bewegung steht mit beiden Namen da.
+- Nach dem Umbenennen eines Ordners gelten frühere Entscheidungen für seine Mails nicht mehr. `korrigieren` und `anhaenge` stoppen dann ohne Änderung. Ein Ordner, der nur gleich aussieht, übernimmt sie nie, auch nicht als Zielordner.
+- Grenze: Eine Freigabe für `zurueckholen` gilt für Ordnername, UIDVALIDITY, UID und Inhalt. Tauscht jemand zwischen Vorschau und Ausführung den Ordner gegen eine gleich aussehende Kopie mit denselben Werten, wird die gleiche Mail aus der Kopie geholt. Verloren geht nichts.
+- Der Spamordner kann nie Zielordner sein, auch nicht bei anders gespeicherten Umlauten. Die Meldung lautet `Ein Systemordner darf nicht als Filterziel verwendet werden.`
+- Groß- und Kleinschreibung zählt. `haus` öffnet nie `Haus`, die Meldung nennt aber den ähnlichen Namen.
+- **Ein Name, mehrere Ordner:** Das gibt es, wenn sich Ordner nur in der gespeicherten Form der Umlaute unterscheiden oder wenn neben dem Unterordner `Haus/Pläne` ein einzelner Ordner mit `/` im Namen liegt. Dann stoppt jeder dieser Befehle für diesen Namen. Alle anderen Ordner gehen weiter. `verbindung` warnt vor dem Zählen der Ordner. `suchen` ohne `--ordner` bezieht sie ein und weist darauf hin.
+- `abmeldungen` gilt als unvollständig, wenn ein überwachter Ordner doppelt vorkommt.
+
+| Meldung | Bedeutung und Handgriff |
+| --- | --- |
+| `2 Ordner heißen „…“, ihre Umlaute sind nur verschieden gespeichert` | Nichts geändert. Der Nutzer benennt in Mail einen davon um oder legt sie zusammen. Das Programm tut das nie selbst. |
+| `„…“ passt auf 2 Ordner: „Haus › Pläne“ und „Haus/Pläne“ …` | Nichts geändert. Der erste ist ein Unterordner, der zweite trägt das `/` im Namen. Der Nutzer benennt den zweiten in Mail um. |
+| `… sein Name ist aber fehlerhaft kodiert`, `Der Name eines Ordners ist fehlerhaft kodiert …`, `Mehrdeutige Ordnerliste …` | Nichts geändert. Ein anderes Programm hat den Ordner falsch benannt. Der Nutzer benennt ihn in Mail um. Die beiden letzten Meldungen stoppen bis dahin alle Befehle. |
+| `Ordner „…“ gibt es nicht. … Gemeint ist vielleicht „…“` | Nichts geändert. Mit dem genannten Namen wiederholen. |
+| `Ordner „…“ gibt es nicht. … verbindung zeigt alle Ordner` | Nichts geändert. Namen in der Ausgabe von `verbindung` nachsehen. |
+| `… (mehrere Ordner mit diesem Namen, höchstens einer geprüft)` | Steht im Bericht von `abmeldungen`. Erst die Ordner bereinigen, dann wiederholen. |
+
+**Zurück auf 2026-12-30.30:** Alles bleibt lesbar. Dort muss `--ordner` wieder genau die Schreibweise des Servers haben. Speichert der Server die Umlaute des Zielordners zerlegt, findet Release 15 frühere Entscheidungen in diesem Ordner nicht und stoppt ohne Änderung.
 
 ## Einzelne Mail
 
@@ -213,7 +318,7 @@ Meldet `verbindung`, `verschieben`, `retten` oder `zurueckholen`, dass in einem 
 - `korrigieren` ändert nur eine Mail, die schon entschieden ist, und nur im selben Konto. `--sha256` aus der Prüfliste ist Pflicht und bindet die Korrektur an genau diese Mail. Liegt unter der UID eine andere Mail, etwa nach einem Wechsel der Ordnerkennung (UIDVALIDITY), stoppt der Befehl. Dann neu `pruefen`. Ändert sich bei „behalten“ nur die Art, bleibt der Stand der Anhänge.
 - Wird dieselbe Entscheidungsdatei mehrfach eingelesen, bleiben Verlauf, Lernregeln und Anhangsstand unverändert. `entscheiden` meldet „schon genauso entschieden“. Abgeschlossene Mails (verschoben, zurückgelegt, gerettet, zurückgeholt) entscheidet es nicht neu. Ändert sich bei „behalten“ nur die Art, bleibt der Stand der Anhänge. Einträge eines anderen Kontos gelten nicht als frühere Entscheidung, offene Transfers werden aber nie überschrieben. Gerettete und zurückgeholte Mails liegen danach unter einer neuen UID. Ihre alte Stelle aus einer früheren Prüfliste entscheidet `entscheiden` nicht neu. `zurueckholen` findet die Entscheidung einer verschobenen Mail über ihren Zielort und ersetzt sie in den Lernregeln. Scheitert das Speichern der Lernregeln, holt der nächste Lauf es über `LernAuftrag.json` genau einmal nach.
 - `pruefen --max N` begrenzt neue Mails. Es teilt das Budget hälftig auf die ältesten und die neuesten Mails auf; bei ungerader Zahl geht der zusätzliche Platz an die neuesten. Freie Plätze nutzt die andere Hälfte. INBOX und Junk verdrängen sich ab zwei Plätzen nicht gegenseitig. Bei weniger als zwei Plätzen je Ordner geht der Platz an die neueste Mail, bei `--max 1` zuerst an INBOX. `--max 0` liest hier keine neue Mail; nur bei `suchen` heißt 0 „ohne Grenze“. Wiederkehrende Hinweise auf behaltene Mails in Junk zählen nicht mit und verdrängen keine neue Mail.
-- Jeder Befehl mit Mailserver hat eine Gesamtfrist von 1.200 Sekunden. Danach startet keine neue Bewegung mehr. Eine begonnene darf noch höchstens 1.800 Sekunden zu Ende laufen, sonst klärt sie der nächste Lauf. `pruefen` behält die bis dahin gelesenen Mails und nennt den Rest unter `noch_offen`: Liste normal bearbeiten, der nächste Lauf macht weiter. Endet `pruefen` mit `GESTOPPT: Gesamtfrist …`, wurde nichts Neues gelesen und die alte Prüfliste gilt weiter. `suchen` und `abmeldungen` melden ihr Ergebnis dann als unvollständig. Ohne Frist laufen `retten`, `zurueckholen`, `zielordner` und `move-test`.
+- Jeder Befehl mit Mailserver hat eine Gesamtfrist von 1.200 Sekunden. Danach startet keine neue Bewegung mehr. Eine begonnene darf noch höchstens 1.800 Sekunden zu Ende laufen, sonst klärt sie der nächste Lauf. `pruefen` behält die bis dahin gelesenen Mails und nennt den Rest unter `noch_offen`: Liste normal bearbeiten, der nächste Lauf macht weiter. Endet `pruefen` mit `GESTOPPT: Gesamtfrist …`, wurde nichts Neues gelesen und die alte Prüfliste gilt weiter. `suchen` und `abmeldungen` melden ihr Ergebnis dann als unvollständig. Ohne Frist laufen `retten`, `zurueckholen`, `zielordner`, `move-test` und `anker-erneuern --ausfuehren`. `klaeren --anker` meldet nach Ablauf „nicht bestimmt“ und die Zahl der geprüften Ordner.
 - Eine Mail, deren Aufbau sich nicht lesen lässt, hält `pruefen` nicht auf. Sie steht mit `nicht_lesbar: true` als auffälliger Eintrag in der Prüfliste. Inhalt und Anhänge sind dann unbekannt: dem Nutzer mit Ordner, Absender und Betreff melden, damit er sie selbst in Mail ansieht. Nie als harmlos zusammenfassen. Aussortieren, Einsortieren (`zielordner`, `vormerken`, `sortieren`) und Anhänge sind gesperrt, „behalten“ nimmt sie aus den nächsten Läufen und lässt sie liegen.
 - `lesehinweise` nennt bei Kürzungen den ursprünglichen Umfang. Von, An und Betreff haben jeweils höchstens 512 Zeichen, bei unlesbaren Mails 200. Die Echtheitsprüfung nutzt die vollständigen Kopfzeilen; eine nur in der Anzeige gekürzte Kopfzeile ist kein Verdacht. Die Prüfliste zeigt je 6.000 Zeichen Klartext und HTML-Text, bis zu 30 Links und 5 Abmeldelinks mit je 120 Zeichen Linktext und 512 Zeichen Ziel. Gekürzte Ziele nie öffnen.
 - Die Liste zeigt höchstens 100 Anhänge mit je 180 Zeichen Name und 100 Zeichen Medientyp. Bei `anhaenge_gekuerzt: true` sind alle Anhänge gesperrt, auch beim direkten Export. Die Prüfsumme und die Instanzkennung beziehen sich immer auf die vollständige Mail.
