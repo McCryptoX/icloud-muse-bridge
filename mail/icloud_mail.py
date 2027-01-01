@@ -65,8 +65,19 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2026-12-31.32"
-AENDERUNGEN = """2026-12-31.32
+VERSION = "2027-01-01.33"
+AENDERUNGEN = """2027-01-01.33
+  retten und zurueckholen bewegen keine Testmail mehr, auch keine aus einem früheren Test und auch ohne MOVE-Nachweis.
+  Erkannt wird sie an ihrer Absenderadresse zusammen mit ihrem Betreff oder ihrer Kennung. umraeumen prüft das zusätzlich
+  zu seiner bisherigen Regel.
+  pruefen stoppt nicht mehr, wenn sich nach einer abgebrochenen Rettung oder Rückholung der frühere Ordner nicht öffnen
+  lässt. Liegt genau diese Mail inzwischen im Posteingang, steht sie so lange als ZURÜCKGESTELLT da, höchstens sieben Tage.
+  Der Posteingang und der aktuelle Spamordner müssen weiter lesbar sein.
+  verschieben und sortieren zählen jede Mail, bevor sie ihre Bewegung senden. Die Höchstgrenze von 20 Mails hält damit auch
+  nach einem Absturz.
+  Die Vorschau von verschieben und sortieren zeigt Mails aus einem früheren Spamordner nicht mehr als Bewegung, sondern
+  nennt nur ihre Zahl.
+2026-12-31.32
   Achtung beim Zurücksetzen: Release 16 (2026-12-31.31) holt umgeräumte Mails nicht an ihren Herkunftsort zurück.
   Vorher immer offene Bewegungen mit klaeren abschließen und mit zurueckholen zurücklegen, was zurück soll. Nur mit dem
   Update-Programm zurücksetzen: Eine offene Umräumung hält Release 16 nicht davon ab, andere vorgemerkte Mails zu bewegen.
@@ -421,6 +432,10 @@ _FRIST_MELDUNG = "Gesamtfrist für diesen Lauf abgelaufen. Verbindung getrennt, 
 
 
 # ---------- Dateien ----------
+class Zustandsfehler(Stopp):
+    """Eine lokale Zustandsdatei ist nicht nutzbar. Mit dem Postfach hat das nichts zu tun."""
+
+
 def _zustandsfehler(pfad, grund="ist beschädigt oder nicht lesbar"):
     """Fehlermeldung mit Dateiname und nächstem Schritt, ohne Dateiinhalte auszugeben."""
     name = pfad.name
@@ -432,7 +447,7 @@ def _zustandsfehler(pfad, grund="ist beschädigt oder nicht lesbar"):
         schritt = "Zugangsdatei prüfen oder mit zugang --einlesen neu übernehmen."
     else:
         schritt = f"Datei manuell prüfen oder aus Sicherung wiederherstellen, {name} nicht löschen."
-    return Stopp(f"{name} {grund}. {schritt}")
+    return Zustandsfehler(f"{name} {grund}. {schritt}")
 
 
 def lade(pfad, ersatz):
@@ -3656,7 +3671,7 @@ def _mailangaben_unlesbar(roh, fehler):
 
 def cmd_pruefen(a, z):
     with sperre(z), sitzung(z) as c:
-        o = ordnerliste(c)
+        o, unklar = ordnerliste(c), []
         _verspaetete_rettungen(c, o, z)
         _verspaetete_umraeumungen(c, o, z)
         verlauf, index = lade(z / "Verlauf.json", {}), _lade_uid_index(z)
@@ -3864,6 +3879,7 @@ def cmd_pruefen(a, z):
             liste.extend(plan["eintraege"])
             offen += len(plan["kandidaten"])
 
+        neuer_index["_spamordner"] = finde_ordner(o, "Junk", b"\\junk") or ""  # für die Vorschau ohne Anmeldung
         schreibe(z / "UidIndex.json", {"_konto": _konto_hash(), **neuer_index})
         # Eine verspätete Rettung kann oben noch gefehlt haben: zu viel neue Post, oder der Server verschiebt erst
         # während des Laufs. Jetzt ist die Mail gelesen. Sie darf nicht als neu in der Prüfliste stehen.
@@ -3874,12 +3890,12 @@ def cmd_pruefen(a, z):
             liste = [e for e in liste if e not in spaet]  # Der nächste Lauf verbucht sie gleich zu Beginn.
             offen += len(spaet)
         elif spaet:
-            zahl, umgeraeumt = _verspaetete_rettungen(c, o, z), _verspaetete_umraeumungen(c, o, z)
+            zahl, umgeraeumt = _verspaetete_rettungen(c, o, z, unklar), _verspaetete_umraeumungen(c, o, z)
             if zahl or umgeraeumt:
                 verlauf = lade(z / "Verlauf.json", {})
                 liste = [e for e in liste if e not in spaet or e["instanz_id"] not in umgeraeumt
                          and (verlauf.get(e["instanz_id"]) or {}).get("status") not in ("gerettet", "zurueckgeholt")]
-        halten = _rueckkehr_ungeklaert(z, lade(z / "Verlauf.json", {}))
+        halten = _rueckkehr_ungeklaert(z, lade(z / "Verlauf.json", {})) + unklar
         zurueckgestellt = [e for e in liste if e["ordner"] == "INBOX" and any(
             e["sha256"] == h and (val is None or e["uidvalidity"] == val and e["uid"] > uid) for h, val, uid in halten)]
         liste = [e for e in liste if e not in zurueckgestellt]
@@ -3903,7 +3919,8 @@ def cmd_pruefen(a, z):
           + (f", {len(junk_hinweise)} ungeklärte/behaltene in Junk (30-Tage-Löschung beachten)" if junk_hinweise else "") + ".")
     for e in zurueckgestellt:
         print(f"  {e['ordner']} UID {e['uid']} | {e['von'][:60]} | {e['betreff'][:80]} | ZURÜCKGESTELLT: Rückkehr in den Posteingang "
-              "noch ungeklärt. Erst klaeren, dann pruefen wiederholen. Ist der frühere Ordner nicht lesbar, höchstens 24 Stunden.")
+              "noch ungeklärt. Erst klaeren, dann pruefen wiederholen. Ist der frühere Ordner nicht lesbar, höchstens "
+              + ("sieben Tage." if e["sha256"] in {h for h, _, _ in unklar} else "24 Stunden."))
     for e in liste:
         print(f"  {e['ordner']} UID {e['uid']} | {e['von'][:60]} | {e['betreff'][:80]}"
               + (" | NICHT LESBAR" if e.get("nicht_lesbar") else "")
@@ -5947,12 +5964,15 @@ def cmd_verschieben(a, z):
             raise Stopp("Transfer unklar. Kein neuer Versuch ohne überprüfbaren Transfernachweis.")
         offen = _ohne_pausierte(z, offen)
         if not a.ausfuehren or not offen:
+            offen, hinweis = _ohne_frueheren_spam(z, offen)
             if len(offen) == 1:
                 print(f"1 Mail würde nach „{ZIEL}“ verschoben.")
             else:
                 print(f"{len(offen)} Mails würden nach „{ZIEL}“ verschoben." if offen else "Nichts zu verschieben.")
             for _, v in offen:
                 print(f"  {v['ordner']} | {v['von'][:60]} | {v['betreff'][:80]}")
+            if hinweis:
+                print(hinweis)
             return 0
         if SORTIEREN != "automatisch" and not (SORTIEREN == "vorschlagen" and auswahl is not None):
             # Nur ein bereits begonnener Transfer darf noch geklärt werden.
@@ -6037,7 +6057,7 @@ def cmd_verschieben(a, z):
                             status, grund, z_info = verschiebe(
                                 c, o, v["ordner"], ZIEL, v["uid"], v["uidvalidity"], soll_sha,
                                 zustand=z, verlauf=verlauf, h_key=h_key, status_info=info_move,
-                                ziel_val_soll=ziel_soll,
+                                ziel_val_soll=ziel_soll, vor_move=lambda _: _zaehle_vor_move(z, info_move),
                             )
                             if status == "uebersprungen" and v.get("move_versucht"):
                                 stand_fehlt = True
@@ -6048,13 +6068,13 @@ def cmd_verschieben(a, z):
                 except (ZielErsetzt, LaufzeitAbgelaufen):
                     raise
                 except (Stopp, imaplib.IMAP4.error, OSError) as ex:
+                    if info_move.get("zaehlt"):
+                        raise
                     status = "in_arbeit" if v.get("transfer") else "suchfehler" if stand_fehlt else "fehler"
-                    grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
+                    grund = _stoergrund(ex)
                     if stand_fehlt:
                         grund = f"{_SUCHFEHLER} Bestand in {ZIEL} nicht lesbar ({grund}). Nichts verschoben."
                     z_info = None
-                if info_move.get("move_gesendet"):
-                    _zaehle_bewegung(z)
                 if status == "fehler" and v.get("transfer") is not None:
                     status = "in_arbeit"
                 ist_deleted_skip = status == "uebersprungen" and "(\\Deleted)" in grund
@@ -6118,7 +6138,22 @@ _GRENZE_ERREICHT = f"Höchstgrenze von {MAX_VERSCHIEBEN} Bewegungen seit dem let
 
 
 def _zaehle_bewegung(z):
+    """Vor dem Senden aufrufen: So zählt eine Bewegung auch, wenn das Programm mittendrin abbricht."""
     schreibe(z / "Lauf.json", {"bewegt": lade(z / "Lauf.json", {}).get("bewegt", 0) + 1})
+
+
+def _zaehle_vor_move(z, info):
+    """Für verschiebe(vor_move=...). Scheitert das Speichern, endet der Lauf vor dem Senden, und die Mail bleibt vorgemerkt."""
+    info["zaehlt"] = True
+    _zaehle_bewegung(z)
+    info["zaehlt"] = False
+
+
+def _stoergrund(ex):
+    if isinstance(ex, Stopp):
+        return str(ex)
+    voll = isinstance(ex, OSError) and ex.errno in (errno.ENOSPC, errno.EDQUOT)
+    return "kein freier Speicherplatz" if voll else f"Verbindungsabbruch ({type(ex).__name__})"
 
 
 def _freie_bewegungen(z):
@@ -6409,6 +6444,7 @@ def cmd_sortieren(a, z):
             zeile(v, f" | bleibt liegen: {grund}")
         offen = _ohne_pausierte(z, offen)
         if not a.ausfuehren or not (offen or begonnen):
+            offen, hinweis = _ohne_frueheren_spam(z, offen)
             for _, v in begonnen:
                 zeile(v, " | begonnen, wird beim Ausführen zuerst geklärt")
             for _, v in offen:
@@ -6418,6 +6454,8 @@ def cmd_sortieren(a, z):
             if neu:
                 print("Noch nicht benutzt: " + ", ".join(f"„{n}“" for n in neu)
                       + ". Was davon im Postfach fehlt, legt sortieren --ausfuehren an.")
+            if hinweis:
+                print(hinweis)
             return 0
         if SORTIEREN != "automatisch" and not (SORTIEREN == "vorschlagen" and auswahl is not None):
             offen = []  # Nur ein bereits begonnener Transfer darf noch geklärt werden.
@@ -6524,7 +6562,8 @@ def cmd_sortieren(a, z):
                         _testmail_sperre(z, v["ordner"], v["uidvalidity"], v["uid"], verlauf_hash(k, v))
                         status, grund, z_info = verschiebe(
                             c, o, v["ordner"], real, v["uid"], v["uidvalidity"], verlauf_hash(k, v),
-                            zustand=z, verlauf=verlauf, h_key=k, status_info=info, ziel_val_soll=val)
+                            zustand=z, verlauf=verlauf, h_key=k, status_info=info, ziel_val_soll=val,
+                            vor_move=lambda _: _zaehle_vor_move(z, info))
                         if status == "uebersprungen" and v.get("move_versucht"):
                             stelle = _verspaetet_angekommen(c, o, v, verlauf_hash(k, v), real)
                             if stelle:
@@ -6532,10 +6571,9 @@ def cmd_sortieren(a, z):
                     except (ZielErsetzt, LaufzeitAbgelaufen):
                         raise
                     except (Stopp, imaplib.IMAP4.error, OSError) as ex:
-                        status, z_info = "fehler", None
-                        grund = str(ex) if isinstance(ex, Stopp) else f"Verbindungsabbruch ({type(ex).__name__})"
-                    if info.get("move_gesendet"):
-                        _zaehle_bewegung(z)
+                        if info.get("zaehlt"):
+                            raise
+                        status, z_info, grund = "fehler", None, _stoergrund(ex)
                     if verbuche(k, v, status, grund, z_info, info.get("quellalarm")):
                         return 1
         print(f"{bewegt} Mail(s) einsortiert.")
@@ -6742,11 +6780,12 @@ def _versuchte_rettungen(z):
             and isinstance(f.get("move_versucht"), dict) and str(f["move_versucht"].get("zeit_utc", "")) >= grenze]
 
 
-def _verspaetete_rettungen(c, o, z):
+def _verspaetete_rettungen(c, o, z, unklar=None):
     """Verspätet ausgeführte Rettungen und Rückholungen verbuchen, bevor die Mail in der INBOX als neu gilt.
 
     Liest auf dem Server nur. Liefert die Zahl der verbuchten Vorgänge. Eine bytegleiche Mail gilt als dieselbe:
-    Jede neue Zustellung trägt eigene Received-Zeilen."""
+    Jede neue Zustellung trägt eigene Received-Zeilen. Ließ sich ein Vorgang nicht prüfen, steht danach in der Liste
+    unklar (Inhalt, UIDVALIDITY der INBOX, höchste UID vorher). Das hält andere Post nicht auf."""
     zahl, index, gelesen = 0, None, 0
     for k, f in _versuchte_rettungen(z):
         quelle, val, uid, soll = f["ordner"], f["uidvalidity"], f["uid"], f["mail_sha256"]
@@ -6774,7 +6813,13 @@ def _verspaetete_rettungen(c, o, z):
                 if h == soll:
                     treffer.append(u)
             hd = hole_detail(c, treffer[0]) if len(treffer) == 1 else None
-        except MailUnlesbar:
+        except (LaufzeitAbgelaufen, Zustandsfehler, imaplib.IMAP4.abort):
+            raise
+        except (Stopp, imaplib.IMAP4.error):
+            # Ordner oder Mail gerade nicht lesbar. Die Freigabe bleibt, der nächste Lauf sieht wieder nach.
+            m = f["move_versucht"]
+            if unklar is not None and _uid_zahl(m.get("stand_val")) and type(m.get("stand_uid")) is int:
+                unklar.append((soll, m["stand_val"], m["stand_uid"]))
             continue
         if not hd or sha(hd["roh"]) != soll or not hd["flags_ok"] or b"\\deleted" in hd["flags"]:
             continue
@@ -6819,9 +6864,13 @@ def cmd_klaeren(a, z):
         offen = 0
         with sitzung(z, frist=False) as c:
             o = ordnerliste(c)
-            nachgeholt = _verspaetete_rettungen(c, o, z) + len(_verspaetete_umraeumungen(c, o, z)) if a.vorgang is None else 0
+            unklar = []
+            nachgeholt = _verspaetete_rettungen(c, o, z, unklar) + len(_verspaetete_umraeumungen(c, o, z)) if a.vorgang is None else 0
+            if unklar:
+                print(f"{len(unklar)} frühere Rettung(en) oder Rückholung(en) gerade nicht prüfbar: Ordner oder Mail nicht lesbar. "
+                      "Nichts geändert. Die nächsten Läufe sehen wieder nach, höchstens sieben Tage lang.")
             if a.vorgang is None and not nachgeholt and not transfers and not freigaben:
-                print("Nichts zu klären.")
+                print("Sonst nichts zu klären." if unklar else "Nichts zu klären.")
                 return 0
             verlauf = lade(z / "Verlauf.json", {})
             transfers = [(k, verlauf[k]) for k, _ in transfers if k in verlauf]
@@ -7133,6 +7182,9 @@ def _in_inbox_retten_oder_zurueckholen(a, z, quell_ordner, aktion, quell_attr=No
         h = sha(roh)
         angaben = _rettung_angaben(roh)
         _testmail_sperre(z, quell_real, val, a.uid, h)  # auch nach einer Verschiebung in Junk
+        if _testmail_vorlage(roh) or _von_testadresse(roh):  # aus einem früheren Test oder ohne Nachweis
+            raise Stopp("Das ist eine Testmail für den MOVE-Nachweis, sie bleibt liegen. Nichts verschoben. "
+                        "Den nächsten Handgriff nennt klaeren --anker.")
         _stopp_bei_pause(z, h)
         print(f"{angaben['von']} | {angaben['betreff']}")
         if angaben["unlesbar"]:
@@ -7423,7 +7475,7 @@ def _umraeum_mail(c, o, z, verlauf, name, val, uid, gesendete, ziel, bestand, zi
         _testmail_sperre(z, name, val, uid, h)
     except Stopp as ex:
         return str(ex), m
-    if _testmail_vorlage(roh) or _wie_testmail(roh):
+    if _testmail_vorlage(roh) or _wie_testmail(roh) or _von_testadresse(roh):
         return "das ist eine Testmail des MOVE-Nachweises, sie bleibt liegen", m
     pause = _pausiert(z, h)
     if pause:
@@ -7473,6 +7525,20 @@ def _wie_testmail(roh):
     except Exception:
         return False
     return "check@example.invalid" in von and betreff.startswith("muse move test")
+
+
+def _von_testadresse(roh):
+    """Testmail, auch verändert: Ihre Adresse ist wirklich einer der Absender, dazu kommt ihr Betreff oder ihre Kennung.
+
+    Den Absender liest der Mailparser. Anzeigenamen, Kommentare und ähnliche Adressen zählen deshalb nicht."""
+    try:
+        mail = _kopfzeilen(roh)
+        if not any(x.addr_spec.lower() == "check@example.invalid" for von in mail.get_all("From", []) for x in von.addresses):
+            return False
+        betreff, mid = (" ".join(kopf(mail, n).lower().split()) for n in ("Subject", "Message-ID"))
+    except Exception:
+        return False
+    return "muse move test" in betreff or bool(re.search(r"[a-f0-9]{48}", f"{betreff} {mid}"))
 
 
 def _umraeum_buchen(verlauf, k, v, status, grund, stelle, alarm=None):
@@ -7591,9 +7657,7 @@ def _umraeum_bewegen(c, o, z, verlauf, m, ziel, ziel_val, aktion):
         return status, grund, alarm
     except (Stopp, imaplib.IMAP4.error, OSError) as ex:
         if info.get("move_gesendet"):
-            voll = isinstance(ex, OSError) and ex.errno in (errno.ENOSPC, errno.EDQUOT)
-            return "in_arbeit", ("kein freier Speicherplatz" if voll else str(ex) if isinstance(ex, Stopp)
-                                 else f"Verbindungsabbruch ({type(ex).__name__})"), None
+            return "in_arbeit", _stoergrund(ex), None
         _umraeum_buchen(verlauf, k, v, "nicht_bewegt", "", None)
         raise
 
@@ -7624,6 +7688,20 @@ def _stopp_bei_pause(z, h):
     grund = _pausiert(z, h)
     if grund:
         raise Stopp(f"Diese Mail bleibt liegen: {grund}. Nichts verschoben.")
+
+
+def _ohne_frueheren_spam(z, offen):
+    """Für die Vorschau ohne Anmeldung: (was --ausfuehren bewegen kann, Hinweis). Gilt nach dem Stand des letzten pruefen."""
+    try:
+        spam = _lade_uid_index(z).get("_spamordner")
+    except Zustandsfehler:
+        spam = None
+    if spam is None:  # noch nicht bekannt, dann zeigt die Vorschau alles
+        return offen, ""
+    bleibt = [(k, v) for k, v in offen if v.get("transfer") is not None or v["ordner"] in ("INBOX", spam)]
+    weg = len(offen) - len(bleibt)
+    return bleibt, (f"{weg} vorgemerkte Mail(s) liegen weder im Posteingang noch im aktuellen Spamordner "
+                    "(Stand: letztes pruefen) und bleiben dort." if weg else "")
 
 
 def _ohne_pausierte(z, offen):

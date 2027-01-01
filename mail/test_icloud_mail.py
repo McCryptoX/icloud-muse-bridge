@@ -9420,6 +9420,428 @@ class TestUmraeumen(MailTestBasis):
         self.stimmig()
 
 
+class TestHaertung18(MailTestBasis):
+    """Alte Testmails, nicht lesbare frühere Ordner, Höchstgrenze nach einem Absturz und die Vorschau von verschieben."""
+    setUp = TestThemenordner.setUp
+    neue_mail, stelle, inhalt, ordner_leer, frueherer_spam = (
+        getattr(TestOrdnersuche, n) for n in ("neue_mail", "stelle", "inhalt", "ordner_leer", "frueherer_spam"))
+
+    def moves(self):
+        return [b for b in self.s.befehle if b.startswith("UID MOVE")]
+
+    def zustand(self, name):
+        return m.lade(self.z / f"{name}.json", {})
+
+    # retten und zurueckholen bewegen keine Testmail, gleich aus welchem Test
+    def test_keine_testmail_wird_gerettet_oder_zurueckgeholt(self):
+        vorlage = m._testmail("ab" * 24, "Tue, 01 Dec 2026 10:00:00 +0000")
+        formen = {"vorlage": vorlage, "mit Zeilenende": vorlage + b"\r\n", "verändert": vorlage + b"Zusatz\r\n",
+                  "Betreff umgebrochen": vorlage.replace(b"MOVE test ab", b"MOVE\r\n\ttest ab"),
+                  "Betreff ergänzt": vorlage.replace(b"Subject: ", b"Subject: [Spam] "),
+                  "ohne Message-ID": re.sub(rb"Message-ID: [^\r]+\r\n", b"", vorlage)}
+        self.assertEqual(len(set(formen.values())), 6)
+        for aktion, quelle in (("retten", "Junk"), ("zurueckholen", "Gefiltert")):
+            for form, roh in formen.items():
+                for nachweis in (False, True):
+                    with self.subTest(aktion=aktion, form=form, nachweis=nachweis):
+                        self.start()
+                        if nachweis:  # gehört zu einer anderen Testmail
+                            m.schreibe(self.z / "MoveNachweis.json", {"sha256": "0" * 64, "phase": "abgebrochen"})
+                        self.s.neu(quelle, roh)
+                        self.assertEqual(self.lauf(aktion, "--uid", 1), 1, self.aus)
+                        self.assertIn("Testmail", self.aus)
+                        self.assertIn("klaeren --anker", self.aus)
+                        self.assertEqual(self.zustand("Freigaben"), {})
+                        # Auch eine Freigabe aus der früheren Fassung führt nicht mehr zu einer Bewegung.
+                        with mock.patch.object(m, "_testmail_vorlage", lambda _: None), mock.patch.object(m, "_von_testadresse", lambda _: False):
+                            self.assertEqual(self.lauf(aktion, "--uid", 1), 0, self.aus)
+                        frei = self.zustand("Freigaben")
+                        self.assertEqual(self.lauf(aktion, "--uid", 1, "--ausfuehren", "--freigabe", self.freigabe_id()), 1)
+                        self.assertIn("Testmail", self.aus)
+                        self.assertEqual((self.moves(), self.zustand("Freigaben"), self.inhalt(quelle)), ([], frei, 1))
+
+    def test_gewoehnliche_mail_mit_aehnlichem_betreff_geht_weiter(self):
+        for aktion, quelle in (("retten", "Junk"), ("zurueckholen", "Gefiltert")):
+            for von, betreff in (("Amt <a@amt.test>", "Muse MOVE test"), ("Check <check@example.invalid>", "Bericht"),
+                                 ("Amt <a@amt.test>", "Muse MOVE test " + "ab" * 24),
+                                 ('"check@example.invalid" <team@beispiel.test>', "Muse MOVE Testergebnisse"),
+                                 ('"check@example.invalid" <team@beispiel.test>', "Muse MOVE test " + "ab" * 24),
+                                 ("Projekt <check@example.invalid.de>", "Muse MOVE Testbericht"),
+                                 ("Projekt <check@example.invalid.de>", "Muse MOVE test " + "ab" * 24),
+                                 ("Team <team@beispiel.test> (Kontakt (alt) check@example.invalid)", "Muse MOVE Testergebnisse"),
+                                 ("Info <info!check@example.invalid>", "AW: Muse MOVE Testergebnisse")):
+                with self.subTest(aktion=aktion, betreff=betreff):
+                    self.start()
+                    self.s.neu(quelle, mail(von, betreff))
+                    self.assertEqual(self.lauf(aktion, "--uid", 1), 0, self.aus)
+                    self.assertEqual(self.lauf(aktion, "--uid", 1, "--ausfuehren", "--freigabe", self.freigabe_id()), 0, self.aus)
+                    self.assertEqual(self.inhalt("INBOX"), 1)
+
+    def test_veraenderte_testmail_bleibt_bei_allen_drei_befehlen_liegen(self):
+        k = "ab" * 24
+        vorlage = m._testmail(k, "Tue, 01 Dec 2026 10:00:00 +0000").decode("ascii")
+        ohne = re.sub(r"Message-ID: [^\r]+\r\n", "", vorlage)
+        betreff, von = f"Muse MOVE test {k}", "Mail check <check@example.invalid>"
+        formen = {"ohne Message-ID, Zusatz dahinter": ohne.replace(betreff, betreff + " (Archiv)"),
+                  "ohne Message-ID, Zusatz davor": ohne.replace(betreff, "WG: " + betreff),
+                  "ohne Message-ID, Kennung gekürzt": ohne.replace(betreff, betreff[:30]),
+                  "ohne Message-ID, Zusatz davor, ohne Kennung": ohne.replace(betreff, "WG: Muse MOVE test"),
+                  "nur Kennung in der Message-ID": vorlage.replace(betreff, "Archiv").replace(f"<{k}@", f"<archiv_{k}@"),
+                  "nur Kennung im Betreff": ohne.replace(betreff, f"Archiv_{k}_"),
+                  "zweiter Absender": vorlage.replace(von, von + ", Archiv <archiv@beispiel.test>"),
+                  "Testadresse als zweiter Absender": ohne.replace(von, '"Archiv, neu" <archiv@beispiel.test>, ' + von),
+                  "Anzeigename mit Komma": ohne.replace(von, "Mail, check <check@example.invalid>"),
+                  "Anzeigename mit Anführungszeichen": ohne.replace(von, '"Mail \\"check" <check@example.invalid>'),
+                  "nur die Adresse, groß": ohne.replace(von, "CHECK@EXAMPLE.INVALID"),
+                  "Adresse in Anführungszeichen": ohne.replace(von, 'Mail check <"check"@example.invalid>'),
+                  "Leerzeichen am @": ohne.replace(von, "Mail check <check @ example.invalid>"),
+                  "Kommentar am @": ohne.replace(von, "Mail check <check(neu)@example.invalid>"),
+                  "Umbruch am @": ohne.replace(von, "Mail check <check\r\n @example.invalid>"),
+                  "zweite Absenderzeile": ohne.replace("From: ", "From: Archiv <archiv@beispiel.test>\r\nFrom: "),
+                  "Zeichen direkt an der Kennung": vorlage.replace(betreff, "Archiv").replace(f"<{k}@", f"<a{k}@")}
+        self.assertEqual(len({vorlage, ohne, *formen.values()}), 19)
+        for befehl, quelle in (("retten", "Junk"), ("zurueckholen", "Gefiltert"), ("umraeumen", "Haus")):
+            for form, roh in formen.items():
+                with self.subTest(befehl=befehl, form=form):
+                    self.start()
+                    for name in ("Haus", "Reisen"):
+                        self.ordner_leer(name, uid=1)
+                    self.s.neu(quelle, roh.encode("ascii"))
+                    mehr = ("--ordner", "Haus", "--ziel", "Reisen") if befehl == "umraeumen" else ()
+                    self.assertEqual(self.lauf(befehl, "--uid", 1, *mehr), 1, self.aus)
+                    self.assertIn("Testmail", self.aus)
+                    self.assertEqual((self.moves(), self.zustand("Freigaben"), self.inhalt(quelle)), ([], {}, 1))
+
+    def test_testadresse_zaehlt_nur_als_wirklicher_absender(self):
+        vorlage = m._testmail("ab" * 24, "Tue, 01 Dec 2026 10:00:00 +0000")
+        for von in ('"check@example.invalid" <team@beispiel.test>', '"Team, check@example.invalid" <team@beispiel.test>',
+                    '"Team \\" check@example.invalid" <team@beispiel.test>', "=?utf-8?q?check=40example=2Einvalid?= <team@beispiel.test>", "=?utf-8?q?check@example.invalid?= <team@beispiel.test>",
+                    "Team <team@beispiel.test> (check@example.invalid)", "Team <check@example.invalid.de>",
+                    "Team <mein.check@example.invalid>", "Team <info!check@example.invalid>",
+                    "Team <team@beispiel.test> (Kontakt (alt) check@example.invalid)", "Team <team@beispiel.test>"):
+            with self.subTest(von=von):
+                self.assertFalse(m._von_testadresse(vorlage.replace(b"Mail check <check@example.invalid>", von.encode("ascii"))))
+        self.assertTrue(m._von_testadresse(vorlage))
+
+    def test_umraeumen_behaelt_zusaetzlich_die_regel_aus_release_17(self):
+        for von, haelt in (("Mail check <check@example.invalid>", True), ('Mail " check <check@example.invalid>', True),
+                           ('"check@example.invalid" <team@beispiel.test>', True), ("Team <check@example.invalid.de>", True),
+                           ("Team <team@beispiel.test> (check@example.invalid)", False), ("Team <team@beispiel.test>", False)):
+            for betreff, passt in (("Muse MOVE test", True), ("Muse MOVE Testbericht", True), ("Bericht", False)):
+                with self.subTest(von=von, betreff=betreff):
+                    self.start()
+                    for name in ("Haus", "Reisen"):
+                        self.ordner_leer(name, uid=1)
+                    self.s.neu("Haus", mail(von, betreff))
+                    self.assertEqual(self.lauf("umraeumen", "--uid", 1, "--ordner", "Haus", "--ziel", "Reisen"), int(haelt and passt), self.aus)
+                    self.assertEqual("das ist eine Testmail" in self.aus, haelt and passt, self.aus)
+                    self.assertEqual((self.moves(), self.inhalt("Haus")), ([], 1))
+
+    # Ein nicht lesbarer früherer Ordner hält pruefen nicht auf
+    def verloren(self, aktion, vorher=None):
+        """Rettung oder Rückholung, der MOVE geht verloren, klaeren trägt „nicht bewegt“ ein. Liefert den früheren Ordner."""
+        self.start()
+        self.s.neu("INBOX", vorher or mail("Fremd <f@x.test>", "Bleibt da"))
+        quelle = "Gefiltert"
+        if aktion == "retten":
+            quelle = "Mappe"
+            self.s.ordner[quelle] = self.s.ordner.pop("Junk")
+        self.s.neu(quelle, mail("Amt <a@amt.test>", "Wichtig"))
+        self.assertEqual(self.lauf(aktion, "--uid", 1), 0, self.aus)
+        self.s.abbruch_bei = "move_vor"
+        self.assertEqual(self.lauf(aktion, "--uid", 1, "--ausfuehren", "--freigabe", self.freigabe_id()), 1)
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertIn("wurde nicht bewegt", self.aus)
+        if aktion == "retten":  # Der Spamordner hat seither gewechselt.
+            self.s.ordner[quelle]["attrs"] = []
+            self.ordner_leer("Junk", 70, 1, [r"\Junk"])
+        return quelle
+
+    def gesperrt(self, name, antwort="NO"):
+        echt = m.imaplib.IMAP4.select
+
+        def select(c, ordner="INBOX", readonly=False):
+            if str(ordner).strip('"') != name:
+                return echt(c, ordner, readonly)
+            if isinstance(antwort, Exception):
+                raise antwort
+            if antwort == "BAD":
+                raise m.imaplib.IMAP4.error("EXAMINE command error: BAD")
+            return "NO", [b"nicht verfuegbar"]
+        return mock.patch.object(m.imaplib.IMAP4, "select", select)
+
+    def betreffe(self):
+        return [e["betreff"] for e in self.liste()]
+
+    def test_nicht_lesbarer_frueherer_ordner_haelt_pruefen_nicht_auf(self):
+        for aktion, status in (("retten", "gerettet"), ("zurueckholen", "zurueckgeholt")):
+            for antwort in ("NO", "BAD"):
+                for mitten in (False, True):
+                    with self.subTest(aktion=aktion, antwort=antwort, mitten=mitten):
+                        quelle = self.verloren(aktion)
+
+                        def ankommen():
+                            if self.s.ordner[quelle]["mails"]:
+                                self.s.neu("INBOX", self.s.ordner[quelle]["mails"].pop(1)[0])
+                        with self.gesperrt(quelle, antwort):
+                            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                            self.assertEqual(self.betreffe(), ["Bleibt da"])
+                            self.assertNotIn("ZURÜCKGESTELLT", self.aus)
+                            # Der Server holt den MOVE nach, vor dem Lauf oder erst währenddessen.
+                            if mitten:
+                                self.s.hook = lambda b, rest, s, name, akt: ankommen() if name == "INBOX" and rest == "UID SEARCH ALL" else None
+                            else:
+                                ankommen()
+                            for _ in range(2):
+                                self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                                self.assertEqual(self.betreffe(), ["Bleibt da"])
+                                self.assertIn("ZURÜCKGESTELLT", self.aus)
+                                self.assertIn("höchstens sieben Tage", self.aus)
+                                self.assertEqual([e["betreff"] for e in self.zustand("Pruefliste")["zurueckgestellt"]], ["Wichtig"])
+                            self.s.hook = None
+                            self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                            self.assertIn("1 frühere Rettung(en) oder Rückholung(en) gerade nicht prüfbar", self.aus)
+                            self.assertIn("Sonst nichts zu klären.", self.aus)
+                            self.assertFalse([v for v in self.zustand("Verlauf").values() if v.get("betreff") == "Wichtig"])
+                            # Eine andere Mail lässt sich weiter retten.
+                            self.s.neu("Junk", mail("Bank <b@bank.test>", "Andere"))
+                            self.assertEqual(self.lauf("retten", "--uid", max(self.s.ordner["Junk"]["mails"])), 0, self.aus)
+                        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                        self.assertIn("verspätet", self.aus)
+                        self.assertNotIn("Wichtig", self.betreffe())
+                        v, = (v for v in self.zustand("Verlauf").values() if v.get("betreff") == "Wichtig")
+                        self.assertEqual((v["status"], v["ordner"], v["uid"]), (status, "INBOX", 2))
+                        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                        self.assertNotIn("nicht prüfbar", self.aus)
+                        self.assertEqual(len(self.moves()), 1)
+
+    def test_zurueckgestellt_wird_nur_was_zurueckgekehrt_sein_kann(self):
+        gleich = mail("Amt <a@amt.test>", "Wichtig")
+        quelle = self.verloren("zurueckholen", vorher=gleich)
+        with self.gesperrt(quelle):
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            self.assertEqual((self.betreffe(), self.zustand("Pruefliste")["zurueckgestellt"]), (["Wichtig"], []))  # lag schon vorher da
+            self.s.neu("INBOX", gleich)
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            self.assertEqual(([e["uid"] for e in self.liste()], [e["uid"] for e in self.zustand("Pruefliste")["zurueckgestellt"]]), ([1], [2]))
+            # Andere Kennung der INBOX: Der gemerkte Stand sagt nichts mehr.
+            self.s.ordner["INBOX"]["val"] = 77
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            self.assertEqual(len(self.liste()), 2)
+            self.s.ordner["INBOX"]["val"] = 1
+            # Nach sieben Tagen wird nicht mehr nachgesehen.
+            reg = self.zustand("Freigaben")
+            for f in reg.values():
+                f["move_versucht"]["zeit_utc"] = "2020-01-01T00:00:00+00:00"
+            m.schreibe(self.z / "Freigaben.json", reg)
+            self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+            self.assertEqual(len(self.liste()), 2)
+
+    def test_lesbarer_ordner_stellt_eine_kopie_nicht_zurueck(self):
+        self.verloren("zurueckholen")
+        self.s.neu("INBOX", mail("Amt <a@amt.test>", "Wichtig"))  # Das Original liegt nachweislich noch im alten Ordner.
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        self.assertEqual(sorted(self.betreffe()), ["Bleibt da", "Wichtig"])
+
+    def test_verbindungsende_beim_nachsehen_der_rettung_bleibt_ein_fehler(self):
+        quelle = self.verloren("zurueckholen")
+        vorher = self.zustand("Freigaben")
+        for fehler in (m.imaplib.IMAP4.abort("weg"), m.LaufzeitAbgelaufen("Frist"), ConnectionResetError("weg")):
+            with self.subTest(type(fehler).__name__), self.gesperrt(quelle, fehler):
+                self.assertEqual(self.lauf("pruefen"), 1, self.aus)
+        self.assertEqual(self.zustand("Freigaben"), vorher)
+
+    # Höchstgrenze
+    WEGE = (("verschieben", "aussortieren", None, "Gefiltert"), ("sortieren", "behalten", "Haus", "Haus"))
+
+    def viele(self, was, thema, n):
+        """Ein pruefen, dann n Mails entscheiden. Danach ist die Höchstgrenze frisch."""
+        self.start()
+        self.stelle(themenordner=["Haus"])
+        for i in range(n):
+            self.s.neu("INBOX", mail("Shop <a@shop.test>", f"Nr {i:02}"))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        d = self.z.parent / "e.json"
+        d.write_text(json.dumps([{"instanz_id": e["instanz_id"], "sha256": e["sha256"], "entscheidung": was, "grund": "Test",
+                                  "art": "rechnung" if thema else "werbung", **({"zielordner": thema} if thema else {})}
+                                 for e in self.liste()]), encoding="utf-8")
+        self.assertEqual(self.lauf("entscheiden", "--datei", d), 0, self.aus)
+
+    def test_hoechstgrenze_haelt_auch_nach_einem_absturz(self):
+        for befehl, was, thema, ziel in self.WEGE:
+            for art in ("move_vor", "move_nach", "prozess"):
+                with self.subTest(befehl, art=art):
+                    self.viele(was, thema, 23)
+                    if art == "prozess":
+                        def weg(*_):
+                            raise Abbruch
+                        with mock.patch.object(m, "_parse_copyuid", weg), self.assertRaises(Abbruch):
+                            self.lauf(befehl, "--ausfuehren")
+                    else:
+                        self.s.abbruch_bei = art
+                        self.assertEqual(self.lauf(befehl, "--ausfuehren"), 1, self.aus)
+                    self.assertEqual(self.zustand("Lauf")["bewegt"], 1)
+                    self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                    for _ in range(2):
+                        self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                    self.assertEqual((len(self.moves()), self.zustand("Lauf")["bewegt"]), (20, 20))
+                    self.assertEqual(self.inhalt(ziel), 19 if art == "move_vor" else 20)
+                    self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                    self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                    self.assertEqual((self.inhalt("INBOX"), self.inhalt(ziel)), (0, 23))
+
+    def test_gezaehlt_wird_vor_dem_senden_und_nur_was_gesendet_wird(self):
+        for befehl, was, thema, ziel in self.WEGE:
+            with self.subTest(befehl):
+                self.viele(was, thema, 3)
+                self.s.ordner["INBOX"]["mails"][1][1].add(r"\Flagged")
+                stand = []
+                self.s.hook = lambda b, rest, s, name, akt: stand.append(self.zustand("Lauf")["bewegt"]) if rest.startswith("UID MOVE") else None
+                self.lauf(befehl, "--ausfuehren")
+                self.assertEqual((stand, self.zustand("Lauf")["bewegt"], self.inhalt(ziel)), ([1, 2], 2, 2))
+
+    def test_ohne_gespeicherten_zaehler_wird_nichts_gesendet(self):
+        for befehl, was, thema, ziel in self.WEGE:
+            for ab in (1, 2):  # Der Zähler scheitert bei der ersten oder erst bei der zweiten Mail.
+                with self.subTest(befehl, ab=ab):
+                    self.viele(was, thema, 2)
+                    echt, zahl = m.schreibe, []
+
+                    def voll(pfad, inhalt):
+                        if pfad.name == "Lauf.json":
+                            zahl.append(1)
+                            if len(zahl) >= ab:
+                                raise OSError(28, "kein Platz")
+                        return echt(pfad, inhalt)
+                    with mock.patch.object(m, "schreibe", voll):
+                        self.assertEqual(self.lauf(befehl, "--ausfuehren"), 1, self.aus)
+                    self.assertIn("Kein freier Speicherplatz", self.aus)
+                    self.assertNotIn("Verbindungsabbruch", self.aus)
+                    self.assertEqual((len(self.moves()), self.inhalt("INBOX"), self.inhalt(ziel)), (ab - 1, 3 - ab, ab - 1))
+                    self.assertFalse([v for v in self.zustand("Verlauf").values() if v.get("transfer")])
+                    self.assertEqual(self.lauf("update-bereit"), 0, self.aus)
+                    # Die Vormerkung gilt weiter, ohne neue Entscheidung.
+                    self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                    self.assertEqual((len(self.moves()), self.inhalt(ziel), self.zustand("Lauf")["bewegt"]), (2, 2, 2))
+
+    def test_volle_platte_beim_journal_heisst_nicht_verbindungsabbruch(self):
+        for befehl, was, thema, ziel in self.WEGE:
+            with self.subTest(befehl):
+                self.viele(was, thema, 1)
+                echt, schon = m.schreibe, []
+
+                def voll(pfad, inhalt):
+                    if pfad.name == "Verlauf.json" and not schon:
+                        schon.append(1)
+                        raise OSError(28, "kein Platz")
+                    return echt(pfad, inhalt)
+                with mock.patch.object(m, "schreibe", voll):
+                    self.assertEqual(self.lauf(befehl, "--ausfuehren"), 1, self.aus)
+                self.assertIn("kein freier Speicherplatz", self.aus)
+                self.assertNotIn("Verbindungsabbruch", self.aus)
+                self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+                self.assertEqual(self.lauf(befehl, "--ausfuehren"), 0, self.aus)
+                self.assertEqual((len(self.moves()), self.inhalt(ziel)), (1, 1))
+
+    def test_defekter_index_wird_beim_namen_genannt(self):
+        quelle = self.verloren("zurueckholen")
+        self.s.neu("INBOX", self.s.ordner[quelle]["mails"].pop(1)[0])
+        index = self.z / "UidIndex.json"
+        index.unlink(missing_ok=True)
+        index.mkdir()
+        for befehl in ("klaeren", "pruefen"):
+            self.assertEqual(self.lauf(befehl), 1, self.aus)
+            self.assertIn("UidIndex.json ist kein regulärer Zwischenspeicher", self.aus)
+            self.assertNotIn("nicht prüfbar", self.aus)
+        index.rmdir()
+        self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+        self.assertIn("verspätet", self.aus)
+        for befehl, was, thema, ziel in self.WEGE:
+            with self.subTest(befehl):
+                self.viele(was, thema, 1)
+                index = self.z / "UidIndex.json"
+                index.unlink()
+                index.mkdir()
+                self.assertEqual(self.lauf(befehl), 0, self.aus)
+                self.assertIn("1 Mail", self.aus)
+
+    # Vorschau von verschieben
+    def test_vorschau_ohne_mails_aus_frueherem_spamordner(self):
+        alt = self.frueherer_spam("aussortieren")
+        zusatz = "1 vorgemerkte Mail(s) liegen weder im Posteingang noch im aktuellen Spamordner"
+        self.s.befehle.clear()
+        self.neue_mail("Neu", "aussortieren")
+        self.neue_mail("Spam", "aussortieren", "Junk")
+        vorher = (self.z / "Verlauf.json").read_bytes()
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("verschieben"), 0, self.aus)
+        self.assertIn("2 Mails würden", self.aus)
+        self.assertIn(zusatz, self.aus)
+        self.assertEqual([x in self.aus for x in ("| Alt", "| Neu", "| Spam")], [False, True, True])
+        self.assertEqual(self.lauf("verschieben", "--nur-instanz", alt), 0, self.aus)
+        self.assertIn("Nichts zu verschieben.", self.aus)
+        self.assertIn(zusatz, self.aus)
+        self.assertEqual((self.s.befehle, (self.z / "Verlauf.json").read_bytes()), ([], vorher))  # ohne Anmeldung, ohne Änderung
+        self.assertEqual(self.lauf("verschieben", "--ausfuehren"), 0, self.aus)
+        self.assertEqual((len(self.moves()), self.inhalt("Mappe")), (2, 1))
+        self.assertEqual(self.lauf("verschieben"), 0, self.aus)
+        self.assertNotIn("vorgemerkte Mail(s)", self.aus)
+
+    def test_vorschau_von_sortieren_ohne_mails_aus_frueherem_spamordner(self):
+        alt = self.frueherer_spam("behalten", "Haus")
+        zusatz = "1 vorgemerkte Mail(s) liegen weder im Posteingang noch im aktuellen Spamordner"
+        self.neue_mail("Neu", "behalten", thema="Haus")
+        vorher = (self.z / "Verlauf.json").read_bytes()
+        self.s.befehle.clear()
+        self.assertEqual(self.lauf("sortieren"), 0, self.aus)
+        self.assertIn("1 Mail(s) würden einsortiert.", self.aus)
+        self.assertIn(zusatz, self.aus)
+        self.assertEqual([x in self.aus for x in ("| Alt", "| Neu")], [False, True])
+        self.assertEqual(self.lauf("sortieren", "--nur-instanz", alt), 0, self.aus)
+        self.assertIn("Nichts einzusortieren.", self.aus)
+        self.assertIn(zusatz, self.aus)
+        self.assertNotIn("Noch nicht benutzt", self.aus)
+        self.assertEqual((self.s.befehle, (self.z / "Verlauf.json").read_bytes()), ([], vorher))
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        self.assertEqual((len(self.moves()), self.inhalt("Mappe"), self.inhalt("Haus")), (1, 1, 1))
+
+    def test_vorschau_zeigt_alles_wenn_der_spamordner_nicht_bekannt_ist(self):
+        self.frueherer_spam("aussortieren")
+        self.neue_mail("Neu", "aussortieren")
+        index = self.zustand("UidIndex")
+        ohne = {k: v for k, v in index.items() if k != "_spamordner"}  # so schreibt ihn Release 17
+        for name, inhalt in (("Release 17", ohne), ("anderes Konto", {**index, "_konto": "0" * 64}), ("defekt", "{")):
+            with self.subTest(name):
+                m.schreibe(self.z / "UidIndex.json", inhalt)
+                self.assertEqual(self.lauf("verschieben"), 0, self.aus)
+                self.assertIn("2 Mails würden", self.aus)
+                self.assertNotIn("vorgemerkte Mail(s)", self.aus)
+
+    def test_vorschau_ohne_spamordner_und_mit_begonnener_bewegung(self):
+        self.frueherer_spam("aussortieren")
+        del self.s.ordner["Junk"]
+        self.neue_mail("Neu", "aussortieren")
+        self.assertEqual(self.zustand("UidIndex")["_spamordner"], "")
+        self.assertEqual(self.lauf("verschieben"), 0, self.aus)
+        self.assertIn("1 Mail würde", self.aus)
+        # Eine begonnene Bewegung bleibt sichtbar, gleich aus welchem Ordner.
+        verlauf = self.zustand("Verlauf")
+        for v in verlauf.values():
+            if v["ordner"] == "Mappe":
+                v.update(status="in_arbeit", transfer={"phase": "vor_move"})
+        m.schreibe(self.z / "Verlauf.json", verlauf)
+        self.assertEqual(self.lauf("verschieben"), 0, self.aus)
+        self.assertIn("2 Mails würden", self.aus)
+
+    def test_anleitung_nennt_klaeren_ohne_gesamtfrist(self):
+        text = (Path(m.__file__).parent / "BETRIEB.md").read_text(encoding="utf-8")
+        self.assertIn("Ohne Gesamtfrist laufen `klaeren`,", text)
+        self.verloren("zurueckholen")
+        with mock.patch.object(m, "MAX_LAUFZEIT", 0.0):
+            self.assertEqual(self.lauf("klaeren"), 0, self.aus)
+            self.assertEqual(self.lauf("pruefen"), 1, self.aus)
+
+
 class TestFehlerfall(MailTestBasis):
     """Eine einzelne ungewöhnliche Mail darf weder den Lauf aufhalten noch andere Mails verdecken."""
 
