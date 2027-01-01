@@ -4,7 +4,7 @@
 
 | Teil | Protokoll | Kann | Python |
 | --- | --- | --- | --- |
-| [`mail/`](mail/) | IMAP | Mails lesen, einordnen, nach Freigabe aussortieren (UID MOVE), behaltene Mails in Themenordner und Unterordner einsortieren, vorhandene Mails nachträglich umräumen, Newsletter-Abmeldungen überwachen, Anhänge mit Duplikatprüfung ablegen | 3.12 oder 3.13 |
+| [`mail/`](mail/) | IMAP | Mails lesen, einordnen, nach Freigabe aussortieren (UID MOVE), behaltene Mails in Themenordner und Unterordner einsortieren, vorhandene Mails nachträglich umräumen, Newsletter-Abmeldungen überwachen, Anhänge in Dropbox (mit Duplikatprüfung) oder iCloud Drive ablegen | 3.12 oder 3.13 |
 | [`kalender/`](kalender/) | CalDAV | Termine lesen, anlegen, ändern/verschieben, löschen | ≥ 3.9 |
 | [`update/`](update/) | HTTPS | Signierte Releases prüfen, testen, installieren, zurücksetzen | ≥ 3.9 |
 

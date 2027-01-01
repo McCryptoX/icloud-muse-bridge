@@ -17,8 +17,10 @@ Befehle (Standard-Datenordner: ./zustand neben diesem Script, änderbar mit --zu
   korrigieren --ordner O --uid N --entscheidung E --art A --grund G --sha256 H   Entscheidung nachträglich korrigieren
   anhaenge-offen                 behaltene Mails, deren Anhänge noch nicht bearbeitet sind
   anhaenge --ordner O --uid N [--bestand LISTE.json]   Anhänge einer Mail bereitlegen und auf Duplikate prüfen
+  ablage-pruefen --pfad P        darf ein Anhang dorthin? Vor dem Kopieren aufrufen, Exit 0 = ja, 1 = gesperrt oder ungültig
   dropbox-hash --datei DATEI     Größe und Dropbox-Hash eines frischen Downloads berechnen
-  anhang-fertig --datei D [--rueckdownload DATEI]   Ergebnis je Anhang festhalten; "abgelegt" nur bei passender Dropbox-Prüfsumme
+  anhang-fertig --datei D [--rueckdownload DATEI]   Ergebnis je Anhang festhalten; "abgelegt" nur bei passender Dropbox-Prüfsumme,
+                                 mit ablageziel: icloud nur mit der zurückgelesenen Datei
   verschieben [--nur-instanz ID] [--ausfuehren]  aussortierte Mails in den Zielordner verschieben
   sortieren [--nur-instanz ID] [--ausfuehren]  behaltene Mails in den je Mail genannten Themenordner bewegen
   vormerken --datei D            Themenordner für schon behaltene Mails nachtragen oder aufheben
@@ -65,8 +67,21 @@ from zoneinfo import ZoneInfo
 
 import bestand as inventar
 
-VERSION = "2027-01-01.33"
-AENDERUNGEN = """2027-01-01.33
+VERSION = "2027-01-01.34"
+AENDERUNGEN = """2027-01-01.34
+  Neue Einstellung ablageziel: dropbox (wie bisher, Standard) oder icloud. Das Programm greift selbst nie auf iCloud Drive
+  zu. Der Assistent legt die Datei ab und liest sie zurück, anhang-fertig vergleicht Größe und Inhalt mit dem Anhang.
+  Ohne passende zurückgelesene Datei gilt kein Anhang als abgelegt, und sortieren lässt die Mail liegen.
+  Neue Einstellung icloud_ausschluss: Ordner in iCloud Drive, in die nie abgelegt wird. Neuer Befehl ablage-pruefen: sagt
+  vor dem Kopieren, ob das Ziel gesperrt ist.
+  anhaenge kennzeichnet bei icloud mit nachfragen: true, was nach einigen Merkmalen kein vollständiges PDF oder Bild ist.
+  Das nur nach dem Ja des Nutzers ablegen.
+  Frühere Ablagen in Dropbox bleiben erledigt, außer ihr Vergleich war beim Umstellen noch offen: Dann neu ablegen. Ein
+  Dropbox-Bestand setzt keine Ablage in iCloud zurück.
+  dropbox_ausschluss versteht auch "Privat/Zugangsdaten" in einem Stück. Bisher war so ein Eintrag wirkungslos.
+  Ein wieder geöffneter Anhang hält die Mail auch dann zurück, wenn das Speichern dazwischen abbrach.
+  Eine liegengebliebene Arbeitskopie gilt nicht mehr als zurückgelesene Datei.
+2027-01-01.33
   retten und zurueckholen bewegen keine Testmail mehr, auch keine aus einem früheren Test und auch ohne MOVE-Nachweis.
   Erkannt wird sie an ihrer Absenderadresse zusammen mit ihrem Betreff oder ihrer Kennung. umraeumen prüft das zusätzlich
   zu seiner bisherigen Regel.
@@ -537,7 +552,7 @@ def sperre(zustand):
 def einstellungen_anwenden(daten):
     """Übernimmt persönliche Einstellungen (Konto, Name, Schutzlisten, Aussortieren)."""
     global KONTO, NUTZER, IMMER_BEHALTEN, _DROPBOX, ZIEL, UEBERWACHT, SORTIEREN, AUSSORTIEREN
-    global TESTORDNER, FRUEHERE_ZIEL, THEMENORDNER
+    global TESTORDNER, FRUEHERE_ZIEL, THEMENORDNER, ABLAGEZIEL, _ICLOUD
     if not isinstance(daten, dict):
         raise Stopp("einstellungen.json muss ein JSON-Objekt sein.")
     if daten.get("konto"):
@@ -553,6 +568,14 @@ def einstellungen_anwenden(daten):
         if not isinstance(liste, list) or not all(isinstance(x, list) for x in liste):
             raise Stopp("dropbox_ausschluss muss eine Liste von Pfadlisten sein.")
         _DROPBOX = _dropbox_spec(liste)
+    if "icloud_ausschluss" in daten:
+        liste = daten["icloud_ausschluss"]
+        _ausschluss_pruefen("icloud_ausschluss", liste)
+        _ICLOUD = inventar.Spec("icloud", "/", exclude=_dropbox_spec(liste).exclude)
+    if "ablageziel" in daten:
+        if daten["ablageziel"] not in ABLAGEZIELE:
+            raise Stopp("ablageziel muss " + " oder ".join(ABLAGEZIELE) + " sein.")
+        ABLAGEZIEL = daten["ablageziel"]
     if "zielordner" in daten:
         ZIEL = zielname_pruefen(daten["zielordner"])
     if "testordner" in daten:
@@ -4478,13 +4501,28 @@ def _fremder_anhang(j, h=None, verlauf=None):
     return bool(nennen) and not any(_eigener_eintrag(v) for v in nennen)
 
 
-def anhaenge_nachziehen(verlauf, journal):
+def anhaenge_nachziehen(verlauf, journal, *, nur_oeffnen=False):
+    """Stand der Mails an das Anhangjournal anpassen. Mit nur_oeffnen gibt es keine Mail frei. True, wenn sich etwas ändert."""
+    geaendert = False
     for v in verlauf.values():
         if not _eigener_eintrag(v):
             continue  # Stand eines anderen Kontos bleibt unverändert.
         if v.get("anhaenge_status") in ("offen", "fertig") and "anhaenge" in v:
             alle_fertig = all(journal.get(h, {}).get("status") in ENDGUELTIG for h in v["anhaenge"])
-            v["anhaenge_status"] = "fertig" if alle_fertig else "offen"
+            neu = "fertig" if alle_fertig else "offen"
+            if neu != v["anhaenge_status"] and not (alle_fertig and nur_oeffnen):
+                v["anhaenge_status"], geaendert = neu, True
+    return geaendert
+
+
+def _anhangstand_speichern(z, verlauf, journal):
+    """Nach einem Abbruch darf nie eine Mail frei sein, deren Anhang wieder offen ist: erst Mails zurückhalten, dann das
+    Journal, erst danach Mails freigeben."""
+    if anhaenge_nachziehen(verlauf, journal, nur_oeffnen=True):
+        schreibe(z / "Verlauf.json", verlauf)
+    schreibe(z / "AnhangJournal.json", journal)
+    anhaenge_nachziehen(verlauf, journal)
+    schreibe(z / "Verlauf.json", verlauf)
 
 
 def cmd_anhaenge_offen(a, z):
@@ -4496,24 +4534,62 @@ def cmd_anhaenge_offen(a, z):
         unklar = [j["name"] for j in anhaenge if j.get("status") == "unklar" and not _dublette_offen(j)]
         hinweis = (f" | wartet auf {NUTZER}: {', '.join(unklar)}" if unklar else "")
         if any(_dublette_offen(j) for j in anhaenge):
-            hinweis += " | Dropbox-Vergleich ausstehend"
+            hinweis += " | erst anhaenge wiederholen" if ABLAGEZIEL == "icloud" else " | Dropbox-Vergleich ausstehend"
         print(f"{v['ordner']} UID {v['uid']} | {v['von'][:60]} | {v['betreff'][:80]}" + hinweis)
     print(f"{len(offen)} Mails mit offenen Anhängen.")
 
 
 _DROPBOX = inventar.Spec("dropbox", "/", exclude=(), path="path_display")
+_ICLOUD = inventar.Spec("icloud", "/")
+ABLAGEZIELE = ("dropbox", "icloud")
+ABLAGEZIEL = "dropbox"   # wo Anhänge archiviert werden; iCloud Drive erreicht nur der Assistent, nie dieses Programm
+# Nur diese Arten legt der Assistent ohne Rückfrage in iCloud Drive ab: Anfang des Inhalts, ein Merkmal, das einer
+# abgeschnittenen Datei fehlt, und der in der Mail genannte Typ müssen zur Endung passen. Das ist keine vollständige Prüfung
+# der Datei. Auch M4A und MP4 beginnen mit ftyp, erst die Kennung danach steht für ein Bild.
+_JPEG = rb"\xff\xd8\xff", b"\xff\xd9", ("image/jpeg", "image/jpg", "image/pjpeg")
+_OHNE_RUECKFRAGE = {
+    ".pdf": (rb"%PDF-[12]\.[0-9][ \t]*[\r\n]", b"%%EOF", ("application/pdf", "application/x-pdf")), ".jpg": _JPEG, ".jpeg": _JPEG,
+    ".png": (rb"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", b"IEND\xaeB`\x82", ("image/png", "image/x-png")),
+    ".heic": (rb"(?s:....)ftyp(?:hei[cxms]|mif1)", b"mdat", ("image/heic", "image/heif"))}
 
 
 def _dropbox_spec(ausschluss):
-    """Dropbox-Ordner, in die nie abgelegt wird, z. B. [["archiv", "sicherungen"]]."""
+    """Dropbox-Ordner, in die nie abgelegt wird, z. B. [["archiv", "sicherungen"]]. "archiv/sicherungen" meint dasselbe."""
     return inventar.Spec("dropbox", "/", exclude=tuple(
-        tuple(inventar._key(str(teil).strip()) for teil in pfad if str(teil).strip())
-        for pfad in ausschluss if pfad), path="path_display")
+        tuple(inventar._key(teil) for teil in _ordnernamen(pfad)) for pfad in ausschluss
+        # Ein gespeichertes ["/"] sperrte in früheren Fassungen nichts und darf jetzt nicht alles sperren.
+        if pfad and (_ordnernamen(pfad) or not any(str(teil).strip() for teil in pfad))), path="path_display")
 
 
-def _ablage_erlaubt(pfad):
+def _ordnernamen(pfad):
+    return [t.strip() for teil in pfad for t in str(teil).split("/") if t.strip()]
+
+
+def _ausschluss_pruefen(schluessel, liste):
+    """Ein Eintrag, der nie greifen kann, soll auffallen und nicht still gespeichert werden."""
+    if not isinstance(liste, list) or not all(isinstance(x, list) for x in liste):
+        raise Stopp(f"{schluessel} muss eine Liste von Pfadlisten sein.")
+    for pfad in liste:
+        namen = _ordnernamen(pfad) if all(isinstance(t, str) and _ordnernamen([t]) for t in pfad) else []
+        if not namen or not all(inventar._text(n) and n not in (".", "..") and "\\" not in n for n in namen):
+            raise Stopp(f"{schluessel}: ungültiger Ordner {json.dumps(pfad, ensure_ascii=True)[:80]}. "
+                        "Jeder Pfad ist eine Liste von Ordnernamen.")
+
+
+def _rueckfrage_noetig(name, daten, typ):
+    anfang, ende, typen = _OHNE_RUECKFRAGE.get(Path(name).suffix.lower(), (None, None, ()))
+    return (anfang is None or not re.match(anfang, daten) or ende not in daten or not inventar._text(name)
+            or typ not in (*typen, "application/octet-stream"))
+
+
+def _in_icloud(j):
+    # Release 18 lässt "ziel" stehen, wenn es danach eine Ablage in Dropbox einträgt. Dann gilt die neuere.
+    return j.get("status") == "abgelegt" and j.get("ziel") == "icloud" and not j.get("dropbox_pfad")
+
+
+def _ablage_erlaubt(pfad, spec=None):
     try:
-        return not _DROPBOX.blocked(pfad)
+        return not (spec or _DROPBOX).blocked(pfad)
     except inventar.Fehler:
         return False
 
@@ -4531,11 +4607,40 @@ def _dublette_offen(j):
         "dropbox_pruefung" in j or str(j.get("grund", "")).startswith("Mögliches Duplikat in Dropbox: "))
 
 
+def _vergleich_beenden(j):
+    """Stand vor dem Dropbox-Vergleich wiederherstellen."""
+    alt = j.pop("dropbox_pruefung", {})
+    j["status"] = alt.get("status", "offen")
+    j.pop("grund", None)
+    if alt.get("grund"):
+        j["grund"] = alt["grund"]
+
+
+def _ablage_zurueck(j):
+    """Eine nicht mehr belegte Ablage in Dropbox wieder öffnen. True, wenn es eine gab."""
+    if j["status"] not in ("abgelegt", "schon_in_dropbox"):
+        return False
+    for feld in ("dropbox_pfad", "dropbox_id", "id", "rev"):
+        j.pop(feld, None)
+    j.update(status="offen")
+    return True
+
+
 def _abgleich_anhang(j, bestand, groesse):
     """Ein gültiger Treffer genügt. Sonst alle gleich großen Dateien ohne Hash prüfen."""
     wartend = _dublette_offen(j)
+    if wartend and _in_icloud({**j, **j.get("dropbox_pruefung", {})}):
+        _vergleich_beenden(j)  # Release 18 hat eine Ablage in iCloud Drive mit Dropbox verglichen.
+    if _in_icloud(j):
+        return [], None  # Ein Dropbox-Bestand sagt nichts über iCloud Drive.
     if bestand is None:
-        if wartend:
+        if wartend and ABLAGEZIEL == "icloud":
+            # Der offene Vergleich betraf nur Dropbox und ließe sich hier nie mehr abschließen. Ob eine frühere Ablage
+            # noch da ist, war dabei gerade ungeklärt. Sie gilt deshalb nicht wieder als erledigt.
+            _vergleich_beenden(j)
+            if _ablage_zurueck(j):
+                return [], "Frühere Ablage in Dropbox ungeklärt, erneut offen. Nach iCloud Drive ablegen"
+        elif wartend:
             raise Stopp("Dropbox-Vergleich offen. Vollständigen Bestand mit --bestand angeben.")
         return [], None
     if j["status"] not in ("offen", "unklar", "abgelegt", "schon_in_dropbox"):
@@ -4560,21 +4665,16 @@ def _abgleich_anhang(j, bestand, groesse):
         j.update(status="unklar", grund="Gleiche Größe ohne Dropbox-Hash. Vor einer Ablage per Download prüfen.")
         return kandidaten, None
     if wartend:
-        alt = j.pop("dropbox_pruefung", {})
-        j["status"] = alt.get("status", "offen")
-        j.pop("grund", None)
-        if alt.get("grund"):
-            j["grund"] = alt["grund"]
-    if j["status"] in ("abgelegt", "schon_in_dropbox"):
-        for feld in ("dropbox_pfad", "dropbox_id", "id", "rev"):
-            j.pop(feld, None)
-        j.update(status="offen")
+        _vergleich_beenden(j)
+    if _ablage_zurueck(j):
         return [], "Frühere Ablage im vollständigen Bestand nicht gefunden, erneut offen"
     return [], None
 
 
 def cmd_anhaenge(a, z):
-    """Legt die Anhänge unter zustand/anhaenge/ bereit. Schreibt nichts nach Dropbox."""
+    """Legt die Anhänge unter zustand/anhaenge/ bereit. Schreibt nichts nach Dropbox oder iCloud Drive."""
+    if a.bestand and ABLAGEZIEL == "icloud":
+        raise Stopp("--bestand gilt nur für Dropbox. Das Ablageziel ist icloud. Nichts geändert.")
     with sperre(z):
         with sitzung(z) as c:
             o = ordnerliste(c)
@@ -4654,7 +4754,8 @@ def cmd_anhaenge(a, z):
                     e["duplikat_kandidaten"] = kandidaten
                     e["duplikat_versionen"] = [bestand.versionen[p] for p in kandidaten]
             elif j["status"] in ENDGUELTIG:
-                e["hinweis"] = j.get("dropbox_pfad") or j.get("grund", "")
+                e["hinweis"] = ("iCloud Drive: " + j["icloud_pfad"] if _in_icloud(j) else
+                                j.get("dropbox_pfad") or j.get("grund", ""))
             else:
                 arbeits_dir = ablage / h[:16]
                 _sicherer_ordner(arbeits_dir)
@@ -4667,17 +4768,22 @@ def cmd_anhaenge(a, z):
                     p, real_name = _schreibe_exklusiv(arbeits_dir, name, daten)
                     j["arbeitsdatei"] = real_name
                 e["datei"] = str(p)
+                # Die Arbeitskopie kann aus einer anderen Mail stammen und anders heißen.
+                if ABLAGEZIEL == "icloud" and any(_rueckfrage_noetig(n, daten, e["typ"]) for n in (name, real_name)):
+                    e["nachfragen"] = True
                 if hinweis_bestand:
                     e["hinweis"] = hinweis_bestand
             erg.append(e)
         v["anhaenge"] = liste
-        anhaenge_nachziehen(verlauf, journal)
-        schreibe(z / "AnhangJournal.json", journal)
-        schreibe(z / "Verlauf.json", verlauf)
+        _anhangstand_speichern(z, verlauf, journal)
     print(json.dumps(erg, ensure_ascii=False, indent=1))
     if _relay_hinweis(echt):
         print("Hinweis: " + _relay_hinweis(echt) + f" Im Bericht an {NUTZER} so vermerken.")
-    if bestand is None:
+    if ABLAGEZIEL == "icloud":
+        if any("datei" in e for e in erg):
+            print("Hinweis: Ablageziel ist iCloud Drive. Ziel zuerst mit ablage-pruefen --pfad prüfen, dann ablegen, "
+                  "zurücklesen und mit anhang-fertig --rueckdownload belegen. Bei nachfragen: true nur nach dem Ja des Nutzers.")
+    elif bestand is None:
         print("Hinweis: ohne --bestand wurde nur gegen das eigene Journal geprüft, nicht gegen ganz Dropbox.")
 
 
@@ -4740,10 +4846,20 @@ def _loesche_eigene_arbeitsdatei(basis_dir, sub_name, datei_name, soll_sha, soll
         os.close(base_fd)
 
 
+def cmd_ablage_pruefen(a, z):
+    """Nur lokal: Ist das geplante Ziel (Ordner und Dateiname) erlaubt? anhang-fertig prüft es nach der Ablage noch einmal."""
+    ort = "iCloud Drive" if ABLAGEZIEL == "icloud" else "Dropbox"
+    if not _ablage_erlaubt(a.pfad, _ICLOUD if ABLAGEZIEL == "icloud" else _DROPBOX):
+        raise Stopp(f"In {ort} gesperrt oder kein gültiger Pfad. Dorthin nichts ablegen.")
+    print(f"In {ort} erlaubt: {a.pfad}")
+
+
 def cmd_anhang_fertig(a, z):
     """Datei: Liste von {"sha256","status","grund"} und bei "abgelegt"/"schon_in_dropbox" zusätzlich
     "dropbox_pfad","size" und ("dropbox_id" oder "rev") aus der Dropbox-Antwort NACH dem Upload.
-    "content_hash" muss vom Connector stammen. Falls er fehlt, separat zurückladen und --rueckdownload nutzen."""
+    "content_hash" muss vom Connector stammen. Falls er fehlt, separat zurückladen und --rueckdownload nutzen.
+    Mit ablageziel icloud stattdessen "icloud_pfad" (ab der obersten Ebene von iCloud Drive) und "size", immer mit
+    --rueckdownload: Das ist die aus iCloud Drive zurückgelesene Datei."""
     neu = inventar.read(Path(a.datei))
     neu = neu if isinstance(neu, list) else [neu]
     if not neu or any(not isinstance(n, dict) or not isinstance(n.get("sha256"), str) for n in neu):
@@ -4753,14 +4869,18 @@ def cmd_anhang_fertig(a, z):
     download = getattr(a, "rueckdownload", None)
     if download and (len(neu) != 1 or neu[0].get("status") not in ("abgelegt", "schon_in_dropbox")):
         raise Stopp("Rückdownload nur für genau einen Ablagebeleg.")
+    eigene = z / "anhaenge"
+    if download and eigene.is_dir() and any(p.samefile(eigene) for p in Path(download).resolve().parents if p.exists()):
+        raise Stopp("Die Arbeitsdatei ist kein Rückdownload.")  # auch keine ältere, die ein Abbruch liegen ließ
     probleme = 0
     aufraeumen = []
+    icloud = ABLAGEZIEL == "icloud"
     with sperre(z):
         verlauf, journal = lade(z / "Verlauf.json", {}), lade(z / "AnhangJournal.json", {})
         for n in neu:
             j, st = journal.get(n["sha256"]), n.get("status")
             fehlt = None
-            pfad_db = n.get("dropbox_pfad")
+            pfad = (n.get("icloud_pfad") if st == "abgelegt" else None) if icloud else n.get("dropbox_pfad")
             if not j:
                 fehlt = "unbekannter Anhang, erst mit anhaenge bereitlegen"
             elif _fremder_anhang(j, n["sha256"], verlauf) or (
@@ -4768,7 +4888,7 @@ def cmd_anhang_fertig(a, z):
                     and any(n["sha256"] in (v.get("anhaenge") or []) for v in verlauf.values())):
                 fehlt = "Anhang gehört zu einer Mail eines anderen Kontos"
             elif _dublette_offen(j):
-                fehlt = "Dropbox-Vergleich offen. Erst anhaenge mit aktuellem Bestand wiederholen"
+                fehlt = ("Dropbox-Vergleich offen. Erst anhaenge " + ("" if icloud else "mit aktuellem Bestand ") + "wiederholen")
             elif j.get("defekt") and st in ENDGUELTIG:
                 fehlt = "beschädigter Anhang kann nicht als erledigt gelten"
             elif st not in ENDGUELTIG + ("unklar",):
@@ -4777,11 +4897,13 @@ def cmd_anhang_fertig(a, z):
                 fehlt = "grund fehlt"
             elif st in ("abgelegt", "schon_in_dropbox"):
                 ch = n.get("content_hash")
-                if not _ablage_erlaubt(pfad_db):
-                    fehlt = "unzulässiges Dropbox-Ziel"
+                if n.get("dropbox_pfad" if icloud else "icloud_pfad") is not None or (icloud and st != "abgelegt"):
+                    fehlt = f"Beleg passt nicht zum eingestellten Ablageziel {ABLAGEZIEL}"
+                elif not _ablage_erlaubt(pfad, _ICLOUD if icloud else _DROPBOX):
+                    fehlt = "unzulässiges Ziel in iCloud Drive" if icloud else "unzulässiges Dropbox-Ziel"
                 elif type(n.get("size")) is not int or n["size"] != j["bytes"]:
                     fehlt = "Größe stimmt nicht mit der Datei überein"
-                elif not any(isinstance(n.get(k), str) and n[k].strip() for k in ("dropbox_id", "rev", "id")):
+                elif not icloud and not any(isinstance(n.get(k), str) and n[k].strip() for k in ("dropbox_id", "rev", "id")):
                     fehlt = "frischer Dropbox-Beleg (dropbox_id oder rev) fehlt"
                 elif ch is not None and (not isinstance(ch, str) or ch.lower() != j.get("content_hash")):
                     fehlt = "content_hash stimmt nicht mit der Datei überein"
@@ -4793,25 +4915,26 @@ def cmd_anhang_fertig(a, z):
                     nachweis = _download_pruefen(download, original)
                     if nachweis["size"] != n["size"] or nachweis["content_hash"] != j.get("content_hash"):
                         fehlt = "Rückdownload weicht vom Anhang ab"
+                elif icloud:
+                    fehlt = "aus iCloud Drive zurückgelesene Datei fehlt (--rueckdownload, je Aufruf ein Beleg)"
                 elif ch is None:
                     fehlt = "content_hash der Dropbox-Antwort oder separater --rueckdownload fehlt"
             if fehlt:
                 print(f"NICHT übernommen – {j['name'] if j else str(n.get('sha256'))[:12]}: {fehlt}")
                 probleme += 1
                 continue
-            for k in ("grund", "dropbox_pfad", "dropbox_id", "rev", "id"):
+            felder = ("grund",) if icloud else ("grund", "dropbox_pfad", "dropbox_id", "rev", "id")
+            for k in ("grund", "dropbox_pfad", "dropbox_id", "rev", "id", "ziel", "icloud_pfad"):
                 j.pop(k, None)
             j.update(status=st, am_utc=jetzt(),
-                     **{k: n[k] for k in ("grund", "dropbox_pfad", "dropbox_id", "rev", "id")
-                        if isinstance(n.get(k), str) and n[k].strip()})
-            print(f"{st}: {j['name']}" + (f" -> {pfad_db}" if pfad_db else f" ({n.get('grund')})"))
+                     **{k: n[k] for k in felder if isinstance(n.get(k), str) and n[k].strip()},
+                     **({"ziel": "icloud", "icloud_pfad": pfad} if icloud and st == "abgelegt" else {}))
+            print(f"{st}: {j['name']}" + (f" -> {pfad}" if pfad else f" ({n.get('grund')})"))
             if st in ENDGUELTIG:
                 datei = (z / "anhaenge", n["sha256"][:16], j.get("arbeitsdatei"), n["sha256"], j["bytes"])
                 _loesche_eigene_arbeitsdatei(*datei, nur_pruefen=True)
                 aufraeumen.append(datei)
-        anhaenge_nachziehen(verlauf, journal)
-        schreibe(z / "AnhangJournal.json", journal)
-        schreibe(z / "Verlauf.json", verlauf)
+        _anhangstand_speichern(z, verlauf, journal)
         # Erst nach beiden Journalen löschen. Datei nach dem Schreiben erneut prüfen.
         for datei in aufraeumen:
             _loesche_eigene_arbeitsdatei(*datei)
@@ -5125,7 +5248,8 @@ def ziel_anlegen(c, o):
 
 # ---------- Einrichtung ----------
 _EINRICHTUNG_SCHLUESSEL = ("konto", "name", "sortieren", "aussortieren", "zielordner", "themenordner",
-                           "themenordner_erweitern", "immer_behalten", "dropbox_ausschluss")
+                           "themenordner_erweitern", "immer_behalten", "ablageziel", "dropbox_ausschluss",
+                           "icloud_ausschluss")
 
 
 def _einstellungen_datei(z):
@@ -5155,7 +5279,9 @@ def _wirksame_einstellungen(datei):
         "themenordner": list(THEMENORDNER),
         "themenordner_erweitern": datei.get("themenordner_erweitern", "nein"),
         "immer_behalten": list(datei.get("immer_behalten", IMMER_BEHALTEN_STANDARD)),
+        "ablageziel": ABLAGEZIEL,
         "dropbox_ausschluss": [list(x) for x in _DROPBOX.exclude],
+        "icloud_ausschluss": [list(x) for x in _ICLOUD.exclude],
     }
 
 
@@ -5202,9 +5328,17 @@ def _einrichtung_fragen(move_nachweis):
         {"schluessel": "immer_behalten", "typ": "liste", "standard": list(IMMER_BEHALTEN_STANDARD),
          "frage": "Welche Absender sollen nie aussortiert werden? Teile der Absenderdomain, z. B. finanzamt "
                   "oder der Name deiner Bank."},
+        {"schluessel": "ablageziel", "typ": "auswahl", "optionen": list(ABLAGEZIELE), "standard": "dropbox", "aenderbar": True,
+         "frage": "Wo sollen Anhänge behaltener Mails archiviert werden? dropbox: über den Dropbox-Connector. icloud: in "
+                  "iCloud Drive, dafür brauche ich selbst Zugriff auf diesen Ordner, etwa über deinen gekoppelten Mac. "
+                  "Frühere Ablagen bleiben, wo sie sind."},
         {"schluessel": "dropbox_ausschluss", "typ": "pfadliste", "standard": [],
          "frage": "In welche Dropbox-Ordner dürfen nie Anhänge abgelegt werden? Jeder Pfad als Liste von "
                   "Ordnernamen, z. B. [\"archiv\", \"sicherungen\"]. Leer lassen, wenn du keine Dropbox nutzt."},
+        {"schluessel": "icloud_ausschluss", "typ": "pfadliste", "standard": [], "nur_wenn": {"ablageziel": ["icloud"]},
+         "aenderbar": True,
+         "frage": "In welche Ordner in iCloud Drive dürfen nie Anhänge abgelegt werden? Jeder Pfad als Liste von "
+                  "Ordnernamen ab der obersten Ebene. Die Dropbox-Liste gilt hier nicht."},
     ]
 
 
@@ -5244,6 +5378,8 @@ def cmd_einrichten(a, z):
         raise Stopp("konto muss eine Mailadresse sein.")
     if "name" in neu and (not isinstance(neu["name"], str) or not neu["name"].strip() or len(neu["name"]) > 60):
         raise Stopp("name muss ein kurzer Text sein.")
+    if "dropbox_ausschluss" in neu:  # nur neue Angaben: Eine schon gespeicherte Liste darf den Betrieb nicht anhalten.
+        _ausschluss_pruefen("dropbox_ausschluss", neu["dropbox_ausschluss"])
     vorher, zusammen = THEMENORDNER, {**datei, **neu}
     neues_ziel = zielname_pruefen(zusammen["zielordner"]) if "zielordner" in zusammen else ZIEL_STANDARD
     with sperre(z):
@@ -5274,6 +5410,8 @@ def cmd_einrichten(a, z):
         print(f"Hinweis: Die Testmail liegt noch in „{zusammen['testordner']}“. Diesen Ordner nicht löschen. "
               "Mit zielordner --umziehen nehme ich sie in den neuen Zielordner mit.")
     print(json.dumps(_wirksame_einstellungen(zusammen), ensure_ascii=False, indent=1))
+    if ABLAGEZIEL == "icloud" and not _ICLOUD.exclude:
+        print("Hinweis: icloud_ausschluss ist leer, in iCloud Drive ist kein Ordner gesperrt. Die Dropbox-Liste gilt dort nicht.")
     if not zusammen.get("konto") and not os.environ.get("ICLOUD_KONTO"):
         print("Hinweis: Konto fehlt noch.")
     return 0
@@ -8621,7 +8759,8 @@ def main(argv=None):
     s.add_parser("anhaenge-offen")
     x = s.add_parser("anhaenge"); x.add_argument("--ordner", required=True); x.add_argument("--uid", type=int, required=True); x.add_argument("--bestand")
     x = s.add_parser("anhang-fertig"); x.add_argument("--datei", required=True)
-    x.add_argument("--rueckdownload", help="Frischer Rückdownload für genau einen Beleg ohne Upload-Hash")
+    x.add_argument("--rueckdownload", help="Frischer Rückdownload für genau einen Beleg ohne Upload-Hash, mit ablageziel icloud immer nötig")
+    x = s.add_parser("ablage-pruefen"); x.add_argument("--pfad", required=True)
     x = s.add_parser("dropbox-hash"); x.add_argument("--datei", required=True)
     x = s.add_parser("verschieben"); x.add_argument("--ausfuehren", action="store_true"); x.add_argument("--erlaube-uidplus", action="store_true", help=argparse.SUPPRESS)
     x.add_argument("--nur-instanz", metavar="ID", action="append", help="Nur die exakt angegebene offene instanz_id zulassen")
@@ -8683,7 +8822,8 @@ def main(argv=None):
                 p_nachweis = z / "MoveNachweis.json"
                 if p_nachweis.is_symlink() or not p_nachweis.is_file():
                     raise Stopp("Kein regulärer MOVE-Nachweis zur Wiederaufnahme. Kein APPEND.")
-            z.mkdir(parents=True, mode=0o700, exist_ok=True)
+            if a.befehl != "ablage-pruefen":  # liest nur die Einstellungen
+                z.mkdir(parents=True, mode=0o700, exist_ok=True)
             try:
                 einstellungen_laden(z)
             except Stopp as ex:

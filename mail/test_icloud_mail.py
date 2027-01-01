@@ -9842,6 +9842,473 @@ class TestHaertung18(MailTestBasis):
             self.assertEqual(self.lauf("pruefen"), 1, self.aus)
 
 
+class TestICloudAblage(MailTestBasis):
+    """ablageziel icloud: Der Assistent legt ab und liest zurück, das Programm vergleicht nur."""
+    PDF = b"%PDF-1.4"
+    GANZ = b"%PDF-1.4\n1 0 obj\n%%EOF\n"
+
+    def post(self, betreff, name):
+        """Mail mit einem PDF, das alle geprüften Merkmale hat."""
+        alt, neu = (m.base64.b64encode(x) for x in (self.PDF, self.GANZ))
+        roh = mail("Shop <r@shop.test>", betreff, anhang=name)
+        self.assertEqual(roh.count(alt), 1)
+        return roh.replace(alt, neu)
+
+    def setUp(self):
+        TestThemenordner.setUp(self)
+        p = mock.patch.multiple(m, ABLAGEZIEL="dropbox", _ICLOUD=m.inventar.Spec("icloud", "/"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def stelle(self, ziel="icloud", **mehr):
+        m.schreibe(self.z / "einstellungen.json", {"sortieren": "automatisch", "themenordner": ["Haus"], "ablageziel": ziel,
+                                                   "icloud_ausschluss": [["Privat", "Zugangsdaten"]], **mehr})
+
+    def bereit(self, name="Rechnung.pdf", ziel="icloud", roh=None):
+        self.start()
+        self.stelle(ziel)
+        self.s.neu("INBOX", roh or mail("Shop <r@shop.test>", "Rechnung", anhang=name))
+        self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+        TestThemenordner.ziel(self, (self.liste()[0], "Haus"), art="rechnung")
+        return self.anhang()
+
+    def anhang(self, *args, rc=0, uid=1):
+        self.assertEqual(self.lauf("anhaenge", "--ordner", "INBOX", "--uid", uid, *args), rc, self.aus)
+        return json.loads(self.aus.split("\nHinweis")[0])[0] if not rc else None
+
+    def journal(self):
+        return m.lade(self.z / "AnhangJournal.json", {})
+
+    def kopie(self, daten=PDF, name="kopie.pdf"):
+        p = self.z.parent / (self.z.name + "-" + name)
+        p.unlink(missing_ok=True)
+        p.write_bytes(daten)
+        self.addCleanup(p.unlink, missing_ok=True)
+        return p
+
+    def melde(self, e, kopie=None, **felder):
+        b = {"sha256": e["sha256"], "status": "abgelegt", "icloud_pfad": "/Finanzen/2027/Rechnung.pdf", "size": 8, **felder}
+        (self.z / "beleg.json").write_text(json.dumps([{k: v for k, v in b.items() if v is not ...}]), encoding="utf-8")
+        return self.lauf("anhang-fertig", "--datei", self.z / "beleg.json", *(("--rueckdownload", kopie) if kopie else ()))
+
+    def test_ablage_gilt_erst_mit_zurueckgelesener_datei(self):
+        e = self.bereit()
+        self.assertEqual(e["status"], "offen")
+        self.assertIn("Ablageziel ist iCloud Drive", self.aus)
+        self.assertNotIn("Dropbox", self.aus)
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+        kopie = self.kopie()
+        self.assertEqual(self.melde(e, kopie), 0, self.aus)
+        self.assertIn("abgelegt: Rechnung.pdf -> /Finanzen/2027/Rechnung.pdf", self.aus)
+        j = self.journal()[e["sha256"]]
+        self.assertEqual((j["status"], j["ziel"], j["icloud_pfad"]), ("abgelegt", "icloud", "/Finanzen/2027/Rechnung.pdf"))
+        self.assertFalse({"dropbox_pfad", "dropbox_id", "id", "rev"} & set(j))
+        self.assertFalse(Path(e["datei"]).exists())
+        self.assertEqual(kopie.read_bytes(), self.PDF)
+        self.assertEqual(self.lauf("anhaenge-offen"), 0)
+        self.assertIn("0 Mails", self.aus)
+        self.assertEqual(self.melde(e, kopie), 0, self.aus)  # derselbe Beleg noch einmal ändert nichts
+        self.assertEqual({k: v for k, v in self.journal()[e["sha256"]].items() if k != "am_utc"},
+                         {k: v for k, v in j.items() if k != "am_utc"})
+        e = self.anhang()
+        self.assertEqual(e["hinweis"], "iCloud Drive: /Finanzen/2027/Rechnung.pdf")
+        self.assertNotIn("datei", e)
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        self.assertNotIn(1, self.s.ordner["INBOX"]["mails"])
+        self.assertEqual(len(self.s.ordner["Haus"]["mails"]), 1)
+
+    def test_ungueltige_belege_aendern_nichts(self):
+        e = self.bereit()
+        datei, gut = Path(e["datei"]), self.kopie()
+        falsch, kurz = self.kopie(b"%PDF-1.3", "falsch.pdf"), self.kopie(b"%PDF", "kurz.pdf")
+        verweis, hart, doppelt = (self.z / f"{n}.pdf" for n in ("verweis", "hart", "doppelt"))
+        verweis.symlink_to(gut)
+        os.link(datei, hart)
+        os.link(self.kopie(name="zweite.pdf"), doppelt)
+        vorher = self.journal()
+        for name, kopie, felder in (
+                ("ohne zurückgelesene Datei", None, {}), ("auch mit Prüfsumme", None, {"content_hash": e["content_hash"]}),
+                ("anderer Inhalt", falsch, {}), ("zu kurz", kurz, {}), ("zu kurz, passende Angabe", kurz, {"size": 4}),
+                ("falsche Größe", gut, {"size": 9}), ("Größe fehlt", gut, {"size": ...}), ("Größe als Text", gut, {"size": "8"}), ("Größe mit Komma", gut, {"size": 8.0}),
+                ("Arbeitskopie", datei, {}), ("Verweis", verweis, {}), ("harter Verweis", hart, {}), ("doppelt verknüpft", doppelt, {}),
+                ("Datei fehlt", self.z / "fehlt.pdf", {}), ("falsche Prüfsumme", gut, {"content_hash": "0" * 64}),
+                ("Pfad fehlt", gut, {"icloud_pfad": ...}), ("Pfad ist keine Zeichenkette", gut, {"icloud_pfad": ["/a.pdf"]}),
+                ("relativ", gut, {"icloud_pfad": "Finanzen/a.pdf"}), ("oberste Ebene", gut, {"icloud_pfad": "/"}),
+                ("nach oben", gut, {"icloud_pfad": "/Finanzen/../Privat/a.pdf"}), ("Steuerzeichen", gut, {"icloud_pfad": "/a\u202efdp.exe"}),
+                ("gesperrt", gut, {"icloud_pfad": "/Privat/Zugangsdaten/a.pdf"}),
+                ("gesperrt, andere Schreibweise", gut, {"icloud_pfad": "/PRIVAT/zugangsdaten/tief/a.pdf"}),
+                ("Beleg für Dropbox", gut, {"icloud_pfad": ..., "dropbox_pfad": "/R.pdf", "rev": "1"}),
+                ("beide Ziele", gut, {"dropbox_pfad": "/R.pdf", "rev": "1"}),
+                ("schon in Dropbox", gut, {"status": "schon_in_dropbox"}), ("unbekannter Status", gut, {"status": "fertig"})):
+            with self.subTest(name):
+                if name == "Arbeitskopie":
+                    hart.unlink()  # sonst stoppt schon die Zahl der Verweise
+                if name == "harter Verweis":
+                    os.link(datei, hart)
+                self.assertEqual(self.melde(e, kopie, **felder), 1, self.aus)
+                self.assertEqual("passt nicht zum eingestellten Ablageziel icloud" in self.aus,
+                                 name in ("Beleg für Dropbox", "beide Ziele", "schon in Dropbox"), self.aus)
+                self.assertEqual(self.journal(), vorher)
+                self.assertTrue(datei.exists())
+        hart.unlink()
+        self.assertEqual(self.melde(e, gut), 0, self.aus)
+
+    def test_mehrere_ablagen_brauchen_je_einen_aufruf(self):
+        e = self.bereit()
+        b = {"status": "abgelegt", "icloud_pfad": "/a.pdf", "size": 8}
+        (self.z / "b.json").write_text(json.dumps([{**b, "sha256": e["sha256"]}, {**b, "sha256": "0" * 64}]), encoding="utf-8")
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "b.json", "--rueckdownload", self.kopie()), 1)
+        self.assertEqual(self.lauf("anhang-fertig", "--datei", self.z / "b.json"), 1)
+        self.assertIn("je Aufruf ein Beleg", self.aus)
+        self.assertEqual(self.journal()[e["sha256"]]["status"], "offen")
+
+    def test_nur_pdf_und_bilder_ohne_rueckfrage(self):
+        pdf, ton = self.GANZ, b"\0\0\0\x1cftypM4A \0\0\0\0mdat"
+        png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR....\0\0\0\0IEND\xaeB`\x82"
+        bilder = {"jpg": b"\xff\xd8\xff\xe0..\xff\xd9", "jpeg": b"\xff\xd8\xff\xe1..\xff\xd9\0\0", "png": png,
+                  "heic": b"\0\0\0\x18ftypheic....mdat..", "HEIC": b"\0\0\0\nftypmif1....mdat.."}
+        for name, daten, fragt in (("a.pdf", pdf, False), ("A.PDF", pdf, False), ("a.pdf", b"%PDF-2.0 \r\n..%%EOF", False),
+                                   ("a.pdf", self.PDF, True), ("a.pdf", b"%PDF-1.4 ist eine Versionskennung.\n%%EOF", True),
+                                   ("a.pdf", pdf.replace(b"%%EOF", b""), True), ("a.png", png[:-8], True),
+                                   ("a.jpg", bilder["jpg"][:-2], True), ("a.heic", bilder["heic"][:-6], True),
+                                   *((f"bild.{k}", v, False) for k, v in bilder.items()),
+                                   *((f"bild.{k}", pdf, True) for k in bilder), ("a.pdf", b"MZ\x90", True),
+                                   ("a.pdf", b" " + pdf, True), ("a.pdf.app", pdf, True), ("a.zip", b"PK", True), ("a", pdf, True),
+                                   ("pdf", pdf, True), ("a.html", b"<html>", True), ("a\u202efdp.pdf", pdf, True),
+                                   ("Ton.heic", ton, True), ("Film.heic", ton.replace(b"M4A ", b"isom"), True),
+                                   ("a.pdf", b"%PDF-Notiz: bitte ablegen\n%%EOF", True),
+                                   ("a.png", png[:8] + png[-8:], True)):
+            with self.subTest(name=name, daten=daten):
+                typ = "application/octet-stream"
+                self.assertEqual(m._rueckfrage_noetig(name, daten, typ), fragt)
+        for name, daten, typ, fragt in (("a.pdf", pdf, "application/pdf", False), ("a.pdf", pdf, "application/x-pdf", False),
+                                        ("a.pdf", pdf, "text/plain", True), ("a.pdf", pdf, "image/png", True),
+                                        ("a.png", png, "image/jpeg", True), ("a.png", png, "image/svg+xml", True),
+                                        ("a.jpg", bilder["jpg"], "image/png", True), ("a.heic", bilder["heic"], "image/jpeg", True),
+                                        ("a.png", png, "image/png", False), ("a.jpg", bilder["jpg"], "image/pjpeg", False),
+                                        ("a.heic", bilder["heic"], "image/heif", False), ("a.heic", bilder["heic"], "audio/mp4", True),
+                                        ("a.png", png, "application/pdf", True), ("a.png", png, "", True)):
+            with self.subTest(name=name, typ=typ):
+                self.assertEqual(m._rueckfrage_noetig(name, daten, typ), fragt)
+        for name, ziel, gilt in (("Tabelle.xlsx", "icloud", True), ("Tabelle.xlsx", "dropbox", None)):
+            with self.subTest(name=name, ziel=ziel):
+                self.assertEqual(self.bereit(name, ziel).get("nachfragen"), gilt)
+
+    def test_rueckfrage_auch_wenn_typ_oder_arbeitskopie_abweichen(self):
+        self.assertNotIn("nachfragen", self.bereit(roh=self.post("Brief", "R.pdf")))
+        text = self.post("Brief", "R.pdf").replace(b"application/pdf", b"text/plain")
+        self.assertIs(self.bereit(roh=text).get("nachfragen"), True)
+        # Derselbe Inhalt kommt noch einmal als .pdf, die vorhandene Arbeitskopie heißt aber .txt.
+        erste = self.bereit(roh=self.post("Brief", "Erste.txt"))
+        self.s.neu("INBOX", self.post("Noch einmal", "Zweite.pdf"))
+        self.lauf("pruefen")
+        TestThemenordner.ziel(self, (next(x for x in self.liste() if x["uid"] == 2), "Haus"), art="rechnung")
+        zweite = self.anhang(uid=2)
+        self.assertEqual((zweite["name"], zweite["datei"], zweite["nachfragen"]), ("Zweite.pdf", erste["datei"], True))
+
+    def test_rueckfrage_nach_dem_namen_in_dieser_mail(self):
+        erste = self.bereit(roh=self.post("Brief", "Erste.pdf"))
+        self.assertNotIn("nachfragen", erste)
+        self.s.neu("INBOX", self.post("Noch einmal", "Zweite.txt"))
+        self.lauf("pruefen")
+        TestThemenordner.ziel(self, (next(x for x in self.liste() if x["uid"] == 2), "Haus"), art="rechnung")
+        zweite = self.anhang(uid=2)
+        self.assertEqual((zweite["datei"], zweite["nachfragen"]), (erste["datei"], True))
+
+    def test_ziel_vor_dem_kopieren_pruefen(self):
+        self.start()
+        for ziel, listen, frei, gesperrt in (
+                ("icloud", {}, ("/Finanzen/a.pdf", "/a.pdf", "/Archiv/a.pdf"), ("/Privat/Zugangsdaten/a.pdf", "/PRIVAT/zugangsdaten/tief/a.pdf",
+                 "/Privat/Zugangsdaten", "a.pdf", "/", "", "/Finanzen/../Privat/Zugangsdaten/a.pdf", "//Privat/a.pdf", "/Finanzen/")),
+                ("dropbox", {"dropbox_ausschluss": [["Archiv"]]}, ("/Privat/Zugangsdaten/a.pdf",), ("/archiv/a.pdf",))):
+            self.stelle(ziel, **listen)
+            vorher, befehle = {p: p.read_bytes() for p in self.z.rglob("*") if p.is_file()}, len(self.s.befehle)
+            for pfad in frei + gesperrt:
+                with self.subTest(ziel=ziel, pfad=pfad):
+                    self.assertEqual(self.lauf("ablage-pruefen", "--pfad", pfad), int(pfad in gesperrt), self.aus)
+                    self.assertIn("iCloud Drive" if ziel == "icloud" else "Dropbox", self.aus)
+                    self.assertEqual("gesperrt" in self.aus, pfad in gesperrt)
+            self.assertEqual({p: p.read_bytes() for p in self.z.rglob("*") if p.is_file()}, vorher)
+            self.assertEqual(len(self.s.befehle), befehle)
+        weg = self.z.parent / (self.z.name + "-neu") / "zustand"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(m.main(["--zustand", str(weg), "ablage-pruefen", "--pfad", "/a.pdf"]), 0)
+        self.assertFalse(weg.parent.exists())
+        self.bereit()
+        self.assertIn("ablage-pruefen", self.aus)
+        self.assertEqual(self.melde(self.anhang(), self.kopie()), 0, self.aus)
+        self.anhang()
+        self.assertNotIn("Ziel zuerst", self.aus)  # nichts mehr abzulegen
+
+    def test_dropbox_bestand_und_icloud_kommen_sich_nicht_in_die_quere(self):
+        e = self.bereit()
+        leer, treffer = self.z / "leer.json", self.z / "treffer.json"
+        leer.write_text(json.dumps({"has_more": False, "entries": []}), encoding="utf-8")
+        treffer.write_text(json.dumps({"has_more": False, "entries": [
+            {"path_display": "/Alt/R.pdf", "size": 8, "content_hash": e["content_hash"]}]}), encoding="utf-8")
+        befehle = len(self.s.befehle)
+        self.anhang("--bestand", leer, rc=1)
+        self.assertIn("gilt nur für Dropbox", self.aus)
+        self.assertEqual(len(self.s.befehle), befehle)
+        self.assertEqual(self.melde(e, self.kopie()), 0, self.aus)
+        fertig = self.journal()
+        self.stelle("dropbox")
+        for liste in (leer, treffer):
+            self.assertEqual(self.anhang("--bestand", liste)["hinweis"], "iCloud Drive: /Finanzen/2027/Rechnung.pdf")
+            self.assertEqual(self.journal(), fertig)
+        # Release 18 kennt iCloud nicht und vergleicht die Ablage mit einer gleich großen Datei in Dropbox. Das endet hier.
+        offen = {k: {**v, "status": "unklar", "grund": "Gleiche Größe", "dropbox_pruefung": {"status": "abgelegt", "grund": None}}
+                 for k, v in fertig.items()}
+        for ziel, args in (("icloud", ()), ("dropbox", ()), ("dropbox", ("--bestand", leer)), ("dropbox", ("--bestand", treffer))):
+            with self.subTest(ziel=ziel, args=args):
+                m.schreibe(self.z / "AnhangJournal.json", offen)
+                self.stelle(ziel)
+                self.assertEqual(self.anhang(*args)["hinweis"], "iCloud Drive: /Finanzen/2027/Rechnung.pdf")
+                self.assertEqual(self.journal(), fertig)
+        # Release 18 trägt danach eine Ablage in Dropbox ein und lässt die neuen Felder stehen: Die neuere gilt.
+        fertig[e["sha256"]].update(dropbox_pfad="/Neu/R.pdf", rev="2")
+        m.schreibe(self.z / "AnhangJournal.json", fertig)
+        self.assertEqual(self.anhang()["hinweis"], "/Neu/R.pdf")
+        self.assertEqual(self.anhang("--bestand", leer)["status"], "offen")
+
+    def test_fruehere_dropbox_ablage_bleibt_erledigt(self):
+        e = self.bereit(ziel="dropbox")
+        self.assertIn("ohne --bestand", self.aus)
+        db = {"icloud_pfad": ..., "dropbox_pfad": "/Alt/R.pdf", "rev": "1", "content_hash": e["content_hash"]}
+        self.assertEqual(self.melde(e, **{**db, "icloud_pfad": "/Alt/R.pdf"}), 1)
+        self.assertEqual(self.melde(e, self.kopie(), icloud_pfad="/Alt/R.pdf"), 1)
+        self.assertEqual(self.melde(e, **db), 0, self.aus)
+        fertig = self.journal()
+        self.stelle()
+        self.assertEqual(self.anhang()["hinweis"], "/Alt/R.pdf")
+        self.assertEqual(self.journal(), fertig)
+        self.lauf("anhaenge-offen")
+        self.assertIn("0 Mails", self.aus)
+        # Auf Wunsch doch noch nach iCloud: Danach steht nur der neue Ort im Journal.
+        self.assertEqual(self.melde(e, status="unklar", grund="auch in iCloud"), 0, self.aus)
+        self.assertEqual(self.melde(self.anhang(), self.kopie()), 0, self.aus)
+        self.assertFalse({"dropbox_pfad", "rev", "grund"} & set(self.journal()[e["sha256"]]))
+
+    def test_offener_dropbox_vergleich_haelt_icloud_nicht_auf(self):
+        for vorher in ("offen", "unklar", "abgelegt", "schon_in_dropbox", "alte Fassung"):
+            with self.subTest(vorher):
+                e = self.bereit(ziel="dropbox")
+                db = {"icloud_pfad": ..., "dropbox_pfad": "/Alt/R.pdf", "rev": "1", "content_hash": e["content_hash"]}
+                if vorher == "unklar":
+                    self.assertEqual(self.melde(e, status="unklar", grund="Zuordnung offen"), 0, self.aus)
+                if vorher in ("abgelegt", "schon_in_dropbox"):
+                    self.assertEqual(self.melde(e, **db, status=vorher), 0, self.aus)
+                liste = self.z / "liste.json"
+                liste.write_text(json.dumps({"has_more": False, "entries": [{"path_display": "/Alt/R.pdf", "size": 8}]}), encoding="utf-8")
+                self.assertEqual(self.anhang("--bestand", liste)["status"], "unklar")
+                if vorher == "alte Fassung":
+                    j = self.journal()
+                    del j[e["sha256"]]["dropbox_pruefung"]
+                    j[e["sha256"]]["grund"] = "Mögliches Duplikat in Dropbox: /Alt/R.pdf"
+                    m.schreibe(self.z / "AnhangJournal.json", j)
+                self.anhang(rc=1)  # mit Ziel dropbox bleibt der Vergleich Pflicht
+                self.stelle()
+                self.lauf("anhaenge-offen")
+                self.assertIn("erst anhaenge wiederholen", self.aus)
+                self.assertEqual(self.melde(e, self.kopie()), 1)
+                self.assertIn("Erst anhaenge wiederholen", self.aus)
+                e = self.anhang()
+                j = self.journal()[e["sha256"]]
+                self.assertNotIn("dropbox_pruefung", j)
+                self.assertEqual((j["status"], j.get("grund")), ("unklar", "Zuordnung offen") if vorher == "unklar" else ("offen", None))
+                # Ob die frühere Ablage noch da ist, war ungeklärt: Sie gibt die Mail nicht frei.
+                self.assertFalse({"dropbox_pfad", "dropbox_id", "id", "rev"} & set(j))
+                self.assertEqual("Frühere Ablage in Dropbox ungeklärt" in e.get("hinweis", ""), vorher in ("abgelegt", "schon_in_dropbox"))
+                self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+                self.assertIn(1, self.s.ordner["INBOX"]["mails"])
+                self.assertEqual(self.melde(e, self.kopie()), 0, self.aus)
+                self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+                self.assertNotIn(1, self.s.ordner["INBOX"]["mails"])
+
+    def test_nicht_noetig_laesst_sich_wieder_oeffnen_und_ablegen(self):
+        e = self.bereit()
+        for status in ("nicht_noetig", "unklar"):
+            self.assertEqual(self.melde(e, status=status), 1)
+            self.assertIn("grund fehlt", self.aus)
+        self.assertEqual(self.melde(e, status="nicht_noetig", grund="Werbung"), 0, self.aus)
+        j = self.journal()[e["sha256"]]
+        self.assertEqual((j["status"], j["grund"], "ziel" in j, "icloud_pfad" in j), ("nicht_noetig", "Werbung", False, False))
+        self.assertNotIn("datei", self.anhang())
+        self.assertEqual(self.melde(e, status="unklar", grund="doch ablegen"), 0, self.aus)
+        self.lauf("anhaenge-offen")
+        self.assertIn("1 Mails", self.aus)
+        e = self.anhang()
+        self.assertEqual(Path(e["datei"]).read_bytes(), self.PDF)
+        self.assertEqual(self.melde(e, self.kopie()), 0, self.aus)
+        self.assertEqual(self.melde(e, status="unklar", grund="Datei fehlt"), 0, self.aus)
+        j = self.journal()[e["sha256"]]
+        self.assertEqual((j["status"], "ziel" in j, "icloud_pfad" in j), ("unklar", False, False))
+
+    def test_abbruch_beim_speichern_laesst_sich_wiederholen(self):
+        for stelle in (1, 2):
+            with self.subTest(stelle=stelle):
+                e = self.bereit()
+                echt, zahl = m.schreibe, [0]
+
+                def voll(pfad, daten):
+                    zahl[0] += 1
+                    if zahl[0] == stelle:
+                        raise OSError(errno.ENOSPC, "voll")
+                    return echt(pfad, daten)
+                with mock.patch.object(m, "schreibe", voll):
+                    self.assertEqual(self.melde(e, self.kopie()), 1)
+                self.assertTrue(Path(e["datei"]).exists())
+                self.lauf("anhaenge-offen")
+                self.assertIn("1 Mails", self.aus)
+                self.assertEqual(self.melde(e, self.kopie()), 0, self.aus)
+                self.assertFalse(Path(e["datei"]).exists())
+                self.lauf("anhaenge-offen")
+                self.assertIn("0 Mails", self.aus)
+
+    def test_wieder_geoeffneter_anhang_gibt_die_mail_bei_keinem_abbruch_frei(self):
+        for ziel in ("icloud", "dropbox"):
+            for stelle in (1, 2, 3, 4):
+                with self.subTest(ziel=ziel, stelle=stelle):
+                    e = self.bereit(ziel=ziel)
+                    self.assertEqual(self.melde(e, status="nicht_noetig", grund="Werbung", icloud_pfad=...), 0, self.aus)
+                    echt, zahl = m.schreibe, [0]
+
+                    def voll(pfad, daten):
+                        zahl[0] += 1
+                        if zahl[0] == stelle:
+                            raise OSError(errno.ENOSPC, "voll")
+                        return echt(pfad, daten)
+                    with mock.patch.object(m, "schreibe", voll):
+                        rc = self.melde(e, status="unklar", grund="doch ablegen", icloud_pfad=...)
+                    self.assertEqual(rc, int(stelle < 4), self.aus)
+                    stand, = [v["anhaenge_status"] for v in m.lade(self.z / "Verlauf.json", {}).values()]
+                    offen = self.journal()[e["sha256"]]["status"] == "unklar"
+                    self.assertEqual((stand, offen), {1: ("fertig", False), 2: ("offen", False)}.get(stelle, ("offen", True)))
+                    self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+                    self.assertEqual(1 in self.s.ordner["INBOX"]["mails"], stand == "offen")
+                    if stelle == 2:  # noch nichts geändert, aber zurückgehalten: anhaenge oder derselbe Befehl löst es
+                        self.anhang()
+                        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+                        self.assertNotIn(1, self.s.ordner["INBOX"]["mails"])
+
+    def test_fehlendes_oder_beschaedigtes_journal_haelt_nur_anhaenge_auf(self):
+        e = self.bereit()
+        self.assertEqual(self.melde(e, self.kopie()), 0, self.aus)
+        self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+        datei = self.z / "AnhangJournal.json"
+        gut = datei.read_bytes()
+        for uid, kaputt in ((2, None), (3, b"{kaputt")):
+            with self.subTest(kaputt=kaputt):
+                datei.unlink()
+                if kaputt:
+                    datei.write_bytes(kaputt)
+                self.s.neu("INBOX", mail("Amt <post@amt.test>", f"Ohne Anhang {uid}"))
+                self.assertEqual(self.lauf("pruefen"), 0, self.aus)
+                TestThemenordner.ziel(self, (next(x for x in self.liste() if x["uid"] == uid), "Haus"))
+                self.assertEqual(self.lauf("sortieren", "--ausfuehren"), 0, self.aus)
+                self.assertNotIn(uid, self.s.ordner["INBOX"]["mails"])
+                datei.write_bytes(gut)
+                self.assertEqual({v.get("anhaenge_status") for v in m.lade(self.z / "Verlauf.json", {}).values() if v.get("anhaenge")},
+                                 {"fertig"})
+                self.assertEqual(self.lauf("anhaenge-offen"), 0, self.aus)
+                self.assertNotIn("Rechnung", self.aus)
+
+    def test_liegengebliebene_arbeitskopie_ist_kein_nachweis(self):
+        self.start()
+        self.stelle()
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Rechnung", anhang="R.pdf"))
+        self.lauf("pruefen")
+        TestThemenordner.ziel(self, (self.liste()[0], "Haus"), art="rechnung")
+        echt = m.schreibe
+
+        def voll(pfad, daten):
+            if pfad.name == "AnhangJournal.json":
+                raise OSError(errno.ENOSPC, "voll")
+            return echt(pfad, daten)
+        with mock.patch.object(m, "schreibe", voll):
+            self.anhang(rc=1)
+        alte, = (self.z / "anhaenge").glob("*/*")
+        e = self.anhang()
+        self.assertFalse(alte.samefile(e["datei"]))
+        umweg = self.z.parent / (self.z.name + "-umweg")
+        umweg.symlink_to(self.z / "anhaenge")
+        self.addCleanup(umweg.unlink)
+        tief = self.z.parent / (self.z.name + "-tief")
+        tief.symlink_to(alte.parent)
+        self.addCleanup(tief.unlink)
+        for weg in (alte, umweg / alte.parent.name / alte.name, tief / alte.name):
+            self.assertEqual(self.melde(e, weg), 1, self.aus)
+            self.assertIn("kein Rückdownload", self.aus)
+        self.assertEqual(self.journal()[e["sha256"]]["status"], "offen")
+        self.assertEqual(self.melde(e, self.kopie()), 0, self.aus)
+
+    def test_gleicher_anhang_in_zwei_mails_und_fremdes_konto(self):
+        e = self.bereit()
+        self.s.neu("INBOX", mail("Shop <r@shop.test>", "Kopie", anhang="Nochmal.pdf"))
+        self.lauf("pruefen")
+        TestThemenordner.ziel(self, (next(x for x in self.liste() if x["uid"] == 2), "Haus"), art="rechnung")
+        self.assertEqual(self.anhang(uid=2)["sha256"], e["sha256"])
+        with mock.patch.object(m, "KONTO", "anderes@example.invalid"):
+            self.assertEqual(self.melde(e, self.kopie()), 1)
+            self.assertIn("anderen Kontos", self.aus)
+        self.assertEqual(self.melde(e, self.kopie()), 0, self.aus)
+        self.lauf("anhaenge-offen")
+        self.assertIn("0 Mails", self.aus)
+
+    def test_einstellungen(self):
+        self.start()
+        datei = self.z / "antwort.json"
+
+        def speichere(**werte):
+            datei.write_text(json.dumps(werte), encoding="utf-8")
+            return self.lauf("einrichten", "--speichern", datei)
+        self.assertEqual(self.lauf("einrichten", "--fragen"), 0, self.aus)
+        fragen = {f["schluessel"]: f for f in json.loads(self.aus)["fragen"]}
+        self.assertEqual((fragen["ablageziel"]["standard"], fragen["ablageziel"]["aktuell"]), ("dropbox", "dropbox"))
+        self.assertEqual(fragen["icloud_ausschluss"]["nur_wenn"], {"ablageziel": ["icloud"]})
+        for werte in ({"ablageziel": "drive"}, {"ablageziel": ["icloud"]}, {"ablageziel": None}, {"ablageziel": ""},
+                      {"icloud_ausschluss": "Privat"}, {"icloud_ausschluss": ["Privat"]},
+                      *({k: [["Archiv"], x]} for k in ("icloud_ausschluss", "dropbox_ausschluss")
+                        for x in ([], [""], [" "], ["/"], ["Privat", ""], ["Privat", "\t"], ["Privat", None], [7], [".."], ["a/../b"], ["."], ["a\\b"],
+                                  ["a\u200b"], ["\ud800"]))):
+            with self.subTest(werte=werte):
+                self.assertEqual(speichere(**werte), 1)
+                self.assertFalse((self.z / "einstellungen.json").exists())
+        self.assertEqual(speichere(name="Alex"), 0, self.aus)
+        self.assertNotIn("icloud_ausschluss ist leer", self.aus)
+        self.assertEqual(speichere(ablageziel="icloud"), 0, self.aus)
+        self.assertIn("icloud_ausschluss ist leer", self.aus)
+        self.assertEqual(speichere(icloud_ausschluss=[["Privat", "Straße"]]), 0, self.aus)
+        self.assertNotIn("icloud_ausschluss ist leer", self.aus)
+        self.assertEqual(self.lauf("einrichten", "--zeigen"), 0)
+        d = json.loads(self.aus)
+        self.assertEqual((d["ablageziel"], d["icloud_ausschluss"]), ("icloud", [["privat", "strasse"]]))
+        for pfad, frei in (("/Privat/STRASSE/a.pdf", False), ("/Privat/a.pdf", True), ("/Archiv/Sicherungen/a.pdf", True)):
+            self.assertEqual(m._ablage_erlaubt(pfad, m._ICLOUD), frei)
+        # Die naheliegende Schreibweise in einem Stück sperrt genauso, in beiden Listen und auch aus einer alten Datei.
+        for eintrag in (["Privat/Zugangsdaten"], ["/Privat/Zugangsdaten/"], ["Privat", "Zugangsdaten/"], [" Privat / Zugangsdaten "]):
+            for k, spec in (("icloud_ausschluss", "_ICLOUD"), ("dropbox_ausschluss", "_DROPBOX")):
+                with self.subTest(eintrag=eintrag, k=k):
+                    self.assertEqual(speichere(**{k: [eintrag]}), 0, self.aus)
+                    self.assertEqual(getattr(m, spec).exclude, (("privat", "zugangsdaten"),))
+                    self.assertFalse(m._ablage_erlaubt("/Privat/Zugangsdaten/a.pdf", getattr(m, spec)))
+                    self.assertTrue(m._ablage_erlaubt("/Privat/Zugangsdaten2/a.pdf", getattr(m, spec)))
+        # Eine früher angenommene Dropbox-Liste mit leeren Teilen hält den Betrieb nicht an.
+        m.schreibe(self.z / "einstellungen.json", {"dropbox_ausschluss": [[], ["Archiv", ""]]})
+        self.assertEqual(self.lauf("einrichten", "--zeigen"), 0, self.aus)
+        self.assertEqual(json.loads(self.aus)["dropbox_ausschluss"], [["archiv"]])
+        # Ein gespeicherter Schrägstrich sperrte bisher nichts, ein Leerzeichen alles. Beides bleibt so.
+        for liste, frei in (([["/"]], True), ([["/", "//"], ["Archiv"]], True), ([[" "]], False)):
+            with self.subTest(liste=liste):
+                m.schreibe(self.z / "einstellungen.json", {"ablageziel": "dropbox", "dropbox_ausschluss": liste})
+                self.assertEqual(self.lauf("ablage-pruefen", "--pfad", "/Belege/a.pdf"), int(not frei), self.aus)
+
+    def test_anleitung_nennt_diese_fassung(self):
+        text = (Path(m.__file__).parent / "BETRIEB.md").read_text(encoding="utf-8")
+        self.assertEqual(text.splitlines()[0], f"# Mailbetrieb · {m.VERSION}")
+
+
 class TestFehlerfall(MailTestBasis):
     """Eine einzelne ungewöhnliche Mail darf weder den Lauf aufhalten noch andere Mails verdecken."""
 

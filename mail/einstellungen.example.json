@@ -22,6 +22,7 @@
     "meine-bank",
     "versicherung"
   ],
+  "ablageziel": "dropbox",
   "dropbox_ausschluss": [
     [
       "archiv",
@@ -30,6 +31,12 @@
     [
       "privat",
       "zugangsdaten"
+    ]
+  ],
+  "icloud_ausschluss": [
+    [
+      "Privat",
+      "Zugangsdaten"
     ]
   ]
 }
